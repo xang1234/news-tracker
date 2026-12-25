@@ -740,3 +740,61 @@ class TestIntegration:
         avg_ms = (elapsed / 10) * 1000
         # Should be reasonably fast with small model
         assert avg_ms < 500, f"Extraction too slow: {avg_ms:.1f}ms average"
+
+
+class TestNEROptimizationsAndMemoryZone:
+    """Regression tests for batched coref, trimmed spaCy pipe, and memory_zone() leak fix."""
+
+    @pytest.mark.asyncio
+    async def test_batch_coref_calls_predict_once_for_all_long_texts(
+        self, mock_ner_service_with_coref
+    ):
+        """extract_batch should batch all long texts into a single coref predict() call."""
+        mock_ner_service_with_coref.config.coref_min_length = 40
+        spy = MagicMock(wraps=mock_ner_service_with_coref._coref_model.predict)
+        mock_ner_service_with_coref._coref_model.predict = spy
+
+        texts = [
+            "Nvidia is great.",  # short -> skipped
+            "Samsung announced new HBM capacity. The Korean chipmaker expects strong demand.",
+            (
+                "Nvidia unveiled the Blackwell architecture. "
+                "The company claims it delivers 4x the performance of Hopper."
+            ),
+        ]
+        results = await mock_ner_service_with_coref.extract_batch(texts)
+
+        assert len(results) == 3
+        spy.assert_called_once()
+        assert len(spy.call_args.kwargs["texts"]) == 2
+
+    def test_spacy_pipe_trimmed_and_stringstore_does_not_leak(self):
+        """Real spaCy pipeline disables unused pipes and keeps StringStore size flat."""
+        config = NERConfig(spacy_model="en_core_web_sm", enable_coreference=False)
+        service = NERService(config=config)
+
+        # Warm up on 5 docs
+        for i in range(5):
+            service.extract_sync(f"Warmup doc {i}: Nvidia H100 warmup_tok_{i}")
+
+        # Verify unused pipes are disabled
+        for unused in ("tagger", "parser", "attribute_ruler", "lemmatizer"):
+            assert unused not in service._nlp.pipe_names
+
+        strings_before = len(service._nlp.vocab.strings)
+        for i in range(200):
+            ents = service.extract_sync(
+                f"Update #{i}: @user_{i} reports $NVDA batch_{i:05d} "
+                f"cluster_xyz_{i * 13} TSMC CoWoS"
+            )
+            # Returned fields must be plain Python strings valid outside memory_zone
+            assert any(e.normalized == "TSMC" for e in ents)
+            assert any(e.normalized == "CoWoS" for e in ents)
+            for e in ents:
+                assert type(e.text) is str
+                assert type(e.normalized) is str
+
+        strings_after = len(service._nlp.vocab.strings)
+        assert strings_after == strings_before, (
+            f"spaCy StringStore leaked {strings_after - strings_before} strings across 200 docs"
+        )

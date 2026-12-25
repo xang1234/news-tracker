@@ -273,3 +273,18 @@ class TestKeywordsService:
             # Check metadata is set
             assert "algorithm" in kw.metadata
             assert kw.metadata["algorithm"] == "rapid_textrank"
+
+    def test_default_path_uses_pure_rust_without_spacy(self):
+        """Default fast path uses Pure Rust BaseTextRank without loading spaCy."""
+        service = KeywordsService()
+        filing = (
+            "Nvidia announced HBM3E memory architecture for Blackwell data center GPUs. "
+            "TSMC expanded CoWoS advanced packaging capacity for AI accelerator wafers. "
+        ) * 400  # >50KB, truncated to max_text_length
+        keywords = service.extract_sync(filing)
+
+        assert service.is_initialized
+        assert service._nlp is None
+        assert len(keywords) > 0
+        assert len(keywords) <= service.config.top_n
+        assert [kw.rank for kw in keywords] == list(range(1, len(keywords) + 1))

@@ -13,12 +13,14 @@ Architecture:
 - Optional embedding-based semantic similarity for theme linking
 """
 
+import contextlib
 import logging
 import re
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from rapidfuzz import fuzz
+from rapidfuzz import process as rf_process
 
 from src.config.tickers import COMPANY_TO_TICKER, SEMICONDUCTOR_TICKERS
 from src.ner.config import NERConfig
@@ -103,6 +105,16 @@ class NERService:
         """Check if embedding service is available for semantic linking."""
         return self._embedding_service is not None
 
+    # Pipeline components unused by NERService (EntityRuler + statistical NER only
+    # need tok2vec/tokenizer; none of the JSONL patterns reference POS/LEMMA/DEP).
+    _DISABLED_SPACY_PIPES = ["tagger", "parser", "attribute_ruler", "lemmatizer"]
+    _CASHTAG_RE = re.compile(r"\$([A-Za-z]{1,5})\b")
+
+    def _memory_zone(self):
+        """Return spaCy's memory_zone() context manager when available."""
+        memory_zone = getattr(self._nlp, "memory_zone", None)
+        return memory_zone() if callable(memory_zone) else contextlib.nullcontext()
+
     def _initialize(self) -> None:
         """
         Load spaCy model and configure pipeline.
@@ -117,17 +129,17 @@ class NERService:
         except ImportError as e:
             raise ImportError("spaCy is required for NER. Install with: pip install spacy") from e
 
-        # Try to load the configured model
+        # Try to load the configured model with unused pipes disabled
         model_name = self.config.spacy_model
         try:
             logger.info(f"Loading spaCy model: {model_name}")
-            self._nlp = spacy.load(model_name)
+            self._nlp = spacy.load(model_name, disable=self._DISABLED_SPACY_PIPES)
         except OSError:
             # Try fallback model
             fallback = self.config.fallback_model
             logger.warning(f"Model '{model_name}' not found, trying fallback: {fallback}")
             try:
-                self._nlp = spacy.load(fallback)
+                self._nlp = spacy.load(fallback, disable=self._DISABLED_SPACY_PIPES)
             except OSError as e:
                 raise OSError(
                     f"Neither '{model_name}' nor '{fallback}' could be loaded. "
@@ -309,11 +321,11 @@ class NERService:
         if self._coref_model is not None and len(text) >= self.config.coref_min_length:
             working_text = self._resolve_text(text)
 
-        # Process with spaCy
-        doc = self._nlp(working_text)
-
-        # Extract entities from spaCy NER + EntityRuler
-        entities = self._extract_from_doc(doc, working_text)
+        # Process with spaCy inside memory_zone() to prevent unbounded StringStore/Vocab growth.
+        # All returned FinancialEntity fields are copied to plain Python strings before exiting.
+        with self._memory_zone():
+            doc = self._nlp(working_text)
+            entities = self._extract_from_doc(doc, working_text)
 
         # Add cashtag entities (pattern-based)
         entities.extend(self._extract_cashtags(working_text))
@@ -378,19 +390,36 @@ class NERService:
                 for t in batch
             ]
 
-            # Resolve coreferences for long texts before NER
-            working_batch = []
-            for t in batch:
-                if self._coref_model is not None and len(t) >= self.config.coref_min_length:
-                    working_batch.append(self._resolve_text(t))
-                else:
-                    working_batch.append(t)
+            # Resolve coreferences for long texts in a single batched predict() call
+            working_batch = list(batch)
+            if self._coref_model is not None:
+                long_indices = [
+                    idx
+                    for idx, t in enumerate(batch)
+                    if len(t) >= self.config.coref_min_length
+                ]
+                if long_indices:
+                    long_texts = [batch[idx] for idx in long_indices]
+                    try:
+                        preds = self._coref_model.predict(texts=long_texts)
+                        for idx, orig_text, pred in zip(
+                            long_indices, long_texts, preds, strict=True
+                        ):
+                            if pred:
+                                working_batch[idx] = self._apply_coref_clusters(orig_text, pred)
+                    except Exception as e:
+                        logger.warning(f"Batch coreference resolution failed: {e}")
 
-            # Process batch with spaCy pipe
-            docs = list(self._nlp.pipe(working_batch))
+            # Process batch with spaCy pipe inside memory_zone() to release StringStore entries
+            with self._memory_zone():
+                batch_doc_entities = [
+                    self._extract_from_doc(doc, text)
+                    for doc, text in zip(
+                        self._nlp.pipe(working_batch), working_batch, strict=True
+                    )
+                ]
 
-            for doc, text in zip(docs, working_batch, strict=True):
-                entities = self._extract_from_doc(doc, text)
+            for entities, text in zip(batch_doc_entities, working_batch, strict=True):
                 entities.extend(self._extract_cashtags(text))
 
                 entities.extend(self._fuzzy_match_companies(text, entities))
@@ -616,51 +645,47 @@ class NERService:
     def _extract_cashtags(self, text: str) -> list[FinancialEntity]:
         """Extract $TICKER cashtags from text."""
         entities: list[FinancialEntity] = []
+        seen_tickers: set[str] = set()
 
-        # Match $TICKER pattern (1-5 uppercase letters)
-        pattern = r"\$([A-Z]{1,5})\b"
-
-        for match in re.finditer(pattern, text.upper()):
-            ticker = match.group(1)
-            if ticker in SEMICONDUCTOR_TICKERS:
-                # Find the actual position in original text
-                # (case-insensitive search)
-                for m in re.finditer(rf"\$({ticker})\b", text, re.IGNORECASE):
-                    entities.append(
-                        FinancialEntity(
-                            text=m.group(0),
-                            type="TICKER",
-                            normalized=ticker,
-                            start=m.start(),
-                            end=m.end(),
-                            confidence=1.0,
-                            metadata={"source": "cashtag"},
-                        )
+        for match in self._CASHTAG_RE.finditer(text):
+            ticker = match.group(1).upper()
+            if ticker in SEMICONDUCTOR_TICKERS and ticker not in seen_tickers:
+                seen_tickers.add(ticker)
+                entities.append(
+                    FinancialEntity(
+                        text=match.group(0),
+                        type="TICKER",
+                        normalized=ticker,
+                        start=match.start(),
+                        end=match.end(),
+                        confidence=1.0,
+                        metadata={"source": "cashtag"},
                     )
-                    break  # Only match first occurrence
+                )
 
         return entities
 
     def _fuzzy_match_companies(
         self, text: str, existing_entities: list[FinancialEntity]
     ) -> list[FinancialEntity]:
-        """Find company names via fuzzy matching."""
+        """Find company names via exact lookup and batched rapidfuzz.process.cdist."""
         entities: list[FinancialEntity] = []
         text_lower = text.lower()
 
-        # Get spans already covered by entities
+        # Precompute lookup sets once instead of O(E) scan per company
         covered_spans = {(e.start, e.end) for e in existing_entities}
+        existing_normalized = {e.normalized for e in existing_entities}
+        existing_tickers = {
+            e.metadata["ticker"] for e in existing_entities if "ticker" in e.metadata
+        }
 
-        # Check each known company name
+        missing_companies: list[tuple[str, str, str]] = []
+
+        # Pass 1: exact substring lookup
         for company_name, (normalized, ticker) in self._company_lookup.items():
-            # Skip if we already found this company
-            if any(
-                e.normalized == normalized or e.metadata.get("ticker") == ticker
-                for e in existing_entities
-            ):
+            if normalized in existing_normalized or ticker in existing_tickers:
                 continue
 
-            # Try exact match first
             idx = text_lower.find(company_name)
             if idx != -1:
                 end_idx = idx + len(company_name)
@@ -678,29 +703,58 @@ class NERService:
                     )
                 continue
 
-            # Fuzzy match for variations
-            words = text_lower.split()
-            for _i, word in enumerate(words):
-                if len(word) < 4:
-                    continue
-                score = fuzz.ratio(company_name, word)
-                if score >= self.config.fuzzy_threshold:
-                    # Find word position in original text
-                    pattern = rf"\b{re.escape(word)}\b"
-                    for match in re.finditer(pattern, text_lower):
-                        if (match.start(), match.end()) not in covered_spans:
-                            entities.append(
-                                FinancialEntity(
-                                    text=text[match.start() : match.end()],
-                                    type="COMPANY",
-                                    normalized=normalized,
-                                    start=match.start(),
-                                    end=match.end(),
-                                    confidence=score / 100.0,
-                                    metadata={"ticker": ticker, "source": "fuzzy"},
-                                )
+            missing_companies.append((company_name, normalized, ticker))
+
+        # Pass 2: batched fuzzy match over unique >=4-char whitespace tokens
+        if not missing_companies:
+            return entities
+
+        unique_words = list(
+            dict.fromkeys(word for word in text_lower.split() if len(word) >= 4)
+        )
+        if not unique_words:
+            return entities
+
+        threshold = self.config.fuzzy_threshold
+        company_names = [c for c, _, _ in missing_companies]
+        scores = rf_process.cdist(
+            company_names,
+            unique_words,
+            scorer=fuzz.ratio,
+            score_cutoff=threshold,
+            dtype=np.float64,
+        )
+
+        # Cache word -> first uncovered span lookup for matched words only
+        word_spans_cache: dict[str, list[tuple[int, int]]] = {}
+        row_max = scores.max(axis=1)
+        for row_idx in np.flatnonzero(row_max >= threshold):
+            _company_name, normalized, ticker = missing_companies[int(row_idx)]
+            row_scores = scores[int(row_idx)]
+            for col_idx in np.flatnonzero(row_scores >= threshold):
+                word = unique_words[int(col_idx)]
+                score = float(row_scores[int(col_idx)])
+                spans = word_spans_cache.get(word)
+                if spans is None:
+                    spans = [
+                        (m.start(), m.end())
+                        for m in re.finditer(rf"\b{re.escape(word)}\b", text_lower)
+                    ]
+                    word_spans_cache[word] = spans
+                for start, end in spans:
+                    if (start, end) not in covered_spans:
+                        entities.append(
+                            FinancialEntity(
+                                text=text[start:end],
+                                type="COMPANY",
+                                normalized=normalized,
+                                start=start,
+                                end=end,
+                                confidence=score / 100.0,
+                                metadata={"ticker": ticker, "source": "fuzzy"},
                             )
-                            break
+                        )
+                        break
 
         return entities
 

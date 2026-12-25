@@ -346,3 +346,38 @@ class TestExtractClaimsFromDocument:
     def test_empty_inputs(self):
         claims = extract_claims_from_document("doc_1", [], [], "some text")
         assert len(claims) == 0
+
+
+class TestCooccurrenceSlidingWindowRegression:
+    """Regression tests for sliding-window + bisect co-occurrence extraction."""
+
+    def test_unsorted_entities_preserve_subject_object_order(self):
+        """Unsorted entity inputs keep original subject/object ordering."""
+        content = "TSMC supplies advanced 3nm wafers to NVIDIA for AI GPUs."
+        entities = [
+            {"type": "COMPANY", "text": "NVIDIA", "start": content.index("NVIDIA")},
+            {"type": "COMPANY", "text": "TSMC", "start": content.index("TSMC")},
+        ]
+        claims = extract_claims_from_cooccurrence("doc_unsorted", entities, content)
+        assert len(claims) == 1
+        assert claims[0].subject_text == "NVIDIA"
+        assert claims[0].object_text == "TSMC"
+        assert claims[0].predicate == "supplies_to"
+
+    def test_50kb_document_with_500_entities(self):
+        """Sliding-window co-occurrence handles 50KB docs with 500 entities accurately."""
+        chunk = (
+            "TSMC supplies leading-edge 2nm wafers to NVIDIA while AMD competes with Intel "
+            "and Broadcom partners with Micron on custom HBM packaging solutions. "
+        )
+        content = chunk * 360  # >50KB
+        entities = [
+            {"type": "COMPANY", "text": f"Company{i % 40}", "start": i * 95, "end": i * 95 + 9}
+            for i in range(500)
+        ]
+        claims = extract_claims_from_cooccurrence("doc_50kb", entities, content)
+        assert len(claims) > 0
+        # Verify every claim's span obeys the 300-char co-occurrence window
+        for claim in claims:
+            assert 0 <= claim.source_span_start < claim.source_span_end <= len(content)
+            assert claim.source_span_end - claim.source_span_start <= 300
