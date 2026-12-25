@@ -45,6 +45,31 @@ class ClaimRetrievalRepository:
         )
         return result is not None
 
+    async def store_embeddings_batch(
+        self,
+        pairs: list[tuple[str, list[float]]],
+    ) -> int:
+        """Persist retrieval embeddings for multiple claims in a single UNNEST query.
+
+        Returns the number of claim rows updated.
+        """
+        if not pairs:
+            return 0
+        claim_ids = [claim_id for claim_id, _ in pairs]
+        vec_literals = [to_pgvector_literal(embedding) for _, embedding in pairs]
+        rows = await self._db.fetch(
+            """
+            UPDATE news_intel.evidence_claims AS c
+            SET embedding = v.emb::vector(384), embedded_at = NOW()
+            FROM unnest($1::text[], $2::text[]) AS v(claim_id, emb)
+            WHERE c.claim_id = v.claim_id
+            RETURNING c.claim_id
+            """,
+            claim_ids,
+            vec_literals,
+        )
+        return len(rows)
+
     async def list_unembedded(self, limit: int) -> list[EvidenceClaim]:
         """List active claims that still lack a retrieval embedding."""
         rows = await self._db.fetch(

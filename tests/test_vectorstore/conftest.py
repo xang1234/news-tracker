@@ -112,6 +112,9 @@ def mock_repository() -> AsyncMock:
     """Mock DocumentRepository instance."""
     repo = AsyncMock()
     repo.update_embedding = AsyncMock(return_value=True)
+    repo.update_embedding_batch = AsyncMock(
+        side_effect=lambda updates, minilm=False: {doc_id for doc_id, _ in updates}
+    )
     repo.get_by_id = AsyncMock(return_value=None)
     return repo
 

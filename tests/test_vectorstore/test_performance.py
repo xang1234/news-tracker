@@ -48,9 +48,11 @@ class TestVectorStorePerformance:
         This test uses mocked database to measure the overhead of the
         PgVectorStore layer itself, not the database.
         """
-        # Mock returns True for all updates (fast)
+        # Mock returns all IDs as updated (fast)
         mock_repository = AsyncMock()
-        mock_repository.update_embedding = AsyncMock(return_value=True)
+        mock_repository.update_embedding_batch = AsyncMock(
+            side_effect=lambda updates, minilm=False: {doc_id for doc_id, _ in updates}
+        )
 
         store = PgVectorStore(
             database=mock_database,

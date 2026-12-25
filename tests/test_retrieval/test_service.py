@@ -77,6 +77,10 @@ class _FakeRepo:
         self.stored.append((claim_id, embedding))
         return self.store_returns
 
+    async def store_embeddings_batch(self, pairs):
+        self.stored.extend(pairs)
+        return len(pairs) if self.store_returns else 0
+
 
 class _FakeClaims:
     def __init__(self, claims: dict[str, EvidenceClaim] | None = None) -> None:
