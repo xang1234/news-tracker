@@ -1,14 +1,21 @@
 """Tests for request/correlation ID middleware."""
 
 import asyncio
+import contextlib
+import gzip
 import re
+import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from fastapi import WebSocket
+from fastapi.responses import Response, StreamingResponse
 from fastapi.testclient import TestClient
 
+from src.api import concurrency
 from src.api.app import create_app
 from src.api.auth import verify_api_key
 from src.api.dependencies import (
@@ -17,6 +24,7 @@ from src.api.dependencies import (
     get_keywords_service,
     get_pattern_extractor,
 )
+from src.config.settings import get_settings
 from src.event_extraction.patterns import PatternExtractor
 from src.keywords.service import KeywordsService
 
@@ -143,6 +151,143 @@ class TestGZipMiddleware:
             resp = client.get("/", headers={"Accept-Encoding": "gzip"})
             assert resp.status_code == 200
             assert resp.headers.get("content-encoding") is None
+
+    def test_gzip_keeps_request_id_and_identity_clients_get_the_same_body(self):
+        app = _make_client()
+
+        @app.get("/_test_large_json")
+        async def large_json():
+            return {"items": ["semiconductor supply chain " * 10 for _ in range(50)]}
+
+        with TestClient(app) as client:
+            gz = client.get(
+                "/_test_large_json", headers={"Accept-Encoding": "gzip", "X-Request-ID": "rid-1"}
+            )
+            plain = client.get("/_test_large_json", headers={"Accept-Encoding": "identity"})
+
+        assert gz.headers["content-encoding"] == "gzip"
+        assert gz.headers["x-request-id"] == "rid-1"
+        assert "content-encoding" not in plain.headers
+        assert gz.content == plain.content  # decoded gzip == the uncompressed bytes
+
+    def test_websocket_passes_through(self):
+        app = _make_client()
+
+        @app.websocket("/_test_ws")
+        async def echo(ws: WebSocket):
+            await ws.accept()
+            await ws.send_text(await ws.receive_text())
+            await ws.close()
+
+        with (
+            TestClient(app) as client,
+            client.websocket_connect("/_test_ws", headers={"Accept-Encoding": "gzip"}) as ws,
+        ):
+            ws.send_text("x" * 2000)
+            assert ws.receive_text() == "x" * 2000
+
+    def test_event_stream_is_not_compressed(self):
+        app = _make_client()
+
+        @app.get("/_test_sse")
+        async def sse():
+            async def events():
+                for i in range(20):
+                    yield f"data: {'x' * 100} {i}\n\n"
+
+            return StreamingResponse(events(), media_type="text/event-stream")
+
+        with TestClient(app) as client:
+            resp = client.get("/_test_sse", headers={"Accept-Encoding": "gzip"})
+
+        assert "content-encoding" not in resp.headers
+        assert resp.text.count("data: ") == 20
+
+    def test_already_encoded_body_is_not_compressed_again(self):
+        body = gzip.compress(b'{"x": "' + b"y" * 2000 + b'"}')
+        app = _make_client()
+
+        @app.get("/_test_encoded")
+        async def encoded():
+            return Response(
+                body, media_type="application/json", headers={"Content-Encoding": "gzip"}
+            )
+
+        with (
+            TestClient(app) as client,
+            client.stream("GET", "/_test_encoded", headers={"Accept-Encoding": "gzip"}) as resp,
+        ):
+            raw = b"".join(resp.iter_raw())
+
+        assert resp.headers["content-encoding"] == "gzip"
+        assert raw == body
+
+    def test_timeout_504_is_unchanged(self, monkeypatch):
+        monkeypatch.setattr(get_settings(), "request_timeout_seconds", 0.05)
+        app = _make_client()
+
+        @app.get("/_test_slow")
+        async def slow():
+            await asyncio.sleep(1)
+            return {"items": ["x" * 1000]}
+
+        with TestClient(app) as client:
+            resp = client.get(
+                "/_test_slow", headers={"Accept-Encoding": "gzip", "X-Request-ID": "rid-504"}
+            )
+
+        assert resp.status_code == 504
+        assert resp.json() == {"detail": "Request timed out", "timeout_seconds": 0.05}
+        assert resp.headers["x-request-id"] == "rid-504"
+        assert "content-encoding" not in resp.headers
+
+
+def test_api_has_no_streamed_responses():
+    """GZip compresses streamed bodies without flushing each chunk, so a slow
+    stream would reach clients late. Exclude such a route from GZip first."""
+    api = Path(__file__).resolve().parents[2] / "src" / "api"
+    pattern = re.compile(r"StreamingResponse|FileResponse|EventSourceResponse|text/event-stream")
+    assert [str(p) for p in api.rglob("*.py") if pattern.search(p.read_text())] == []
+
+
+@pytest.mark.asyncio
+async def test_abandoned_offloads_hold_their_slot_until_the_thread_ends(monkeypatch):
+    active = peak = 0
+    counter = threading.Lock()
+    call_locked = concurrency._call_locked
+
+    def counting(fn):
+        nonlocal active, peak
+        with counter:
+            active += 1
+            peak = max(peak, active)
+        try:
+            return call_locked(fn)
+        finally:
+            with counter:
+                active -= 1
+
+    monkeypatch.setattr(concurrency, "_call_locked", counting)
+
+    async def request():
+        # Abandoned after 10ms, as TimeoutMiddleware cancels a slow request.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(concurrency.run_blocking(lambda: time.sleep(0.05)), 0.01)
+
+    callers = []
+    for _ in range(12):
+        callers.append(asyncio.create_task(request()))
+        await asyncio.sleep(0.015)
+    await asyncio.gather(*callers)
+
+    slots = concurrency._slots[asyncio.get_running_loop()]
+    for _ in range(concurrency._MAX_WAITING):  # wait for the abandoned threads
+        await slots.acquire()
+    for _ in range(concurrency._MAX_WAITING):
+        slots.release()
+
+    # Releasing on cancel instead would start a thread per request: 12 > 4.
+    assert 1 <= peak <= concurrency._MAX_WAITING
 
 
 class TestEventLoopNonBlocking:

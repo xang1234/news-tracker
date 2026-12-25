@@ -44,5 +44,16 @@ async def run_blocking(fn: Callable[[], Any | Awaitable[Any]]) -> Any:
     slots = _slots.get(loop)
     if slots is None:
         slots = _slots[loop] = asyncio.Semaphore(_MAX_WAITING)
-    async with slots:
-        return await asyncio.to_thread(_call_locked, fn)
+    await slots.acquire()
+    # Free the slot when the thread finishes, not when the caller stops waiting:
+    # a request cancelled by TimeoutMiddleware cannot stop its thread, and
+    # releasing early would let parked threads pile up past _MAX_WAITING.
+    work = asyncio.ensure_future(asyncio.to_thread(_call_locked, fn))
+
+    def finished(task: asyncio.Future[Any]) -> None:
+        slots.release()
+        if not task.cancelled():
+            task.exception()  # mark retrieved: an abandoned call must not warn at GC
+
+    work.add_done_callback(finished)
+    return await asyncio.shield(work)
