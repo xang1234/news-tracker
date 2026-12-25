@@ -20,6 +20,7 @@ class FakeRedis:
     def __init__(self) -> None:
         self.values: dict[str, str] = {}
         self.sets: dict[str, set[str]] = {}
+        self.pipelines = 0
 
     async def exists(self, key: str) -> bool:
         return key in self.values
@@ -44,11 +45,16 @@ class FakeRedis:
     async def smembers(self, key: str) -> set[str]:
         return set(self.sets.get(key, set()))
 
-    async def sadd(self, key: str, value: str) -> int:
+    async def sadd(self, key: str, *values: str) -> int:
         members = self.sets.setdefault(key, set())
         before = len(members)
-        members.add(value)
-        return 1 if len(members) != before else 0
+        members.update(values)
+        return len(members) - before
+
+    def pipeline(self, transaction: bool = False) -> FakePipeline:
+        del transaction
+        self.pipelines += 1
+        return FakePipeline(self)
 
     async def close(self) -> None:
         return None
@@ -62,6 +68,25 @@ class FakeRedis:
         if self.values.get(key) != token:
             return 0
         return await self.delete(key)
+
+
+class FakePipeline:
+    """Queues FakeRedis calls and runs them in order on execute()."""
+
+    def __init__(self, client: FakeRedis) -> None:
+        self._client = client
+        self._calls: list[tuple[str, tuple, dict]] = []
+
+    def __getattr__(self, name: str):
+        def queue(*args, **kwargs):
+            self._calls.append((name, args, kwargs))
+            return self
+
+        return queue
+
+    async def execute(self) -> list:
+        calls, self._calls = self._calls, []
+        return [await getattr(self._client, n)(*a, **kw) for n, a, kw in calls]
 
 
 class FakeRepository:
@@ -174,3 +199,120 @@ async def test_shared_deduplicator_does_not_delete_a_newer_lock_owner() -> None:
 
     assert released == 0
     assert await redis_client.get(lock_key) == "new-owner"
+
+
+def _vanilla_minhash(text: str, num_perm: int = 128):
+    """main's MinHash: fresh permutations, one update() per shingle (duplicates included)."""
+    import re
+
+    from datasketch import MinHash
+
+    m = MinHash(num_perm=num_perm)
+    words = re.sub(r"[^\w\s]", "", text.lower()).split()
+    for i in range(len(words) - 2):
+        m.update(" ".join(words[i : i + 3]).encode("utf-8"))
+    if len(words) < 6:
+        for w in words:
+            m.update(w.encode("utf-8"))
+    return m
+
+
+MINHASH_SAMPLES = [
+    "",
+    "short",
+    "NVDA TSMC CoWoS!",
+    "a a a a",  # repeated words: deduped shingles must not change the min
+    "TSMC and NVIDIA announced major CoWoS-L packaging expansion in Taiwan and Arizona.",
+    "Ünïcode — fabs in 台灣 and Dresden; HBM3E/HBM4 ramp.",
+    "HBM3E wafer supply constraints impact GPU shipments across hyperscalers. " * 400,
+]
+
+
+def test_minhash_bit_exact_parity_with_vanilla_datasketch() -> None:
+    """Cached permutations + deduped update_batch give main's exact hash values."""
+    import numpy as np
+
+    from src.ingestion.deduplication import DeduplicationIndex
+
+    index = DeduplicationIndex(num_perm=128)
+    shared = SharedDeduplicator(FakeDatabase(), redis_client=FakeRedis(), threshold=0.5)
+    for text in MINHASH_SAMPLES:
+        expected = _vanilla_minhash(text).hashvalues
+        assert np.array_equal(index._create_minhash(text).hashvalues, expected)
+        assert shared.create_signature(text) == [int(v) for v in expected]
+
+
+def test_deduplication_index_insert_computes_minhash_once(duplicate_documents, monkeypatch) -> None:
+    """insert() reuses its MinHash for the LSH query instead of building it twice."""
+    import src.ingestion.deduplication as dedup_module
+    from src.ingestion.deduplication import DeduplicationIndex
+
+    calls = 0
+    real = dedup_module._minhash
+
+    def counted(text: str, num_perm: int):
+        nonlocal calls
+        calls += 1
+        return real(text, num_perm)
+
+    monkeypatch.setattr(dedup_module, "_minhash", counted)
+    index = DeduplicationIndex(threshold=0.5)
+    assert index.insert(duplicate_documents[0]) is True
+    assert calls == 1
+    assert index.insert(duplicate_documents[1]) is False  # near duplicate still caught
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_shared_deduplicator_takes_uncontended_locks_in_one_pipeline(
+    duplicate_documents,
+) -> None:
+    redis_client = FakeRedis()
+    dedup = SharedDeduplicator(FakeDatabase(), redis_client=redis_client, threshold=0.5)
+    signature = dedup.create_signature(duplicate_documents[0].content)
+    bucket_keys = dedup._bucket_keys(signature)
+
+    tokens = await dedup._acquire_locks(bucket_keys)
+
+    assert redis_client.pipelines == 1
+    assert sorted(tokens) == sorted({f"{key}:lock" for key in bucket_keys})
+    assert all(redis_client.values[key] == token for key, token in tokens.items())
+
+    await dedup._release_locks(tokens)
+    assert not any(key in redis_client.values for key in tokens)
+
+
+@pytest.mark.asyncio
+async def test_shared_deduplicator_contested_lock_falls_back_safely(duplicate_documents) -> None:
+    """A held bucket lock: the fast path gives back what it won, then waits its turn."""
+    import asyncio
+
+    repository = FakeRepository()
+    redis_client = FakeRedis()
+    await redis_client.set("dedupe:lsh:warm", "1")
+
+    dedup = SharedDeduplicator(FakeDatabase(), redis_client=redis_client, threshold=0.5)
+    doc = duplicate_documents[0]
+    signature = dedup.create_signature(doc.content)
+    lock_keys = sorted({f"{key}:lock" for key in dedup._bucket_keys(signature)})
+    contested_key = lock_keys[-1]
+    await redis_client.set(contested_key, "other-worker")
+    won_while_contested: list[str] = []
+
+    async def release_soon() -> None:
+        await asyncio.sleep(0.08)
+        # The fast path must not keep partial locks while the other owner holds one.
+        won_while_contested.extend(k for k in redis_client.values if k.endswith(":lock"))
+        await redis_client.delete(contested_key)
+
+    releaser = asyncio.create_task(release_soon())
+    result = await dedup.store_if_unique(doc, repository=repository)
+    await releaser
+
+    assert result.stored is True
+    assert result.is_duplicate is False
+    assert doc.id in repository.documents
+    # While waiting, it held only a sorted prefix of its locks (deadlock-free order).
+    held = sorted(k for k in won_while_contested if k != contested_key)
+    assert held == lock_keys[: len(held)]
+    assert not any(k.endswith(":lock") for k in redis_client.values)  # all released

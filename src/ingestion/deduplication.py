@@ -11,6 +11,7 @@ Uses the datasketch library for efficient MinHash LSH implementation.
 """
 
 import asyncio
+import functools
 import hashlib
 import json
 import logging
@@ -18,6 +19,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 
+import numpy as np
 import redis.asyncio as redis
 from asyncpg.exceptions import UniqueViolationError
 from datasketch import MinHash, MinHashLSH
@@ -28,6 +30,35 @@ from src.storage.database import Database
 from src.storage.repository import DocumentRepository
 
 logger = logging.getLogger(__name__)
+
+_PUNCTUATION_RE = re.compile(r"[^\w\s]")
+
+
+@functools.cache
+def _permutations(num_perm: int) -> np.ndarray:
+    """datasketch's seed-1 permutation table, built once per num_perm (not per doc)."""
+    permutations = MinHash(num_perm=num_perm).permutations
+    permutations.setflags(write=False)
+    return permutations
+
+
+def _minhash(text: str, num_perm: int) -> MinHash:
+    """MinHash over lowercase 3-word shingles, plus single words for short texts.
+
+    Bit-identical to updating a fresh ``MinHash(num_perm)`` one shingle at a
+    time (the signatures persisted in document_dedup_signatures): a minimum
+    ignores order and repeats, so shingles are deduplicated and hashed in one
+    vectorised ``update_batch``.
+    """
+    words = _PUNCTUATION_RE.sub("", text.lower()).split()
+    shingle_size = 3
+    tokens = {" ".join(words[i : i + shingle_size]) for i in range(len(words) - shingle_size + 1)}
+    if len(words) < shingle_size * 2:
+        tokens.update(words)
+    minhash = MinHash(num_perm=num_perm, permutations=_permutations(num_perm))
+    minhash.update_batch([token.encode("utf-8") for token in tokens])
+    return minhash
+
 
 _COMPARE_AND_DELETE_LUA = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -103,26 +134,7 @@ class DeduplicationIndex:
         Returns:
             MinHash signature
         """
-        m = MinHash(num_perm=self.num_perm)
-
-        # Normalize text
-        text = text.lower()
-        text = re.sub(r"[^\w\s]", "", text)  # Remove punctuation
-        words = text.split()
-
-        # Use 3-word shingles (n-grams)
-        # This captures phrase-level similarity
-        shingle_size = 3
-        for i in range(len(words) - shingle_size + 1):
-            shingle = " ".join(words[i : i + shingle_size])
-            m.update(shingle.encode("utf-8"))
-
-        # Also add individual words for short texts
-        if len(words) < shingle_size * 2:
-            for word in words:
-                m.update(word.encode("utf-8"))
-
-        return m
+        return _minhash(text, self.num_perm)
 
     def check_duplicate(self, doc: NormalizedDocument) -> DuplicateResult:
         """
@@ -159,14 +171,13 @@ class DeduplicationIndex:
         Returns:
             True if inserted, False if duplicate detected
         """
-        # Check for duplicates first
-        result = self.check_duplicate(doc)
-        if result.is_duplicate:
-            logger.debug(f"Duplicate detected: {doc.id} similar to {result.similar_doc_ids}")
-            return False
-
-        # Create MinHash and insert
         minhash = self._create_minhash(doc.content)
+
+        # Check for duplicates first
+        similar_ids = self._lsh.query(minhash)
+        if similar_ids:
+            logger.debug(f"Duplicate detected: {doc.id} similar to {list(similar_ids)}")
+            return False
 
         try:
             self._lsh.insert(doc.id, minhash)
@@ -461,6 +472,10 @@ class SharedDeduplicator:
         lock_tokens = await self._acquire_locks(bucket_keys)
 
         try:
+            # Read bucket members before opening the transaction so it never
+            # waits on Redis. The bucket locks already exclude every writer
+            # that could add a candidate to these buckets.
+            candidate_ids = await self._candidate_document_ids(signature)
             async with self._database.transaction() as conn:
                 exact_match = await repository.get_dedup_signature_by_exact_fingerprint(
                     exact_fingerprint,
@@ -475,7 +490,6 @@ class SharedDeduplicator:
                         similar_doc_ids=[str(exact_match["document_id"])],
                     )
 
-                candidate_ids = await self._candidate_document_ids(signature)
                 candidate_rows = await repository.fetch_dedup_signatures(
                     sorted(candidate_ids),
                     conn=conn,
@@ -540,42 +554,64 @@ class SharedDeduplicator:
                 await asyncio.sleep(0.1)
             rows = await repository.list_dedup_signatures()
             self._indexed_documents = len(rows)
-            for row in rows:
-                await self._index_signature(
-                    str(row["document_id"]),
-                    self.deserialize_signature(row["minhash_signature"]),
-                )
+            await self._index_rows(rows)
             return
 
         try:
             rows = await repository.list_dedup_signatures()
             self._indexed_documents = len(rows)
-            for row in rows:
-                await self._index_signature(
-                    str(row["document_id"]),
-                    self.deserialize_signature(row["minhash_signature"]),
-                )
+            await self._index_rows(rows)
             await redis_client.set(self._warm_key, "1", ex=86_400)
         finally:
             await self._release_lock(self._warm_lock_key, warm_token)
 
+    async def _index_rows(self, rows: list[dict[str, object]], chunk_size: int = 500) -> None:
+        """Add persisted signatures to their bucket sets, one pipeline per chunk."""
+        pipe = self._redis_client.pipeline(transaction=False)
+        for count, row in enumerate(rows, start=1):
+            document_id = str(row["document_id"])
+            signature = self.deserialize_signature(row["minhash_signature"])
+            for bucket_key in self._bucket_keys(signature):
+                pipe.sadd(bucket_key, document_id)
+            if count % chunk_size == 0:
+                await pipe.execute()
+        await pipe.execute()
+
     async def _candidate_document_ids(self, signature: list[int]) -> set[str]:
-        redis_client = self._redis_client
-        candidate_ids: set[str] = set()
+        pipe = self._redis_client.pipeline(transaction=False)
         for bucket_key in self._bucket_keys(signature):
-            candidate_ids.update(await redis_client.smembers(bucket_key))
+            pipe.smembers(bucket_key)
+        candidate_ids: set[str] = set()
+        for members in await pipe.execute():
+            candidate_ids.update(members)
         return candidate_ids
 
     async def _index_signature(self, document_id: str, signature: list[int]) -> None:
-        redis_client = self._redis_client
+        pipe = self._redis_client.pipeline(transaction=False)
         for bucket_key in self._bucket_keys(signature):
-            await redis_client.sadd(bucket_key, document_id)
+            pipe.sadd(bucket_key, document_id)
+        await pipe.execute()
 
     async def _acquire_locks(self, bucket_keys: list[str]) -> dict[str, str]:
         redis_client = self._redis_client
+        lock_keys = [f"{bucket_key}:lock" for bucket_key in sorted(set(bucket_keys))]
+
+        # Uncontended fast path: try every lock in one pipeline. Keep them only
+        # if all were won; otherwise give back the partial set (never wait
+        # while holding a lock) and take the sorted one-by-one path below.
+        tokens = {lock_key: uuid.uuid4().hex for lock_key in lock_keys}
+        pipe = redis_client.pipeline(transaction=False)
+        for lock_key, token in tokens.items():
+            pipe.set(lock_key, token, nx=True, ex=self.lock_ttl_seconds)
+        won = await pipe.execute()
+        if all(won):
+            return tokens
+        await self._release_locks(
+            {lock_key: tokens[lock_key] for lock_key, ok in zip(lock_keys, won, strict=True) if ok}
+        )
+
         lock_tokens: dict[str, str] = {}
-        for bucket_key in sorted(set(bucket_keys)):
-            lock_key = f"{bucket_key}:lock"
+        for lock_key in lock_keys:
             token = uuid.uuid4().hex
             acquired = False
             for _ in range(20):
@@ -597,10 +633,12 @@ class SharedDeduplicator:
         return lock_tokens
 
     async def _release_locks(self, lock_tokens: dict[str, str]) -> None:
-        if self._redis is None:
+        if self._redis is None or not lock_tokens:
             return
+        pipe = self._redis.pipeline(transaction=False)
         for lock_key, token in lock_tokens.items():
-            await self._release_lock(lock_key, token)
+            pipe.eval(_COMPARE_AND_DELETE_LUA, 1, lock_key, token)
+        await pipe.execute()
 
     async def _release_lock(self, lock_key: str, token: str) -> int:
         """Release a Redis lock only if we still own it."""
@@ -619,18 +657,7 @@ class SharedDeduplicator:
 
     def create_signature(self, text: str) -> list[int]:
         """Create a MinHash signature ready for JSON persistence."""
-        minhash = MinHash(num_perm=self.num_perm)
-        text = text.lower()
-        text = re.sub(r"[^\w\s]", "", text)
-        words = text.split()
-        shingle_size = 3
-        for index in range(len(words) - shingle_size + 1):
-            shingle = " ".join(words[index : index + shingle_size])
-            minhash.update(shingle.encode("utf-8"))
-        if len(words) < shingle_size * 2:
-            for word in words:
-                minhash.update(word.encode("utf-8"))
-        return [int(value) for value in minhash.hashvalues]
+        return _minhash(text, self.num_perm).hashvalues.tolist()
 
     def serialize_signature(self, signature: list[int]) -> list[str]:
         """Convert signature integers to JSON-safe strings."""
