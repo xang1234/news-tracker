@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import random
 import time
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
@@ -691,23 +692,8 @@ class TestDeliveryRecording:
         mock_redis.lpush.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_dispatch_batch_runs_concurrently(self):
-        in_flight = 0
-        peak_in_flight = 0
-
-        class SlowChannel(NotificationChannel):
-            @property
-            def name(self) -> str:
-                return "slow"
-
-            async def send(self, alert: Alert) -> bool:
-                nonlocal in_flight, peak_in_flight
-                in_flight += 1
-                peak_in_flight = max(peak_in_flight, in_flight)
-                await asyncio.sleep(0.05)
-                in_flight -= 1
-                return True
-
+    async def test_breaker_opening_mid_batch_matches_sequential_delivery(self):
+        """Per-channel order, inner sends and fallback queue as the sequential loop."""
         alerts = [
             Alert(
                 alert_id=f"batch-{i}",
@@ -715,16 +701,88 @@ class TestDeliveryRecording:
                 trigger_type="volume_surge",
                 severity="warning",
                 title=f"Alert {i}",
-                message="Concurrent test",
+                message="Order test",
             )
-            for i in range(12)
+            for i in range(4)
         ]
-        config = NotificationConfig(retry_max_attempts=1, retry_delays=[0.0], max_concurrency=6)
-        dispatcher = NotificationDispatcher(channels=[SlowChannel()], config=config)
+        received: dict[str, list[str]] = {"down": [], "up": []}
 
-        start = time.perf_counter()
+        class Channel(NotificationChannel):
+            def __init__(self, name: str, ok: bool) -> None:
+                self._name, self._ok = name, ok
+
+            @property
+            def name(self) -> str:
+                return self._name
+
+            async def send(self, alert: Alert) -> bool:
+                await asyncio.sleep(random.uniform(0, 0.005))
+                received[self._name].append(alert.alert_id)
+                return self._ok
+
+        down = CircuitBreaker(Channel("down", ok=False), failure_threshold=2, recovery_timeout=60)
+        mock_redis = AsyncMock()
+        dispatcher = NotificationDispatcher(
+            channels=[down, Channel("up", ok=True)],
+            config=NotificationConfig(retry_max_attempts=3, retry_delays=[0.01, 0.01]),
+            redis_client=mock_redis,
+        )
+
         await dispatcher.dispatch_batch(alerts)
-        elapsed = time.perf_counter() - start
 
-        assert 4 <= peak_in_flight <= 6
-        assert elapsed < 0.35
+        ids = [a.alert_id for a in alerts]
+        # Two real failures open the breaker; every later attempt is rejected.
+        assert received == {"down": ["batch-0", "batch-0"], "up": ids}
+        assert down.state == CircuitState.OPEN
+        queued = [
+            (call.args[0], json.loads(call.args[1])["alert_id"])
+            for call in mock_redis.lpush.await_args_list
+        ]
+        assert queued == [("notify:retry:down", alert_id) for alert_id in ids]
+
+    @pytest.mark.asyncio
+    async def test_breaker_recovering_within_backoff_still_gets_its_probe(self, sample_alert):
+        inner = AsyncMock(spec=NotificationChannel)
+        inner.name = "webhook"
+        inner.send.side_effect = [False, True]
+        breaker = CircuitBreaker(inner, failure_threshold=1, recovery_timeout=0.05)
+        await breaker.send(sample_alert)
+        assert breaker.state == CircuitState.OPEN
+
+        dispatcher = NotificationDispatcher(
+            channels=[breaker],
+            config=NotificationConfig(retry_max_attempts=2, retry_delays=[0.1]),
+            redis_client=AsyncMock(),
+        )
+        results = await dispatcher.dispatch(sample_alert)
+
+        # The 1st attempt is rejected; recovery lands inside the 0.1s backoff,
+        # so the 2nd attempt probes the channel and delivers, as in the plain loop.
+        assert results == [("webhook", True)]
+        assert inner.send.await_count == 2
+        assert breaker.state == CircuitState.CLOSED
+
+
+def test_pooled_client_follows_the_event_loop(sample_alert):
+    channel = WebhookChannel(url="https://example.com/webhook")
+
+    def make_client(**_kwargs):
+        client = AsyncMock()
+        client.is_closed = False
+        client.post.return_value = _mock_response(200)
+        return client
+
+    def send_on_new_loop() -> bool:
+        # A private loop, like asyncio.run, without clearing the thread's current one.
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(channel.send(sample_alert))
+        finally:
+            loop.close()
+
+    with patch("src.alerts.channels.httpx.AsyncClient", side_effect=make_client) as client_cls:
+        assert send_on_new_loop() is True
+        # The second loop must not reuse the client bound to the finished one.
+        assert send_on_new_loop() is True
+
+    assert client_cls.call_count == 2

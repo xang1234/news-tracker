@@ -7,6 +7,7 @@ to prevent cascading failures when downstream services are unhealthy.
 Pattern: Decorator (CircuitBreaker wraps any NotificationChannel).
 """
 
+import asyncio
 import enum
 import logging
 import time
@@ -48,15 +49,21 @@ class _PooledHTTPChannel(NotificationChannel):
     def __init__(self, timeout: float) -> None:
         self._timeout = timeout
         self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
 
     def _http(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
+        # A client's connections belong to the loop that opened them, so a channel
+        # reused under a new event loop (e.g. another asyncio.run) gets a new client.
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._client.is_closed or self._client_loop is not loop:
             self._client = httpx.AsyncClient(timeout=self._timeout)
+            self._client_loop = loop
         return self._client
 
     async def close(self) -> None:
         client, self._client = self._client, None
-        if client is not None:
+        # A client from a finished loop has nothing left to close here.
+        if client is not None and self._client_loop is asyncio.get_running_loop():
             await client.aclose()
 
 
@@ -235,8 +242,7 @@ class CircuitBreaker(NotificationChannel):
     - CLOSED: All requests pass through. Consecutive failures tracked.
     - OPEN: Requests rejected immediately. After recovery_timeout, moves
       to HALF_OPEN.
-    - HALF_OPEN: Single probe request allowed; concurrent sends are rejected
-      until it finishes. Success → CLOSED, failure → OPEN.
+    - HALF_OPEN: Single probe request allowed. Success → CLOSED, failure → OPEN.
     """
 
     def __init__(
@@ -251,7 +257,6 @@ class CircuitBreaker(NotificationChannel):
         self._state = CircuitState.CLOSED
         self._consecutive_failures = 0
         self._last_failure_time: float = 0.0
-        self._probe_in_flight = False
 
     @property
     def name(self) -> str:
@@ -262,27 +267,16 @@ class CircuitBreaker(NotificationChannel):
         return self._state
 
     @property
-    def is_rejecting(self) -> bool:
-        """Whether ``send`` would reject an alert right now without calling the channel."""
-        if self._state == CircuitState.HALF_OPEN:
-            return self._probe_in_flight
-        return (
-            self._state == CircuitState.OPEN
-            and time.monotonic() - self._last_failure_time < self._recovery_timeout
-        )
+    def rejecting_for(self) -> float:
+        """Seconds ``send`` keeps rejecting without calling the channel (0 if it would call it)."""
+        if self._state != CircuitState.OPEN:
+            return 0.0
+        return max(0.0, self._recovery_timeout - (time.monotonic() - self._last_failure_time))
 
     async def close(self) -> None:
         await self._channel.close()
 
     async def send(self, alert: Alert) -> bool:
-        if self._state == CircuitState.HALF_OPEN and self._probe_in_flight:
-            logger.debug(
-                "Circuit breaker %s: probe in flight, rejecting alert %s",
-                self.name,
-                alert.alert_id,
-            )
-            return False
-
         if self._state == CircuitState.OPEN:
             if time.monotonic() - self._last_failure_time >= self._recovery_timeout:
                 self._state = CircuitState.HALF_OPEN
@@ -298,13 +292,7 @@ class CircuitBreaker(NotificationChannel):
                 )
                 return False
 
-        probing = self._state == CircuitState.HALF_OPEN
-        self._probe_in_flight = probing
-        try:
-            success = await self._channel.send(alert)
-        finally:
-            if probing:
-                self._probe_in_flight = False
+        success = await self._channel.send(alert)
 
         if success:
             if self._state == CircuitState.HALF_OPEN:

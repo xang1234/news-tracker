@@ -60,12 +60,6 @@ class NotificationConfig(BaseSettings):
         le=168,
         description="TTL for queued retry items",
     )
-    max_concurrency: int = Field(
-        default=16,
-        ge=1,
-        le=256,
-        description="Maximum alerts dispatched concurrently by dispatch_batch",
-    )
 
 
 class NotificationDispatcher:
@@ -108,7 +102,11 @@ class NotificationDispatcher:
         await asyncio.gather(*(ch.close() for ch in self._channels), return_exceptions=True)
 
     async def dispatch(self, alert: Alert) -> list[tuple[str, bool]]:
-        """Send an alert to all configured channels concurrently.
+        """Send an alert to all configured channels.
+
+        Channels are independent (each has its own breaker and fallback queue
+        key), so they are tried concurrently. ``dispatch_batch`` still sends
+        alerts one at a time, so each channel receives them in order.
 
         Args:
             alert: Alert to deliver.
@@ -116,41 +114,34 @@ class NotificationDispatcher:
         Returns:
             List of (channel_name, success) tuples, in channel order.
         """
+        sent = await asyncio.gather(*(self._send_with_retry(ch, alert) for ch in self._channels))
+        results = [(ch.name, ok) for ch, ok in zip(self._channels, sent, strict=True)]
 
-        async def deliver(channel: CircuitBreaker) -> tuple[str, bool]:
-            success = await self._send_with_retry(channel, alert)
-            if not success:
-                await self._queue_for_retry(alert, channel.name)
-            return channel.name, success
+        for name, ok in results:
+            if not ok:
+                await self._queue_for_retry(alert, name)
 
-        results = list(await asyncio.gather(*(deliver(ch) for ch in self._channels)))
         self._record_delivery(alert, results)
         return results
 
     async def dispatch_batch(self, alerts: list[Alert]) -> None:
-        """Send a batch of alerts concurrently, isolating failures per-alert.
+        """Send a batch of alerts, isolating failures per-alert.
 
         Each alert is dispatched independently — a failure for one alert
-        does not affect delivery of others. At most
-        ``config.max_concurrency`` alerts are in flight at once.
+        does not affect delivery of others.
 
         Args:
             alerts: Alerts to deliver.
         """
-        slots = asyncio.Semaphore(self._config.max_concurrency)
-
-        async def dispatch_one(alert: Alert) -> None:
-            async with slots:
-                try:
-                    await self.dispatch(alert)
-                except Exception as e:
-                    logger.error(
-                        "Unexpected error dispatching alert %s: %s",
-                        alert.alert_id,
-                        e,
-                    )
-
-        await asyncio.gather(*(dispatch_one(alert) for alert in alerts))
+        for alert in alerts:
+            try:
+                await self.dispatch(alert)
+            except Exception as e:
+                logger.error(
+                    "Unexpected error dispatching alert %s: %s",
+                    alert.alert_id,
+                    e,
+                )
 
     async def _send_with_retry(
         self,
@@ -159,9 +150,10 @@ class NotificationDispatcher:
     ) -> bool:
         """Attempt to send with configured retries.
 
-        Stops without sleeping once the channel's circuit breaker rejects
-        sends: retrying an OPEN breaker cannot succeed before its recovery
-        timeout, so the alert goes straight to the fallback queue.
+        Skips the remaining attempts, and the sleeps between them, only when
+        the circuit breaker will still be OPEN at the last one: each of them
+        would be rejected without reaching the channel, so waiting cannot
+        change the result.
 
         Args:
             channel: Target notification channel.
@@ -174,13 +166,8 @@ class NotificationDispatcher:
         max_attempts = self._config.retry_max_attempts
 
         for attempt in range(max_attempts):
-            if channel.is_rejecting:
-                logger.info(
-                    "Circuit breaker %s is open; skipping retries for alert %s",
-                    channel.name,
-                    alert.alert_id,
-                )
-                return False
+            if self._rejects_through_backoff(channel, attempt):
+                break
 
             try:
                 success = await channel.send(alert)
@@ -201,8 +188,10 @@ class NotificationDispatcher:
                     e,
                 )
 
-            # Wait before retry (if not the last attempt and the breaker still allows it)
-            if attempt < max_attempts - 1 and not channel.is_rejecting:
+            # Wait before retry (if not the last attempt and a retry can still land)
+            if attempt < max_attempts - 1:
+                if self._rejects_through_backoff(channel, attempt):
+                    break
                 delay = delays[attempt] if attempt < len(delays) else delays[-1]
                 await asyncio.sleep(delay)
 
@@ -213,6 +202,19 @@ class NotificationDispatcher:
             channel.name,
         )
         return False
+
+    def _rejects_through_backoff(self, channel: CircuitBreaker, attempt: int) -> bool:
+        """Whether the breaker still rejects when the last attempt would run.
+
+        From ``attempt`` on, the attempts left run at most the sum of the
+        remaining retry delays from now.
+        """
+        delays = self._config.retry_delays
+        backoff = sum(
+            delays[j] if j < len(delays) else delays[-1]
+            for j in range(attempt, self._config.retry_max_attempts - 1)
+        )
+        return channel.rejecting_for > backoff
 
     async def _queue_for_retry(self, alert: Alert, channel_name: str) -> None:
         """Push a failed alert to Redis for later retry.
