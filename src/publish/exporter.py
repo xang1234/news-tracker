@@ -99,19 +99,19 @@ def compute_bundle_checksum(lines: list[str]) -> str:
     return _checksum_and_size(lines)[0]
 
 
-def _checksum_and_size(lines: list[str]) -> tuple[str, int]:
+def _checksum_and_size(lines: list[str], chunk_lines: int = 1024) -> tuple[str, int]:
     """SHA-256 and byte length of ``"\n".join(lines).encode("utf-8")``.
 
-    Hashes line by line, so the joined string and its bytes (two more copies
-    of the whole bundle) are never built.
+    Hashes ``chunk_lines`` lines at a time, so the joined string and its bytes
+    (two more copies of the whole bundle) are never built, while the hashing
+    still runs in a few large C calls rather than one per line.
     """
     digest = hashlib.sha256()
     size = 0
-    for index, line in enumerate(lines):
-        if index:
-            digest.update(b"\n")
-            size += 1
-        data = line.encode("utf-8")
+    for start in range(0, len(lines), chunk_lines):
+        data = "\n".join(lines[start : start + chunk_lines]).encode("utf-8")
+        if start:
+            data = b"\n" + data
         digest.update(data)
         size += len(data)
     return f"sha256:{digest.hexdigest()}", size

@@ -494,13 +494,14 @@ class TestContractParity:
         ["caf\u00e9 \u2211", "\u53f0\u7063 fab", "\U0001f680 emoji"],  # 2-, 3- and 4-byte UTF-8
     ],
 )
-def test_checksum_and_size_match_joined_bytes(lines: list[str]) -> None:
+@pytest.mark.parametrize("chunk_lines", [1, 2, 1024])
+def test_checksum_and_size_match_joined_bytes(lines: list[str], chunk_lines: int) -> None:
     import hashlib
 
     from src.publish.exporter import _checksum_and_size
 
     expected = "\n".join(lines).encode("utf-8")
-    assert _checksum_and_size(lines) == (
+    assert _checksum_and_size(lines, chunk_lines=chunk_lines) == (
         f"sha256:{hashlib.sha256(expected).hexdigest()}",
         len(expected),
     )
