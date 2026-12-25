@@ -302,21 +302,18 @@ class ThemeRankingService:
             strategy or self._config.default_strategy  # type: ignore[assignment]
         )
 
-        # Fetch all themes
-        themes = await self._theme_repo.get_all(limit=1000)
+        # Fetch all themes without unused 768-dim centroids
+        themes = await self._theme_repo.get_all(limit=1000, include_centroid=False)
+        if not themes:
+            return []
 
-        # Fetch latest metrics for each theme (last 1 day)
+        # Batch fetch latest metrics for all themes in a single query (last 1 day)
         today = date.today()
         yesterday = today - timedelta(days=1)
-        metrics_map: dict[str, ThemeMetrics] = {}
-
-        for theme in themes:
-            metrics_list = await self._theme_repo.get_metrics_range(
-                theme.theme_id, yesterday, today
-            )
-            if metrics_list:
-                # Use the most recent entry
-                metrics_map[theme.theme_id] = metrics_list[-1]
+        theme_ids = [theme.theme_id for theme in themes]
+        metrics_map = await self._theme_repo.get_latest_metrics_batch(
+            theme_ids, yesterday, today
+        )
 
         ranked = self.rank_themes(
             themes,

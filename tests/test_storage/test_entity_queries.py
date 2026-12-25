@@ -257,3 +257,100 @@ class TestMergeEntity:
         assert mock_db.fetchval.called
         sql = mock_db.fetchval.call_args[0][0]
         assert "UPDATE" in sql or "update" in sql.lower()
+
+
+# ── slim projections & batch events ──────────────
+
+
+class TestSlimDocumentProjections:
+    """Tests for list_documents_by_theme, list_documents_by_entity, and batch events."""
+
+    @pytest.mark.asyncio
+    async def test_list_documents_by_theme_omits_vectors_and_raw_data(self, repo, mock_db):
+        mock_db.fetch.return_value = [
+            {
+                "id": "doc_1",
+                "platform": "news",
+                "title": "Title",
+                "content_preview": "Preview",
+                "url": "https://example.com",
+                "author_name": "Author",
+                "tickers": ["NVDA"],
+                "authority_score": 0.8,
+                "sentiment": '{"label": "positive", "confidence": 0.9}',
+                "timestamp": datetime(2026, 2, 5, tzinfo=UTC),
+            }
+        ]
+
+        docs = await repo.list_documents_by_theme(
+            "theme_1", limit=25, offset=50, platform="news", min_authority=0.5
+        )
+        assert len(docs) == 1
+        assert docs[0]["id"] == "doc_1"
+        assert docs[0]["sentiment"]["label"] == "positive"
+
+        sql = mock_db.fetch.call_args[0][0]
+        assert "SELECT *" not in sql
+        assert "embedding" not in sql
+        assert "raw_data" not in sql
+        assert "LEFT(content, 300)" in sql
+        assert "LIMIT $4 OFFSET $5" in sql
+
+    @pytest.mark.asyncio
+    async def test_list_documents_by_entity_pushes_platform_and_offset(self, repo, mock_db):
+        mock_db.fetch.return_value = []
+
+        await repo.list_documents_by_entity(
+            entity_type="COMPANY",
+            entity_normalized="NVIDIA",
+            limit=20,
+            offset=40,
+            platform="twitter",
+        )
+
+        args = mock_db.fetch.call_args[0]
+        sql = args[0]
+        assert "SELECT *" not in sql
+        assert "embedding" not in sql
+        assert "raw_data" not in sql
+        assert "LEFT(content, 300)" in sql
+        assert "platform = $2" in sql
+        assert "LIMIT $3 OFFSET $4" in sql
+        assert args[2] == "twitter"
+        assert args[3] == 20
+        assert args[4] == 40
+
+    @pytest.mark.asyncio
+    async def test_get_events_by_tickers_batch_single_gin_scan(self, repo, mock_db):
+        ts = datetime(2026, 2, 5, tzinfo=UTC)
+        mock_db.fetch.return_value = [
+            {
+                "event_id": "evt_1",
+                "doc_id": "doc_1",
+                "event_type": "product_launch",
+                "actor": "NVIDIA",
+                "action": "launched",
+                "object": "Blackwell",
+                "time_ref": "Q1",
+                "quantity": None,
+                "tickers": ["NVDA"],
+                "confidence": 0.9,
+                "span_start": 0,
+                "span_end": 10,
+                "extractor_version": "v1",
+                "created_at": ts,
+            }
+        ]
+
+        result = await repo.get_events_by_tickers_batch(
+            {"theme_1": ["NVDA"], "theme_2": []},
+            since=ts,
+            until=ts,
+            limit_per_group=60,
+        )
+        assert len(result["theme_1"]) == 1
+        assert result["theme_2"] == []
+        mock_db.fetch.assert_awaited_once()
+        sql = mock_db.fetch.call_args[0][0]
+        assert "tickers && $1::text[]" in sql
+        assert "ORDER BY created_at DESC" in sql

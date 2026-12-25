@@ -9,7 +9,6 @@ import pytest
 from src.api.routes.themes import _normal_exception_or_raise
 from src.factors.regimes import FactorRegimeContext
 from src.graph.propagation import PropagationImpact
-from src.ingestion.schemas import EngagementMetrics, NormalizedDocument, Platform
 from src.narrative.schemas import NarrativeRun, NarrativeRunBucket
 from src.sentiment.aggregation import AggregatedSentiment
 from tests.test_api.conftest import _make_metrics, _make_theme
@@ -110,6 +109,7 @@ class TestListThemes:
         mock_theme_repo.get_all.assert_called_once_with(
             lifecycle_stages=["accelerating"],
             limit=50 + 0,
+            include_centroid=False,
         )
 
     def test_pagination(self, client, mock_theme_repo):
@@ -185,8 +185,10 @@ class TestNarrativeEndpoints:
         mock_narrative_repo.list_global_momentum.return_value = [
             {"run": run, "theme_name": "gpu_nvidia_hbm"},
         ]
-        mock_narrative_repo.get_recent_alerts.return_value = []
-        mock_narrative_repo.get_recent_buckets.return_value = [_make_narrative_bucket(run.run_id)]
+        mock_narrative_repo.get_recent_alerts_batch.return_value = {run.run_id: []}
+        mock_narrative_repo.get_recent_buckets_batch.return_value = {
+            run.run_id: [_make_narrative_bucket(run.run_id)]
+        }
 
         resp = client.get("/themes/momentum")
         assert resp.status_code == 200
@@ -195,13 +197,48 @@ class TestNarrativeEndpoints:
         assert data["runs"][0]["run_id"] == run.run_id
         assert data["runs"][0]["theme_name"] == "gpu_nvidia_hbm"
         assert data["runs"][0]["top_tickers"][0] == {"ticker": "NVDA", "count": 8}
+        mock_narrative_repo.list_global_momentum.assert_awaited_once_with(
+            limit=20,
+            include_centroid=False,
+        )
+        mock_narrative_repo.get_recent_alerts_batch.assert_awaited_once_with(
+            [run.run_id],
+            limit_per_run=3,
+        )
+        mock_narrative_repo.get_recent_buckets_batch.assert_awaited_once_with(
+            [run.run_id],
+            limit_per_run=12,
+        )
+        mock_narrative_repo.get_recent_alerts.assert_not_called()
+        mock_narrative_repo.get_recent_buckets.assert_not_called()
+
+    def test_get_momentum_many_runs_uses_o1_batch_calls(self, client, mock_narrative_repo):
+        runs = [_make_narrative_run(f"run_{i:03d}", f"theme_{i:03d}") for i in range(50)]
+        mock_narrative_repo.list_global_momentum.return_value = [
+            {"run": run, "theme_name": f"theme_{i:03d}"} for i, run in enumerate(runs)
+        ]
+        mock_narrative_repo.get_recent_alerts_batch.return_value = {r.run_id: [] for r in runs}
+        mock_narrative_repo.get_recent_buckets_batch.return_value = {
+            r.run_id: [_make_narrative_bucket(r.run_id)] for r in runs
+        }
+
+        resp = client.get("/themes/momentum?limit=50")
+        assert resp.status_code == 200
+        assert resp.json()["total"] == 50
+        assert mock_narrative_repo.list_global_momentum.await_count == 1
+        assert mock_narrative_repo.get_recent_alerts_batch.await_count == 1
+        assert mock_narrative_repo.get_recent_buckets_batch.await_count == 1
+        mock_narrative_repo.get_recent_alerts.assert_not_called()
+        mock_narrative_repo.get_recent_buckets.assert_not_called()
 
     def test_get_theme_narratives(self, client, mock_theme_repo, mock_narrative_repo):
         mock_theme_repo.get_by_id.return_value = _make_theme()
         run = _make_narrative_run()
         mock_narrative_repo.list_theme_runs.return_value = [run]
-        mock_narrative_repo.get_recent_alerts.return_value = []
-        mock_narrative_repo.get_recent_buckets.return_value = [_make_narrative_bucket(run.run_id)]
+        mock_narrative_repo.get_recent_alerts_batch.return_value = {run.run_id: []}
+        mock_narrative_repo.get_recent_buckets_batch.return_value = {
+            run.run_id: [_make_narrative_bucket(run.run_id)]
+        }
 
         resp = client.get("/themes/theme_abc123/narratives")
         assert resp.status_code == 200
@@ -209,6 +246,10 @@ class TestNarrativeEndpoints:
         assert data["theme_id"] == "theme_abc123"
         assert data["total"] == 1
         assert data["runs"][0]["run_id"] == run.run_id
+        mock_narrative_repo.get_recent_alerts_batch.assert_awaited_once()
+        mock_narrative_repo.get_recent_buckets_batch.assert_awaited_once()
+        mock_narrative_repo.get_recent_alerts.assert_not_called()
+        mock_narrative_repo.get_recent_buckets.assert_not_called()
 
     def test_get_theme_narrative_detail(self, client, mock_theme_repo, mock_narrative_repo):
         run = _make_narrative_run()
@@ -289,48 +330,53 @@ class TestMarketCatalysts:
         mock_narrative_repo.list_global_momentum.return_value = [
             {"run": run, "theme_name": "ai_training_demand"},
         ]
-        mock_theme_repo.get_by_id.return_value = _make_theme(
+        theme = _make_theme(
             name="ai_training_demand",
             lifecycle_stage="accelerating",
             top_tickers=["NVDA", "AMD"],
         )
-        mock_theme_repo.get_metrics_range.return_value = [metric]
-        mock_narrative_repo.get_run_documents.return_value = [
-            {
-                "document_id": "doc_1",
-                "platform": "news_api",
-                "title": "Cloud buyers keep chasing NVIDIA AI capacity",
-                "url": "https://example.com/doc-1",
-                "author_name": "Analyst One",
-                "authority_score": 0.92,
-                "sentiment": {"label": "positive", "confidence": 0.95},
-                "timestamp": datetime(2026, 2, 5, 10, 0, 0, tzinfo=UTC),
-            },
-            {
-                "document_id": "doc_2",
-                "platform": "twitter",
-                "title": "AMD also benefits from the same demand pulse",
-                "url": "https://example.com/doc-2",
-                "author_name": "Analyst Two",
-                "authority_score": 0.61,
-                "sentiment": {"label": "positive", "confidence": 0.8},
-                "timestamp": datetime(2026, 2, 5, 9, 45, 0, tzinfo=UTC),
-            },
-        ]
-        mock_doc_repo.get_events_by_tickers.return_value = [
-            {
-                "event_id": "evt_1",
-                "doc_id": "doc_1",
-                "event_type": "product_launch",
-                "actor": "NVIDIA",
-                "action": "launched",
-                "object": "new AI GPU",
-                "time_ref": "Q1 2026",
-                "tickers": ["NVDA"],
-                "confidence": 0.84,
-                "created_at": datetime(2026, 2, 5, 8, 30, 0, tzinfo=UTC),
-            },
-        ]
+        mock_theme_repo.get_by_ids.return_value = {theme.theme_id: theme}
+        mock_theme_repo.get_latest_metrics_batch.return_value = {theme.theme_id: metric}
+        mock_narrative_repo.get_run_documents_batch.return_value = {
+            run.run_id: [
+                {
+                    "document_id": "doc_1",
+                    "platform": "news_api",
+                    "title": "Cloud buyers keep chasing NVIDIA AI capacity",
+                    "url": "https://example.com/doc-1",
+                    "author_name": "Analyst One",
+                    "authority_score": 0.92,
+                    "sentiment": {"label": "positive", "confidence": 0.95},
+                    "timestamp": datetime(2026, 2, 5, 10, 0, 0, tzinfo=UTC),
+                },
+                {
+                    "document_id": "doc_2",
+                    "platform": "twitter",
+                    "title": "AMD also benefits from the same demand pulse",
+                    "url": "https://example.com/doc-2",
+                    "author_name": "Analyst Two",
+                    "authority_score": 0.61,
+                    "sentiment": {"label": "positive", "confidence": 0.8},
+                    "timestamp": datetime(2026, 2, 5, 9, 45, 0, tzinfo=UTC),
+                },
+            ]
+        }
+        mock_doc_repo.get_events_by_tickers_batch.return_value = {
+            theme.theme_id: [
+                {
+                    "event_id": "evt_1",
+                    "doc_id": "doc_1",
+                    "event_type": "product_launch",
+                    "actor": "NVIDIA",
+                    "action": "launched",
+                    "object": "new AI GPU",
+                    "time_ref": "Q1 2026",
+                    "tickers": ["NVDA"],
+                    "confidence": 0.84,
+                    "created_at": datetime(2026, 2, 5, 8, 30, 0, tzinfo=UTC),
+                },
+            ]
+        }
         graph_nodes = {
             "AVGO": SimpleNamespace(node_id="AVGO", node_type="ticker"),
             "MRVL": SimpleNamespace(node_id="MRVL", node_type="ticker"),
@@ -398,6 +444,162 @@ class TestMarketCatalysts:
         assert data["catalysts"] == []
         assert data["total"] == 0
 
+    def test_get_market_catalysts_o1_queries_with_real_repos(self) -> None:
+        """Verify GET /themes/catalysts runs <= 7 SQL queries even with 30 runs."""
+        from fastapi.testclient import TestClient
+
+        from src.api.app import create_app
+        from src.api.auth import verify_api_key
+        from src.api.dependencies import (
+            get_document_repository,
+            get_graph_repository,
+            get_narrative_repository,
+            get_propagation_service,
+            get_theme_repository,
+        )
+        from src.graph.causal_graph import CausalGraph
+        from src.graph.propagation import SentimentPropagation
+        from src.graph.storage import GraphRepository
+        from src.narrative.repository import NarrativeRepository
+        from src.storage.repository import DocumentRepository
+        from src.themes.repository import ThemeRepository
+
+        now = datetime(2026, 2, 5, 10, 0, 0, tzinfo=UTC)
+        queries: list[str] = []
+
+        class _CountingDB:
+            async def fetch(self, sql: str, *args):
+                queries.append(sql)
+                if "FROM narrative_runs nr" in sql:
+                    return [
+                        {
+                            "run_id": f"run_{i:02d}",
+                            "theme_id": f"theme_{i:02d}",
+                            "theme_name": f"theme_name_{i:02d}",
+                            "status": "active",
+                            "label": f"NVDA / AMD {i}",
+                            "started_at": now,
+                            "last_document_at": now,
+                            "closed_at": None,
+                            "doc_count": 10,
+                            "platform_first_seen": {},
+                            "ticker_counts": {"NVDA": 8, "AMD": 4},
+                            "avg_sentiment": 0.4,
+                            "avg_authority": 0.75,
+                            "platform_count": 3,
+                            "current_rate_per_hour": 8.0,
+                            "current_acceleration": 2.0,
+                            "conviction_score": 80.0 - i * 0.5,
+                            "last_signal_at": None,
+                            "metadata": {},
+                            "created_at": now,
+                            "updated_at": now,
+                        }
+                        for i in range(30)
+                    ]
+                if "FROM themes" in sql:
+                    return [
+                        {
+                            "theme_id": f"theme_{i:02d}",
+                            "name": f"theme_name_{i:02d}",
+                            "description": "desc",
+                            "top_keywords": ["gpu"],
+                            "top_tickers": ["NVDA", "AMD"],
+                            "top_entities": [],
+                            "document_count": 20,
+                            "lifecycle_stage": "accelerating",
+                            "created_at": now,
+                            "updated_at": now,
+                            "metadata": {},
+                            "deleted_at": None,
+                        }
+                        for i in range(30)
+                    ]
+                if "FROM theme_metrics" in sql:
+                    return [
+                        {
+                            "theme_id": f"theme_{i:02d}",
+                            "date": date(2026, 2, 5),
+                            "document_count": 10,
+                            "weighted_volume": 100.0,
+                            "sentiment_score": 0.3,
+                            "volume_zscore": 2.0,
+                            "velocity": 0.1,
+                            "acceleration": 0.05,
+                            "avg_authority": 0.8,
+                            "bullish_ratio": 0.7,
+                        }
+                        for i in range(30)
+                    ]
+                if "FROM ranked_nrd" in sql:
+                    return [
+                        {
+                            "run_id": f"run_{i:02d}",
+                            "id": f"doc_{i:02d}",
+                            "platform": "news",
+                            "title": f"Headline {i}",
+                            "content_preview": "Preview",
+                            "url": "https://example.com",
+                            "author_name": "Analyst",
+                            "tickers": ["NVDA"],
+                            "authority_score": 0.85,
+                            "sentiment": {"label": "positive", "confidence": 0.9},
+                            "timestamp": now,
+                            "similarity": 0.9,
+                            "assigned_at": now,
+                        }
+                        for i in range(30)
+                    ]
+                if "FROM causal_edges" in sql:
+                    return [
+                        {
+                            "source": "NVDA",
+                            "target": "AVGO",
+                            "relation": "drives",
+                            "confidence": 0.8,
+                        },
+                        {
+                            "source": "NVDA",
+                            "target": "HBM3E",
+                            "relation": "drives",
+                            "confidence": 0.8,
+                        },
+                    ]
+                if "FROM events" in sql:
+                    return []
+                if "FROM causal_nodes" in sql:
+                    return [{"node_id": "AVGO"}]
+                raise AssertionError(f"Unexpected SQL: {sql}")
+
+            async def fetchrow(self, sql: str, *args):
+                raise AssertionError(f"Unexpected fetchrow: {sql}")
+
+        db = _CountingDB()
+        theme_repo = ThemeRepository(db)  # type: ignore[arg-type]
+        narrative_repo = NarrativeRepository(db)  # type: ignore[arg-type]
+        doc_repo = DocumentRepository(db)  # type: ignore[arg-type]
+        graph_repo = GraphRepository(db)  # type: ignore[arg-type]
+        propagation = SentimentPropagation(CausalGraph(db))  # type: ignore[arg-type]
+
+        app = create_app()
+        app.dependency_overrides[verify_api_key] = lambda: "test-key"
+        app.dependency_overrides[get_theme_repository] = lambda: theme_repo
+        app.dependency_overrides[get_narrative_repository] = lambda: narrative_repo
+        app.dependency_overrides[get_document_repository] = lambda: doc_repo
+        app.dependency_overrides[get_graph_repository] = lambda: graph_repo
+        app.dependency_overrides[get_propagation_service] = lambda: propagation
+
+        with TestClient(app) as test_client:
+            resp = test_client.get("/themes/catalysts?limit=10&days=7")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 10
+        assert len(queries) == 7
+        assert all("centroid" not in q for q in queries)
+        assert data["catalysts"][0]["related_tickers"][0]["ticker"] == "AVGO"
+        assert "HBM3E" not in {t["ticker"] for t in data["catalysts"][0]["related_tickers"]}
+
 
 # ── GET /themes/{theme_id}/documents ─────────────────────
 
@@ -405,35 +607,30 @@ class TestMarketCatalysts:
 class TestGetThemeDocuments:
     """Tests for the get theme documents endpoint."""
 
-    def _make_doc(self, doc_id: str = "news_article1") -> NormalizedDocument:
-        """Create a minimal NormalizedDocument."""
-        return NormalizedDocument(
-            id=doc_id,
-            platform=Platform.NEWS,
-            url="https://example.com/article",
-            timestamp=datetime(2026, 2, 5, 10, 0, 0, tzinfo=UTC),
-            fetched_at=datetime(2026, 2, 5, 10, 0, 0, tzinfo=UTC),
-            author_id="author1",
-            author_name="Jane Doe",
-            content=(
+    def _make_slim_doc(self, doc_id: str = "news_article1") -> dict:
+        """Create a slim projected document dict as returned by list_documents_by_theme."""
+        return {
+            "id": doc_id,
+            "platform": "news",
+            "url": "https://example.com/article",
+            "timestamp": datetime(2026, 2, 5, 10, 0, 0, tzinfo=UTC),
+            "author_name": "Jane Doe",
+            "content_preview": (
                 "NVIDIA announced new HBM3E support for H200 GPUs with improved memory bandwidth."
             ),
-            content_type="article",
-            title="NVIDIA HBM3E Announcement",
-            engagement=EngagementMetrics(likes=100, shares=50, comments=20),
-            tickers_mentioned=["NVDA"],
-            authority_score=0.85,
-            sentiment={
+            "title": "NVIDIA HBM3E Announcement",
+            "tickers": ["NVDA"],
+            "authority_score": 0.85,
+            "sentiment": {
                 "label": "positive",
                 "confidence": 0.92,
                 "scores": {"positive": 0.92, "negative": 0.03, "neutral": 0.05},
             },
-            theme_ids=["theme_abc123"],
-        )
+        }
 
     def test_returns_documents(self, client, mock_theme_repo, mock_doc_repo):
         mock_theme_repo.get_by_id.return_value = _make_theme()
-        mock_doc_repo.get_documents_by_theme.return_value = [self._make_doc()]
+        mock_doc_repo.list_documents_by_theme.return_value = [self._make_slim_doc()]
 
         resp = client.get("/themes/theme_abc123/documents")
         assert resp.status_code == 200
@@ -448,12 +645,13 @@ class TestGetThemeDocuments:
         assert doc["authority_score"] == 0.85
         assert doc["sentiment_label"] == "positive"
         assert doc["sentiment_confidence"] == 0.92
+        mock_doc_repo.get_documents_by_theme.assert_not_called()
 
     def test_content_preview_truncated(self, client, mock_theme_repo, mock_doc_repo):
-        doc = self._make_doc()
-        doc.content = "X" * 500
+        doc = self._make_slim_doc()
+        doc["content_preview"] = "X" * 300
         mock_theme_repo.get_by_id.return_value = _make_theme()
-        mock_doc_repo.get_documents_by_theme.return_value = [doc]
+        mock_doc_repo.list_documents_by_theme.return_value = [doc]
 
         resp = client.get("/themes/theme_abc123/documents")
         preview = resp.json()["documents"][0]["content_preview"]
@@ -467,11 +665,11 @@ class TestGetThemeDocuments:
 
     def test_platform_filter(self, client, mock_theme_repo, mock_doc_repo):
         mock_theme_repo.get_by_id.return_value = _make_theme()
-        mock_doc_repo.get_documents_by_theme.return_value = []
+        mock_doc_repo.list_documents_by_theme.return_value = []
 
         resp = client.get("/themes/theme_abc123/documents?platform=twitter")
         assert resp.status_code == 200
-        mock_doc_repo.get_documents_by_theme.assert_called_once_with(
+        mock_doc_repo.list_documents_by_theme.assert_called_once_with(
             theme_id="theme_abc123",
             limit=50,
             offset=0,
@@ -481,11 +679,11 @@ class TestGetThemeDocuments:
 
     def test_min_authority_filter(self, client, mock_theme_repo, mock_doc_repo):
         mock_theme_repo.get_by_id.return_value = _make_theme()
-        mock_doc_repo.get_documents_by_theme.return_value = []
+        mock_doc_repo.list_documents_by_theme.return_value = []
 
         resp = client.get("/themes/theme_abc123/documents?min_authority=0.5")
         assert resp.status_code == 200
-        mock_doc_repo.get_documents_by_theme.assert_called_once_with(
+        mock_doc_repo.list_documents_by_theme.assert_called_once_with(
             theme_id="theme_abc123",
             limit=50,
             offset=0,
@@ -495,11 +693,11 @@ class TestGetThemeDocuments:
 
     def test_pagination(self, client, mock_theme_repo, mock_doc_repo):
         mock_theme_repo.get_by_id.return_value = _make_theme()
-        mock_doc_repo.get_documents_by_theme.return_value = []
+        mock_doc_repo.list_documents_by_theme.return_value = []
 
         resp = client.get("/themes/theme_abc123/documents?limit=10&offset=20")
         assert resp.status_code == 200
-        mock_doc_repo.get_documents_by_theme.assert_called_once_with(
+        mock_doc_repo.list_documents_by_theme.assert_called_once_with(
             theme_id="theme_abc123",
             limit=10,
             offset=20,
@@ -508,10 +706,10 @@ class TestGetThemeDocuments:
         )
 
     def test_doc_without_sentiment(self, client, mock_theme_repo, mock_doc_repo):
-        doc = self._make_doc()
-        doc.sentiment = None
+        doc = self._make_slim_doc()
+        doc["sentiment"] = None
         mock_theme_repo.get_by_id.return_value = _make_theme()
-        mock_doc_repo.get_documents_by_theme.return_value = [doc]
+        mock_doc_repo.list_documents_by_theme.return_value = [doc]
 
         resp = client.get("/themes/theme_abc123/documents")
         item = resp.json()["documents"][0]
