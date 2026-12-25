@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { Bell, AlertTriangle, CheckCircle, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
 import { AlertCard, AlertCardSkeleton } from '@/components/domain/AlertCard';
+import { VirtualList } from '@/components/ui/VirtualList';
 import {
   AlertFilters,
 } from '@/components/domain/AlertFilters';
@@ -14,8 +15,13 @@ import {
   useAlerts,
   useAcknowledgeAlert,
   type AlertFilters as ApiAlertFilters,
+  type AlertItem,
 } from '@/api/hooks/useAlerts';
 import { latency } from '@/lib/formatters';
+
+function getAlertKey(alert: AlertItem) {
+  return alert.alert_id;
+}
 
 function buildApiFilters(f: AlertFilterValues, offset: number): ApiAlertFilters {
   return {
@@ -33,9 +39,32 @@ export default function Alerts() {
   const [filters, setFilters] = useState<AlertFilterValues>(DEFAULT_ALERT_FILTERS);
   const [offset, setOffset] = useState(0);
 
-  const apiFilters = buildApiFilters(filters, offset);
+  const apiFilters = useMemo(() => buildApiFilters(filters, offset), [filters, offset]);
   const { data, isLoading, isError, error } = useAlerts(apiFilters);
-  const acknowledge = useAcknowledgeAlert();
+  const { mutate: acknowledgeAlert } = useAcknowledgeAlert();
+  const [acknowledgingIds, setAcknowledgingIds] = useState<ReadonlySet<string>>(() => new Set());
+
+  const handleAcknowledge = useCallback(
+    (alertId: string) => {
+      setAcknowledgingIds((prev) => {
+        if (prev.has(alertId)) return prev;
+        const next = new Set(prev);
+        next.add(alertId);
+        return next;
+      });
+      acknowledgeAlert(alertId, {
+        onSettled: () => {
+          setAcknowledgingIds((prev) => {
+            if (!prev.has(alertId)) return prev;
+            const next = new Set(prev);
+            next.delete(alertId);
+            return next;
+          });
+        },
+      });
+    },
+    [acknowledgeAlert],
+  );
 
   function handleFilterChange(next: AlertFilterValues) {
     setFilters(next);
@@ -51,8 +80,28 @@ export default function Alerts() {
   const hasPrev = offset > 0;
 
   // Stats
-  const criticalCount = data?.alerts.filter((a) => a.severity === 'critical').length ?? 0;
-  const unackCount = data?.alerts.filter((a) => !a.acknowledged).length ?? 0;
+  const { criticalCount, unackCount } = useMemo(() => {
+    const alerts = data?.alerts;
+    if (!alerts) return { criticalCount: 0, unackCount: 0 };
+    let critical = 0;
+    let unack = 0;
+    for (const a of alerts) {
+      if (a.severity === 'critical') critical++;
+      if (!a.acknowledged) unack++;
+    }
+    return { criticalCount: critical, unackCount: unack };
+  }, [data?.alerts]);
+
+  const renderAlert = useCallback(
+    (alert: AlertItem) => (
+      <AlertCard
+        alert={alert}
+        onAcknowledge={handleAcknowledge}
+        isAcknowledging={acknowledgingIds.has(alert.alert_id)}
+      />
+    ),
+    [handleAcknowledge, acknowledgingIds],
+  );
 
   const activeFilterCount = [
     filters.severity,
@@ -145,16 +194,13 @@ export default function Alerts() {
           )}
 
           {data && data.alerts.length > 0 && (
-            <div className="space-y-3">
-              {data.alerts.map((alert) => (
-                <AlertCard
-                  key={alert.alert_id}
-                  alert={alert}
-                  onAcknowledge={(id) => acknowledge.mutate(id)}
-                  isAcknowledging={acknowledge.isPending}
-                />
-              ))}
-            </div>
+            <VirtualList
+              items={data.alerts}
+              estimateSize={180}
+              gap={12}
+              getItemKey={getAlertKey}
+              renderItem={renderAlert}
+            />
           )}
         </div>
 

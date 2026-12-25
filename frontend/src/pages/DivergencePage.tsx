@@ -1,14 +1,24 @@
-import { useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, ChevronLeft, ChevronRight, Info, ShieldAlert, Split } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
+import { VirtualList } from '@/components/ui/VirtualList';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn } from '@/lib/utils';
 import { timeAgo, latency } from '@/lib/formatters';
 import { SEVERITY_COLORS, DIVERGENCE_REASON_COLORS } from '@/lib/constants';
 import { useDivergences, type DivergenceFilters, type DivergenceItem } from '@/api/hooks/useDivergence';
 
 const PAGE_SIZE = 20;
+
+function getDivergenceKey(d: DivergenceItem) {
+  return d.id;
+}
+
+function renderDivergenceCard(d: DivergenceItem) {
+  return <DivergenceCard divergence={d} />;
+}
 
 export default function DivergencePage() {
   const [severity, setSeverity] = useState('');
@@ -17,14 +27,20 @@ export default function DivergencePage() {
   const [theme, setTheme] = useState('');
   const [offset, setOffset] = useState(0);
 
-  const filters: DivergenceFilters = {
-    severity: severity || undefined,
-    reason_code: reasonCode || undefined,
-    issuer: issuer || undefined,
-    theme: theme || undefined,
-    limit: PAGE_SIZE,
-    offset,
-  };
+  const debouncedIssuer = useDebouncedValue(issuer, 250);
+  const debouncedTheme = useDebouncedValue(theme, 250);
+
+  const filters = useMemo<DivergenceFilters>(
+    () => ({
+      severity: severity || undefined,
+      reason_code: reasonCode || undefined,
+      issuer: debouncedIssuer || undefined,
+      theme: debouncedTheme || undefined,
+      limit: PAGE_SIZE,
+      offset,
+    }),
+    [severity, reasonCode, debouncedIssuer, debouncedTheme, offset],
+  );
 
   const { data, isLoading, isError, error } = useDivergences(filters);
 
@@ -198,11 +214,13 @@ export default function DivergencePage() {
           )}
 
           {data && data.divergences.length > 0 && (
-            <div className="space-y-3">
-              {data.divergences.map((d) => (
-                <DivergenceCard key={d.id} divergence={d} />
-              ))}
-            </div>
+            <VirtualList
+              items={data.divergences}
+              estimateSize={180}
+              gap={12}
+              getItemKey={getDivergenceKey}
+              renderItem={renderDivergenceCard}
+            />
           )}
         </div>
 
@@ -241,7 +259,11 @@ export default function DivergencePage() {
 
 // ── Divergence Card ──
 
-function DivergenceCard({ divergence }: { divergence: DivergenceItem }) {
+const DivergenceCard = memo(function DivergenceCard({
+  divergence,
+}: {
+  divergence: DivergenceItem;
+}) {
   const d = divergence;
   const reasonClass = DIVERGENCE_REASON_COLORS[d.reason] ?? 'bg-slate-500/20 text-slate-400';
   const severityClass = SEVERITY_COLORS[d.severity] ?? 'bg-slate-500/20 text-slate-400';
@@ -322,4 +344,4 @@ function DivergenceCard({ divergence }: { divergence: DivergenceItem }) {
       )}
     </div>
   );
-}
+});

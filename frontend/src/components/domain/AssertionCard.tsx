@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { cn } from '@/lib/utils';
 import { pct, timeAgo, assertionVerdict } from '@/lib/formatters';
 import { ASSERTION_STATUS_COLORS } from '@/lib/constants';
@@ -33,7 +34,11 @@ const PREDICATE_COLORS: Record<string, string> = {
   invests_in: 'bg-indigo-500/20 text-indigo-400',
 };
 
-export function AssertionCard({ assertion, isSelected, onClick }: AssertionCardProps) {
+export const AssertionCard = memo(function AssertionCard({
+  assertion,
+  isSelected,
+  onClick,
+}: AssertionCardProps) {
   const statusColor = ASSERTION_STATUS_COLORS[assertion.status] ?? 'bg-slate-500/20 text-slate-400';
   const predicateColor = PREDICATE_COLORS[assertion.predicate] ?? 'bg-secondary text-muted-foreground';
   const confidencePct = Math.round(assertion.confidence * 100);
@@ -109,7 +114,7 @@ export function AssertionCard({ assertion, isSelected, onClick }: AssertionCardP
       </div>
     </div>
   );
-}
+});
 
 export function AssertionCardSkeleton() {
   return (

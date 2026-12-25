@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Users, TrendingUp, Hash, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
 import { EntityCard, EntityCardSkeleton } from '@/components/domain/EntityCard';
 import { TrendingEntityCard, TrendingEntityCardSkeleton } from '@/components/domain/TrendingEntityCard';
+import { VirtualList } from '@/components/ui/VirtualList';
 import {
   EntityFilters,
   DEFAULT_ENTITY_FILTERS,
@@ -15,9 +16,16 @@ import {
   useEntityStats,
   useTrendingEntities,
   type EntityFilters as ApiEntityFilters,
+  type EntitySummaryItem,
+  type TrendingEntityItem,
 } from '@/api/hooks/useEntities';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { latency } from '@/lib/formatters';
 import { cn } from '@/lib/utils';
+
+function getEntityKey(e: { type: string; normalized: string }) {
+  return `${e.type}:${e.normalized}`;
+}
 
 type Tab = 'all' | 'trending';
 
@@ -38,15 +46,64 @@ export default function Entities() {
   const [filters, setFilters] = useState<EntityFilterValues>(DEFAULT_ENTITY_FILTERS);
   const [offset, setOffset] = useState(0);
 
-  const apiFilters = buildApiFilters(filters, offset);
-  const { data, isLoading, isError, error } = useEntities(apiFilters);
+  const debouncedSearch = useDebouncedValue(filters.search, 250);
+  const apiFilters = useMemo<ApiEntityFilters>(
+    () =>
+      buildApiFilters(
+        {
+          entity_type: filters.entity_type,
+          sort: filters.sort,
+          limit: filters.limit,
+          search: debouncedSearch,
+        },
+        offset,
+      ),
+    [filters.entity_type, filters.sort, filters.limit, debouncedSearch, offset],
+  );
+  const { data, isLoading, isError, error } = useEntities(apiFilters, tab === 'all');
   const stats = useEntityStats();
-  const trending = useTrendingEntities();
+  const trending = useTrendingEntities(tab === 'trending');
 
-  function handleFilterChange(next: EntityFilterValues) {
+  const handleFilterChange = useCallback((next: EntityFilterValues) => {
     setFilters(next);
     setOffset(0);
-  }
+  }, []);
+
+  const renderEntityCard = useCallback(
+    (e: EntitySummaryItem) => (
+      <EntityCard
+        type={e.type}
+        normalized={e.normalized}
+        mention_count={e.mention_count}
+        first_seen={e.first_seen}
+        last_seen={e.last_seen}
+        onClick={() =>
+          navigate(
+            `/entities/${encodeURIComponent(e.type)}/${encodeURIComponent(e.normalized)}`,
+          )
+        }
+      />
+    ),
+    [navigate],
+  );
+
+  const renderTrendingCard = useCallback(
+    (e: TrendingEntityItem) => (
+      <TrendingEntityCard
+        type={e.type}
+        normalized={e.normalized}
+        recent_count={e.recent_count}
+        baseline_count={e.baseline_count}
+        spike_ratio={e.spike_ratio}
+        onClick={() =>
+          navigate(
+            `/entities/${encodeURIComponent(e.type)}/${encodeURIComponent(e.normalized)}`,
+          )
+        }
+      />
+    ),
+    [navigate],
+  );
 
   // Pagination
   const total = data?.total ?? 0;
@@ -162,23 +219,13 @@ export default function Entities() {
               )}
 
               {data && data.entities.length > 0 && (
-                <div className="space-y-3">
-                  {data.entities.map((e) => (
-                    <EntityCard
-                      key={`${e.type}:${e.normalized}`}
-                      type={e.type}
-                      normalized={e.normalized}
-                      mention_count={e.mention_count}
-                      first_seen={e.first_seen}
-                      last_seen={e.last_seen}
-                      onClick={() =>
-                        navigate(
-                          `/entities/${encodeURIComponent(e.type)}/${encodeURIComponent(e.normalized)}`,
-                        )
-                      }
-                    />
-                  ))}
-                </div>
+                <VirtualList
+                  items={data.entities}
+                  estimateSize={100}
+                  gap={12}
+                  getItemKey={getEntityKey}
+                  renderItem={renderEntityCard}
+                />
               )}
             </div>
 
@@ -241,23 +288,13 @@ export default function Entities() {
             )}
 
             {trending.data && trending.data.trending.length > 0 && (
-              <div className="space-y-3">
-                {trending.data.trending.map((e) => (
-                  <TrendingEntityCard
-                    key={`${e.type}:${e.normalized}`}
-                    type={e.type}
-                    normalized={e.normalized}
-                    recent_count={e.recent_count}
-                    baseline_count={e.baseline_count}
-                    spike_ratio={e.spike_ratio}
-                    onClick={() =>
-                      navigate(
-                        `/entities/${encodeURIComponent(e.type)}/${encodeURIComponent(e.normalized)}`,
-                      )
-                    }
-                  />
-                ))}
-              </div>
+              <VirtualList
+                items={trending.data.trending}
+                estimateSize={100}
+                gap={12}
+                getItemKey={getEntityKey}
+                renderItem={renderTrendingCard}
+              />
             )}
           </div>
         )}

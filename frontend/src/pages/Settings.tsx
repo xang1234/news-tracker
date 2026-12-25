@@ -1,10 +1,11 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Radio, Plus, Upload, ChevronLeft, ChevronRight, RefreshCw, Shield } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
 import { SourcesTable, SourcesTableSkeleton } from '@/components/domain/SourcesTable';
 import { SecuritiesTable, SecuritiesTableSkeleton } from '@/components/domain/SecuritiesTable';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import {
   SourcesFilters,
   DEFAULT_SOURCES_FILTERS,
@@ -75,20 +76,34 @@ export default function Settings() {
   const [bulkOpen, setBulkOpen] = useState(false);
   const [editItem, setEditItem] = useState<SourceItem | null>(null);
 
-  const srcApiFilters = buildSourceApiFilters(srcFilters, srcOffset);
-  const sources = useSources(srcApiFilters);
+  const debouncedSrcSearch = useDebouncedValue(srcFilters.search, 250);
+  const srcApiFilters = useMemo<ApiSourceFilters>(
+    () =>
+      buildSourceApiFilters(
+        {
+          platform: srcFilters.platform,
+          activeOnly: srcFilters.activeOnly,
+          limit: srcFilters.limit,
+          search: debouncedSrcSearch,
+        },
+        srcOffset,
+      ),
+    [srcFilters.platform, srcFilters.activeOnly, srcFilters.limit, debouncedSrcSearch, srcOffset],
+  );
+  const sources = useSources(srcApiFilters, activeTab === 'sources');
   const createMutation = useCreateSource();
   const updateMutation = useUpdateSource();
   const deactivateMutation = useDeactivateSource();
   const triggerMutation = useTriggerIngestion();
+  const resetTriggerMutation = triggerMutation.reset;
   const rssHealth = useRssSourceHealth(activeTab === 'sources');
 
   useEffect(() => {
     if (triggerMutation.isSuccess || triggerMutation.isError) {
-      const timer = setTimeout(() => triggerMutation.reset(), 5000);
+      const timer = setTimeout(() => resetTriggerMutation(), 5000);
       return () => clearTimeout(timer);
     }
-  }, [triggerMutation.isSuccess, triggerMutation.isError]);
+  }, [triggerMutation.isSuccess, triggerMutation.isError, resetTriggerMutation]);
 
   // --- Securities state ---
   const [secFiltersOpen, setSecFiltersOpen] = useState(false);
@@ -97,11 +112,56 @@ export default function Settings() {
   const [secAddOpen, setSecAddOpen] = useState(false);
   const [secEditItem, setSecEditItem] = useState<SecurityItem | null>(null);
 
-  const secApiFilters = buildSecurityApiFilters(secFilters, secOffset);
-  const securities = useSecurities(secApiFilters);
+  const debouncedSecSearch = useDebouncedValue(secFilters.search, 250);
+  const secApiFilters = useMemo<ApiSecurityFilters>(
+    () =>
+      buildSecurityApiFilters(
+        {
+          activeOnly: secFilters.activeOnly,
+          exchange: secFilters.exchange,
+          limit: secFilters.limit,
+          search: debouncedSecSearch,
+        },
+        secOffset,
+      ),
+    [secFilters.activeOnly, secFilters.exchange, secFilters.limit, debouncedSecSearch, secOffset],
+  );
+  const securities = useSecurities(secApiFilters, activeTab === 'securities');
   const secCreateMutation = useCreateSecurity();
   const secUpdateMutation = useUpdateSecurity();
   const secDeactivateMutation = useDeactivateSecurity();
+
+  const handleEditSource = useCallback(
+    (p: string, i: string) => {
+      const item = sources.data?.sources.find((s) => s.platform === p && s.identifier === i);
+      if (item) setEditItem(item);
+    },
+    [sources.data?.sources],
+  );
+
+  const deactivateSource = deactivateMutation.mutate;
+  const handleDeactivateSource = useCallback(
+    (p: string, i: string) => {
+      if (confirm(`Deactivate ${p}/${i}?`)) deactivateSource({ platform: p, identifier: i });
+    },
+    [deactivateSource],
+  );
+
+  const handleEditSecurity = useCallback(
+    (t: string, e: string) => {
+      const item = securities.data?.securities.find((s) => s.ticker === t && s.exchange === e);
+      if (item) setSecEditItem(item);
+    },
+    [securities.data?.securities],
+  );
+
+  const deactivateSecurity = secDeactivateMutation.mutate;
+  const handleDeactivateSecurity = useCallback(
+    (t: string, e: string) => {
+      if (confirm(`Deactivate ${t} (${e})?`)) deactivateSecurity({ ticker: t, exchange: e });
+    },
+    [deactivateSecurity],
+  );
 
   // Sources pagination
   const srcTotal = sources.data?.total ?? 0;
@@ -261,13 +321,8 @@ export default function Settings() {
               {sources.data && sources.data.sources.length > 0 && (
                 <SourcesTable
                   sources={sourceRows}
-                  onEdit={(p, i) => {
-                    const item = sources.data?.sources.find((s) => s.platform === p && s.identifier === i);
-                    if (item) setEditItem(item);
-                  }}
-                  onDeactivate={(p, i) => {
-                    if (confirm(`Deactivate ${p}/${i}?`)) deactivateMutation.mutate({ platform: p, identifier: i });
-                  }}
+                  onEdit={handleEditSource}
+                  onDeactivate={handleDeactivateSource}
                 />
               )}
             </div>
@@ -369,13 +424,8 @@ export default function Settings() {
               {securities.data && securities.data.securities.length > 0 && (
                 <SecuritiesTable
                   securities={securities.data.securities}
-                  onEdit={(t, e) => {
-                    const item = securities.data?.securities.find((s) => s.ticker === t && s.exchange === e);
-                    if (item) setSecEditItem(item);
-                  }}
-                  onDeactivate={(t, e) => {
-                    if (confirm(`Deactivate ${t} (${e})?`)) secDeactivateMutation.mutate({ ticker: t, exchange: e });
-                  }}
+                  onEdit={handleEditSecurity}
+                  onDeactivate={handleDeactivateSecurity}
                 />
               )}
             </div>

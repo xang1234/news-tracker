@@ -74,13 +74,13 @@ export interface PropagateResponse {
 export function useGraphNodes(filters?: GraphNodeFilters) {
   return useQuery({
     queryKey: queryKeys.graphNodes(filters as Record<string, unknown>),
-    queryFn: async (): Promise<GraphNodesResponse> => {
+    queryFn: async ({ signal }): Promise<GraphNodesResponse> => {
       const params: Record<string, unknown> = {};
       if (filters) {
         if (filters.node_type) params.node_type = filters.node_type;
         if (filters.limit != null) params.limit = filters.limit;
       }
-      const { data } = await api.get<GraphNodesResponse>('/graph/nodes', { params });
+      const { data } = await api.get<GraphNodesResponse>('/graph/nodes', { params, signal });
       return data;
     },
     staleTime: 60_000,
@@ -91,12 +91,12 @@ export function useGraphNodes(filters?: GraphNodeFilters) {
 export function useGraphSubgraph(nodeId: string | undefined, depth?: number) {
   return useQuery({
     queryKey: queryKeys.graphSubgraph(nodeId ?? '', depth),
-    queryFn: async (): Promise<SubgraphResponse> => {
+    queryFn: async ({ signal }): Promise<SubgraphResponse> => {
       const params: Record<string, unknown> = {};
       if (depth != null) params.depth = depth;
       const { data } = await api.get<SubgraphResponse>(
         `/graph/nodes/${nodeId}/subgraph`,
-        { params },
+        { params, signal },
       );
       return data;
     },

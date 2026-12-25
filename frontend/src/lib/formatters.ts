@@ -1,23 +1,64 @@
-import { formatDistanceToNow, format, parseISO } from 'date-fns';
+const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-/** Relative time: "3 minutes ago" */
+function parseTimestampMs(isoDate: string): number {
+  const dateOnly = DATE_ONLY_RE.exec(isoDate);
+  if (dateOnly) {
+    return new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3])).getTime();
+  }
+  return Date.parse(isoDate);
+}
+
+/** Fast relative time matching date-fns phrasing: "3 minutes ago", "about 1 hour ago" */
 export function timeAgo(isoDate: string | null | undefined): string {
   if (!isoDate) return '—';
-  try {
-    return formatDistanceToNow(parseISO(isoDate), { addSuffix: true });
-  } catch {
-    return isoDate;
+  const ms = parseTimestampMs(isoDate);
+  if (Number.isNaN(ms)) return isoDate;
+
+  const diffSec = Math.round((Date.now() - ms) / 1000);
+  const isFuture = diffSec < 0;
+  const absSec = Math.abs(diffSec);
+
+  let label: string;
+  if (absSec < 30) {
+    label = 'less than a minute';
+  } else if (absSec < 90) {
+    label = '1 minute';
+  } else if (absSec < 2700) {
+    label = `${Math.round(absSec / 60)} minutes`;
+  } else if (absSec < 5400) {
+    label = 'about 1 hour';
+  } else if (absSec < 86400) {
+    label = `about ${Math.round(absSec / 3600)} hours`;
+  } else if (absSec < 151200) {
+    label = '1 day';
+  } else if (absSec < 2592000) {
+    label = `${Math.round(absSec / 86400)} days`;
+  } else if (absSec < 3888000) {
+    label = 'about 1 month';
+  } else if (absSec < 5184000) {
+    label = 'about 2 months';
+  } else if (absSec < 31536000) {
+    label = `${Math.max(1, Math.round(absSec / 2592000))} months`;
+  } else if (absSec < 47088000) {
+    label = 'about 1 year';
+  } else {
+    label = `about ${Math.round(absSec / 31536000)} years`;
   }
+
+  return isFuture ? `in ${label}` : `${label} ago`;
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : `${n}`;
 }
 
 /** Absolute date: "2026-02-10 14:30" */
 export function formatDate(isoDate: string | null | undefined): string {
   if (!isoDate) return '—';
-  try {
-    return format(parseISO(isoDate), 'yyyy-MM-dd HH:mm');
-  } catch {
-    return isoDate;
-  }
+  const ms = parseTimestampMs(isoDate);
+  if (Number.isNaN(ms)) return isoDate;
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
 /** Format a float as percentage: 0.873 → "87.3%" */

@@ -19,8 +19,8 @@ export interface HealthData {
 export function useHealth() {
   return useQuery({
     queryKey: queryKeys.health(),
-    queryFn: async (): Promise<HealthData> => {
-      const { data } = await api.get<HealthData>('/health');
+    queryFn: async ({ signal }): Promise<HealthData> => {
+      const { data } = await api.get<HealthData>('/health', { signal });
       return data;
     },
     staleTime: 30_000,

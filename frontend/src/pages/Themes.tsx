@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Layers, TrendingUp, FileText, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
 import { ThemeCard, ThemeCardSkeleton } from '@/components/domain/ThemeCard';
+import { VirtualList } from '@/components/ui/VirtualList';
 import {
   ThemeFilters,
   DEFAULT_THEME_FILTERS,
@@ -12,8 +13,26 @@ import {
   useThemes,
   useRankedThemes,
   type ThemeFilters as ApiThemeFilters,
+  type ThemeItem,
+  type RankedThemeItem,
 } from '@/api/hooks/useThemes';
 import { latency } from '@/lib/formatters';
+
+function getThemeKey(theme: ThemeItem) {
+  return theme.theme_id;
+}
+
+function renderThemeCard(theme: ThemeItem) {
+  return <ThemeCard theme={theme} />;
+}
+
+function getRankedThemeKey(rt: RankedThemeItem) {
+  return rt.theme.theme_id;
+}
+
+function renderRankedThemeCard(rt: RankedThemeItem) {
+  return <ThemeCard theme={rt.theme} score={rt.score} tier={rt.tier} />;
+}
 
 type ViewMode = 'all' | 'ranked';
 
@@ -31,12 +50,13 @@ export default function Themes() {
   const [filters, setFilters] = useState<ThemeFilterValues>(DEFAULT_THEME_FILTERS);
   const [offset, setOffset] = useState(0);
 
-  const apiFilters = buildApiFilters(filters, offset);
+  const apiFilters = useMemo(() => buildApiFilters(filters, offset), [filters, offset]);
   const allThemes = useThemes(viewMode === 'all' ? apiFilters : undefined);
   const rankedThemes = useRankedThemes(
-    viewMode === 'ranked' ? 'swing' : undefined,
+    'swing',
     undefined,
-    viewMode === 'ranked' ? 50 : undefined,
+    50,
+    viewMode === 'ranked',
   );
 
   const activeQuery = viewMode === 'all' ? allThemes : rankedThemes;
@@ -178,20 +198,23 @@ export default function Themes() {
           )}
 
           {activeQuery.data && items.length > 0 && (
-            <div className="space-y-3">
-              {viewMode === 'all'
-                ? allThemes.data!.themes.map((theme) => (
-                    <ThemeCard key={theme.theme_id} theme={theme} />
-                  ))
-                : rankedThemes.data!.themes.map((rt) => (
-                    <ThemeCard
-                      key={rt.theme.theme_id}
-                      theme={rt.theme}
-                      score={rt.score}
-                      tier={rt.tier}
-                    />
-                  ))}
-            </div>
+            viewMode === 'all' ? (
+              <VirtualList
+                items={allThemes.data!.themes}
+                estimateSize={152}
+                gap={12}
+                getItemKey={getThemeKey}
+                renderItem={renderThemeCard}
+              />
+            ) : (
+              <VirtualList
+                items={rankedThemes.data!.themes}
+                estimateSize={152}
+                gap={12}
+                getItemKey={getRankedThemeKey}
+                renderItem={renderRankedThemeCard}
+              />
+            )
           )}
         </div>
 

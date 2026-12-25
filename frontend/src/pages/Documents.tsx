@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { FileText, Database, Cpu, BarChart3, Clock, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
 import { DocumentCard, DocumentCardSkeleton } from '@/components/domain/DocumentCard';
+import { VirtualList } from '@/components/ui/VirtualList';
 import {
   DocumentFilters,
   DEFAULT_DOCUMENT_FILTERS,
@@ -12,8 +13,18 @@ import {
   useDocuments,
   useDocumentStats,
   type DocumentFilters as ApiFilters,
+  type DocumentListItem,
 } from '@/api/hooks/useDocuments';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { latency, timeAgo, pct } from '@/lib/formatters';
+
+function getDocumentKey(doc: DocumentListItem) {
+  return doc.document_id;
+}
+
+function renderDocumentCard(doc: DocumentListItem) {
+  return <DocumentCard document={doc} />;
+}
 
 function buildApiFilters(f: DocumentFilterValues, offset: number): ApiFilters {
   return {
@@ -35,14 +46,47 @@ export default function Documents() {
   const [filters, setFilters] = useState<DocumentFilterValues>(DEFAULT_DOCUMENT_FILTERS);
   const [offset, setOffset] = useState(0);
 
-  const apiFilters = buildApiFilters(filters, offset);
+  const debouncedTicker = useDebouncedValue(filters.ticker, 250);
+  const debouncedSearchText = useDebouncedValue(filters.searchText, 250);
+  const debouncedMaxSpam = useDebouncedValue(filters.maxSpam, 250);
+  const debouncedMinAuthority = useDebouncedValue(filters.minAuthority, 250);
+
+  const apiFilters = useMemo<ApiFilters>(
+    () =>
+      buildApiFilters(
+        {
+          platform: filters.platform,
+          contentType: filters.contentType,
+          sort: filters.sort,
+          order: filters.order,
+          limit: filters.limit,
+          ticker: debouncedTicker,
+          searchText: debouncedSearchText,
+          maxSpam: debouncedMaxSpam,
+          minAuthority: debouncedMinAuthority,
+        },
+        offset,
+      ),
+    [
+      filters.platform,
+      filters.contentType,
+      filters.sort,
+      filters.order,
+      filters.limit,
+      debouncedTicker,
+      debouncedSearchText,
+      debouncedMaxSpam,
+      debouncedMinAuthority,
+      offset,
+    ],
+  );
   const { data, isLoading, isError, error } = useDocuments(apiFilters);
   const { data: stats, isLoading: statsLoading } = useDocumentStats();
 
-  function handleFilterChange(next: DocumentFilterValues) {
+  const handleFilterChange = useCallback((next: DocumentFilterValues) => {
     setFilters(next);
     setOffset(0);
-  }
+  }, []);
 
   // Pagination helpers
   const total = data?.total ?? 0;
@@ -171,11 +215,13 @@ export default function Documents() {
 
           {/* Document list */}
           {data && data.documents.length > 0 && (
-            <div className="space-y-3">
-              {data.documents.map((doc) => (
-                <DocumentCard key={doc.document_id} document={doc} />
-              ))}
-            </div>
+            <VirtualList
+              items={data.documents}
+              estimateSize={132}
+              gap={12}
+              getItemKey={getDocumentKey}
+              renderItem={renderDocumentCard}
+            />
           )}
         </div>
 
