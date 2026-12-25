@@ -23,6 +23,7 @@ from src.inference.runtime import (
     onnx_session_options,
     resolve_runtime,
 )
+from src.inference.token_batching import pack_token_budget_batches
 from src.observability.metrics import get_metrics
 from src.sentiment.config import SentimentConfig
 from src.sentiment.emoji_lookup import compute_emoji_modifier
@@ -270,6 +271,40 @@ class SentimentService:
         except Exception as e:
             logger.warning("Cache storage failed", error=str(e))
 
+    async def _get_cached_results(self, texts: list[str]) -> list[dict[str, Any] | None]:
+        """Fetch cached results for many texts in one MGET round trip."""
+        if not texts or not self._config.cache_enabled or not self._redis:
+            return [None] * len(texts)
+
+        metrics = get_metrics()
+        try:
+            raw_values = await self._redis.mget([self._make_cache_key(t) for t in texts])
+            results = [json.loads(raw) if raw else None for raw in raw_values]
+        except Exception as e:
+            logger.warning("Cache retrieval failed", error=str(e))
+            results = [None] * len(texts)
+
+        for result in results:
+            metrics.record_sentiment_cache(hit=result is not None)
+        return results
+
+    async def _cache_results(self, items: list[tuple[str, dict[str, Any]]]) -> None:
+        """Store many results with one pipelined SETEX round trip."""
+        if not items or not self._config.cache_enabled or not self._redis:
+            return
+
+        try:
+            pipe = self._redis.pipeline(transaction=False)
+            for text, result in items:
+                pipe.setex(
+                    self._make_cache_key(text),
+                    self._config.cache_ttl_seconds,
+                    json.dumps(result),
+                )
+            await pipe.execute()
+        except Exception as e:
+            logger.warning("Cache storage failed", error=str(e))
+
     def _softmax_numpy(self, logits: np.ndarray) -> np.ndarray:
         """Compute a stable softmax over the last axis."""
         shifted = logits - np.max(logits, axis=-1, keepdims=True)
@@ -320,6 +355,28 @@ class SentimentService:
         outputs = model.run(None, session_inputs)
         logits = outputs[0]
         return self._softmax_numpy(logits)
+
+    def _predict_scores_sorted(self, texts: list[str]) -> np.ndarray:
+        """Score cleaned texts in length-sorted token-budget micro-batches, in input order.
+
+        ``_predict_scores`` pads a batch to its longest text, so a tweet batched
+        with an article costs the article's length. Sorting by token count and
+        capping ``len(batch) * longest`` at ``max_batch_tokens`` removes that padding.
+        """
+        probs = np.empty((len(texts), len(LABEL_MAPPING)), dtype=np.float32)
+        if not texts:
+            return probs
+
+        token_ids = self.tokenizer(
+            texts, truncation=True, max_length=self._config.max_sequence_length
+        )["input_ids"]
+        for idxs in pack_token_budget_batches(
+            [len(ids) for ids in token_ids],
+            max_tokens=self._config.max_batch_tokens,
+            max_batch_size=self._config.batch_size,
+        ):
+            probs[idxs] = self._predict_scores([texts[i] for i in idxs])
+        return probs
 
     def _scores_to_prediction(self, probs_np: np.ndarray) -> tuple[str, float, dict[str, float]]:
         """Convert probabilities into label/confidence/score structures."""
@@ -462,16 +519,75 @@ class SentimentService:
         entities: list[dict[str, Any]],
     ) -> dict[str, Any]:
         """Analyze sentiment with entity-level extraction."""
-        start_time = time.perf_counter()
-        metrics = get_metrics()
-
         if not self._config.enable_entity_sentiment or not entities:
             return await self.analyze(text)
 
-        clean_doc = self._clean_for_model(text)
-        contexts: list[tuple[dict[str, Any], str]] = []
-        clean_contexts: list[str] = []
+        return (await self.analyze_with_entities_batch([(text, entities)]))[0]
 
+    async def analyze_with_entities_batch(
+        self,
+        items: list[tuple[str, list[dict[str, Any]]]],
+    ) -> list[dict[str, Any]]:
+        """Analyze document and entity-level sentiment for many documents, in input order.
+
+        Documents and their ~45-token entity context windows are scored in two
+        separate length-sorted passes, so a context window is never padded to a
+        512-token document, and contexts from many documents share micro-batches.
+        """
+        if not items:
+            return []
+
+        start_time = time.perf_counter()
+        metrics = get_metrics()
+
+        contexts = [self._entity_contexts(text, entities) for text, entities in items]
+        doc_rows = self._predict_scores_sorted([self._clean_for_model(text) for text, _ in items])
+        context_rows = iter(
+            self._predict_scores_sorted([clean for doc in contexts for _, _, clean in doc])
+        )
+
+        latency = (time.perf_counter() - start_time) / len(items)
+        results: list[dict[str, Any]] = []
+        for doc_row, doc_contexts in zip(doc_rows, contexts, strict=True):
+            doc_label, doc_confidence, doc_scores = self._scores_to_prediction(doc_row)
+            entity_sentiments: list[dict[str, Any]] = []
+            for entity, context, _ in doc_contexts:
+                ent_label, ent_confidence, ent_scores = self._scores_to_prediction(
+                    next(context_rows)
+                )
+                entity_sentiments.append(
+                    {
+                        "entity": entity.get("normalized") or entity.get("text", ""),
+                        "type": entity.get("type", "UNKNOWN"),
+                        "label": ent_label,
+                        "confidence": round(ent_confidence, 4),
+                        "scores": {k: round(v, 4) for k, v in ent_scores.items()},
+                        "context": context[:200],
+                    }
+                )
+
+            metrics.record_sentiment_latency("entity", latency)
+            metrics.record_sentiment_entities(len(entity_sentiments))
+            results.append(
+                {
+                    "label": doc_label,
+                    "confidence": round(doc_confidence, 4),
+                    "scores": {k: round(v, 4) for k, v in doc_scores.items()},
+                    "model": self._config.model_name,
+                    "analyzed_at": datetime.now(UTC).isoformat(),
+                    "processing_time_ms": round(latency * 1000, 2),
+                    "entity_sentiments": entity_sentiments,
+                }
+            )
+        return results
+
+    def _entity_contexts(
+        self,
+        text: str,
+        entities: list[dict[str, Any]],
+    ) -> list[tuple[dict[str, Any], str, str]]:
+        """Return (entity, context, cleaned context) for each entity with a valid span."""
+        contexts: list[tuple[dict[str, Any], str, str]] = []
         for entity in entities:
             if "start" not in entity or "end" not in entity:
                 continue
@@ -493,39 +609,8 @@ class SentimentService:
             if not context:
                 continue
 
-            contexts.append((entity, context))
-            clean_contexts.append(self._clean_for_model(context))
-
-        batched_scores = self._predict_scores([clean_doc] + clean_contexts)
-        doc_label, doc_confidence, doc_scores = self._scores_to_prediction(batched_scores[0])
-
-        entity_sentiments: list[dict[str, Any]] = []
-        for idx, (entity, context) in enumerate(contexts, start=1):
-            ent_label, ent_confidence, ent_scores = self._scores_to_prediction(batched_scores[idx])
-            entity_sentiments.append(
-                {
-                    "entity": entity.get("normalized") or entity.get("text", ""),
-                    "type": entity.get("type", "UNKNOWN"),
-                    "label": ent_label,
-                    "confidence": round(ent_confidence, 4),
-                    "scores": {k: round(v, 4) for k, v in ent_scores.items()},
-                    "context": context[:200],
-                }
-            )
-
-        latency = time.perf_counter() - start_time
-        metrics.record_sentiment_latency("entity", latency)
-        metrics.record_sentiment_entities(len(entity_sentiments))
-
-        return {
-            "label": doc_label,
-            "confidence": round(doc_confidence, 4),
-            "scores": {k: round(v, 4) for k, v in doc_scores.items()},
-            "model": self._config.model_name,
-            "analyzed_at": datetime.now(UTC).isoformat(),
-            "processing_time_ms": round(latency * 1000, 2),
-            "entity_sentiments": entity_sentiments,
-        }
+            contexts.append((entity, context, self._clean_for_model(context)))
+        return contexts
 
     async def analyze_batch(
         self,
@@ -542,52 +627,50 @@ class SentimentService:
         uncached: list[tuple[int, str, str, float, dict[str, float]]] = []
         cached_count = 0
 
+        non_empty: list[int] = []
         for i, text in enumerate(texts):
-            if not text.strip():
+            if text.strip():
+                non_empty.append(i)
+            else:
                 results[i] = {
                     "label": "neutral",
                     "confidence": 1.0,
                     "scores": {"positive": 0.0, "neutral": 1.0, "negative": 0.0},
                     "model": self._config.model_name,
                 }
-                continue
 
-            cached = await self._get_cached_result(text)
+        cached_results = await self._get_cached_results([texts[i] for i in non_empty])
+        for i, cached in zip(non_empty, cached_results, strict=True):
             if cached is not None:
                 results[i] = cached
                 cached_count += 1
                 continue
 
+            text = texts[i]
             emoji_modifier, emoji_breakdown = self._compute_emoji_modifier(text)
             uncached.append((i, text, self._clean_for_model(text), emoji_modifier, emoji_breakdown))
 
-        batch_size = self._config.batch_size
-        for batch_start in range(0, len(uncached), batch_size):
-            batch = uncached[batch_start : batch_start + batch_size]
-            score_rows = self._predict_scores([clean_text for _, _, clean_text, _, _ in batch])
+        score_rows = self._predict_scores_sorted([clean for _, _, clean, _, _ in uncached])
+        to_cache: list[tuple[str, dict[str, Any]]] = []
+        for row, (result_idx, original_text, _, emoji_modifier, emoji_breakdown) in zip(
+            score_rows, uncached, strict=True
+        ):
+            label, confidence, scores = self._scores_to_prediction(row)
+            if emoji_modifier != 0.0:
+                scores, label = self._apply_emoji_modifier(scores, emoji_modifier)
+                confidence = scores[label]
 
-            for row_idx, (
-                result_idx,
-                original_text,
-                _,
-                emoji_modifier,
-                emoji_breakdown,
-            ) in enumerate(batch):
-                label, confidence, scores = self._scores_to_prediction(score_rows[row_idx])
-                if emoji_modifier != 0.0:
-                    scores, label = self._apply_emoji_modifier(scores, emoji_modifier)
-                    confidence = scores[label]
-
-                result = self._build_result(
-                    label=label,
-                    confidence=confidence,
-                    scores=scores,
-                    latency_ms=0.0,
-                    emoji_modifier=emoji_modifier,
-                    emoji_breakdown=emoji_breakdown,
-                )
-                results[result_idx] = result
-                await self._cache_result(original_text, result)
+            result = self._build_result(
+                label=label,
+                confidence=confidence,
+                scores=scores,
+                latency_ms=0.0,
+                emoji_modifier=emoji_modifier,
+                emoji_breakdown=emoji_breakdown,
+            )
+            results[result_idx] = result
+            to_cache.append((original_text, result))
+        await self._cache_results(to_cache)
 
         elapsed = time.perf_counter() - start_time
         metrics.record_sentiment_latency("batch", elapsed)

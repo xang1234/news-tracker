@@ -47,6 +47,12 @@ class SentimentConfig(BaseSettings):
         le=64,
         description="Number of documents to classify per batch",
     )
+    max_batch_tokens: int = Field(
+        default=2048,
+        ge=256,
+        le=32768,
+        description="Token budget per length-sorted inference micro-batch",
+    )
     use_fp16: bool = Field(
         default=True,
         description="Use FP16 (half precision) for GPU acceleration",
