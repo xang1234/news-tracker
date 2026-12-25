@@ -56,7 +56,9 @@ def onnx_session_options() -> Any:
     container's CPU quota, so under docker-compose's `cpus: 2` it runs one thread per
     VM CPU and gets throttled. Unset, ORT keeps its own default.
     """
-    options = ort.SessionOptions()
+    import onnxruntime  # local: independent of how this module exposes `ort`
+
+    options = onnxruntime.SessionOptions()
     threads = os.environ.get("OMP_NUM_THREADS", "").split(",")[0].strip()
     if threads.isdigit():
         options.intra_op_num_threads = int(threads)
