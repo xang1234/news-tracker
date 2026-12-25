@@ -38,13 +38,30 @@ class NotificationChannel(ABC):
             True if delivery succeeded, False otherwise.
         """
 
+    async def close(self) -> None:  # noqa: B027 - optional hook, no-op by default
+        """Release network resources held by the channel."""
 
-class WebhookChannel(NotificationChannel):
-    """Delivers alerts as JSON POST to an arbitrary HTTP endpoint.
 
-    Creates a new ``httpx.AsyncClient`` per call (short-lived, no pooling)
-    matching the project's HTTP pattern.
-    """
+class _PooledHTTPChannel(NotificationChannel):
+    """Reuses one ``httpx.AsyncClient`` so each alert skips TCP/TLS setup."""
+
+    def __init__(self, timeout: float) -> None:
+        self._timeout = timeout
+        self._client: httpx.AsyncClient | None = None
+
+    def _http(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=self._timeout)
+        return self._client
+
+    async def close(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
+
+
+class WebhookChannel(_PooledHTTPChannel):
+    """Delivers alerts as JSON POST to an arbitrary HTTP endpoint."""
 
     def __init__(
         self,
@@ -52,9 +69,9 @@ class WebhookChannel(NotificationChannel):
         headers: dict[str, str] | None = None,
         timeout: float = 10.0,
     ) -> None:
+        super().__init__(timeout)
         self._url = url
         self._headers = headers or {}
-        self._timeout = timeout
 
     @property
     def name(self) -> str:
@@ -80,21 +97,20 @@ class WebhookChannel(NotificationChannel):
     async def send(self, alert: Alert) -> bool:
         payload = self._build_payload(alert)
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.post(
-                    self._url,
-                    json=payload,
-                    headers=self._headers,
-                )
-                if resp.is_success:
-                    return True
-                logger.warning(
-                    "Webhook %s returned %d for alert %s",
-                    self._url,
-                    resp.status_code,
-                    alert.alert_id,
-                )
-                return False
+            resp = await self._http().post(
+                self._url,
+                json=payload,
+                headers=self._headers,
+            )
+            if resp.is_success:
+                return True
+            logger.warning(
+                "Webhook %s returned %d for alert %s",
+                self._url,
+                resp.status_code,
+                alert.alert_id,
+            )
+            return False
         except httpx.TimeoutException:
             logger.warning(
                 "Webhook %s timed out for alert %s",
@@ -112,7 +128,7 @@ class WebhookChannel(NotificationChannel):
             return False
 
 
-class SlackChannel(NotificationChannel):
+class SlackChannel(_PooledHTTPChannel):
     """Delivers alerts to a Slack channel via incoming webhook.
 
     Formats alerts using Slack Block Kit for rich display.
@@ -124,9 +140,9 @@ class SlackChannel(NotificationChannel):
         channel: str | None = None,
         timeout: float = 10.0,
     ) -> None:
+        super().__init__(timeout)
         self._webhook_url = webhook_url
         self._channel = channel
-        self._timeout = timeout
 
     @property
     def name(self) -> str:
@@ -179,16 +195,15 @@ class SlackChannel(NotificationChannel):
     async def send(self, alert: Alert) -> bool:
         payload = self._format_message(alert)
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.post(self._webhook_url, json=payload)
-                if resp.is_success:
-                    return True
-                logger.warning(
-                    "Slack webhook returned %d for alert %s",
-                    resp.status_code,
-                    alert.alert_id,
-                )
-                return False
+            resp = await self._http().post(self._webhook_url, json=payload)
+            if resp.is_success:
+                return True
+            logger.warning(
+                "Slack webhook returned %d for alert %s",
+                resp.status_code,
+                alert.alert_id,
+            )
+            return False
         except httpx.TimeoutException:
             logger.warning(
                 "Slack webhook timed out for alert %s",
@@ -220,7 +235,8 @@ class CircuitBreaker(NotificationChannel):
     - CLOSED: All requests pass through. Consecutive failures tracked.
     - OPEN: Requests rejected immediately. After recovery_timeout, moves
       to HALF_OPEN.
-    - HALF_OPEN: Single probe request allowed. Success → CLOSED, failure → OPEN.
+    - HALF_OPEN: Single probe request allowed; concurrent sends are rejected
+      until it finishes. Success → CLOSED, failure → OPEN.
     """
 
     def __init__(
@@ -235,6 +251,7 @@ class CircuitBreaker(NotificationChannel):
         self._state = CircuitState.CLOSED
         self._consecutive_failures = 0
         self._last_failure_time: float = 0.0
+        self._probe_in_flight = False
 
     @property
     def name(self) -> str:
@@ -244,7 +261,28 @@ class CircuitBreaker(NotificationChannel):
     def state(self) -> CircuitState:
         return self._state
 
+    @property
+    def is_rejecting(self) -> bool:
+        """Whether ``send`` would reject an alert right now without calling the channel."""
+        if self._state == CircuitState.HALF_OPEN:
+            return self._probe_in_flight
+        return (
+            self._state == CircuitState.OPEN
+            and time.monotonic() - self._last_failure_time < self._recovery_timeout
+        )
+
+    async def close(self) -> None:
+        await self._channel.close()
+
     async def send(self, alert: Alert) -> bool:
+        if self._state == CircuitState.HALF_OPEN and self._probe_in_flight:
+            logger.debug(
+                "Circuit breaker %s: probe in flight, rejecting alert %s",
+                self.name,
+                alert.alert_id,
+            )
+            return False
+
         if self._state == CircuitState.OPEN:
             if time.monotonic() - self._last_failure_time >= self._recovery_timeout:
                 self._state = CircuitState.HALF_OPEN
@@ -260,7 +298,13 @@ class CircuitBreaker(NotificationChannel):
                 )
                 return False
 
-        success = await self._channel.send(alert)
+        probing = self._state == CircuitState.HALF_OPEN
+        self._probe_in_flight = probing
+        try:
+            success = await self._channel.send(alert)
+        finally:
+            if probing:
+                self._probe_in_flight = False
 
         if success:
             if self._state == CircuitState.HALF_OPEN:

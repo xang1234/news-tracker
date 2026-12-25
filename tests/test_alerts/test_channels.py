@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
@@ -58,20 +59,30 @@ def _mock_response(status_code: int = 200) -> httpx.Response:
 class TestWebhookChannel:
     """Tests for WebhookChannel."""
 
+    @staticmethod
+    def _make_mock_client(return_value=None, side_effect=None) -> AsyncMock:
+        mock_client = AsyncMock()
+        mock_client.is_closed = False
+        if side_effect is not None:
+            mock_client.post.side_effect = side_effect
+        elif return_value is not None:
+            mock_client.post.return_value = return_value
+        return mock_client
+
     @pytest.mark.asyncio
     async def test_successful_send(self, sample_alert):
         channel = WebhookChannel(url="https://example.com/webhook")
 
         with patch("src.alerts.channels.httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = _mock_response(200)
-            mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            mock_client = self._make_mock_client(return_value=_mock_response(200))
+            mock_client_cls.return_value = mock_client
 
             result = await channel.send(sample_alert)
+            await channel.close()
 
         assert result is True
         mock_client.post.assert_called_once()
+        mock_client.aclose.assert_awaited_once()
         call_kwargs = mock_client.post.call_args
         payload = call_kwargs.kwargs.get("json") or call_kwargs[1].get("json")
         assert payload["alert_id"] == "test-alert-001"
@@ -79,16 +90,31 @@ class TestWebhookChannel:
         assert payload["metadata"]["volume_zscore"] == 4.5
 
     @pytest.mark.asyncio
+    async def test_pooled_client_reused_across_sends(self, sample_alert, info_alert):
+        channel = WebhookChannel(url="https://example.com/webhook")
+
+        with patch("src.alerts.channels.httpx.AsyncClient") as mock_client_cls:
+            mock_client = self._make_mock_client(return_value=_mock_response(200))
+            mock_client_cls.return_value = mock_client
+
+            assert await channel.send(sample_alert) is True
+            assert await channel.send(info_alert) is True
+            await channel.close()
+
+        mock_client_cls.assert_called_once()
+        assert mock_client.post.await_count == 2
+        mock_client.aclose.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_failure_on_500(self, sample_alert):
         channel = WebhookChannel(url="https://example.com/webhook")
 
         with patch("src.alerts.channels.httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = _mock_response(500)
-            mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            mock_client = self._make_mock_client(return_value=_mock_response(500))
+            mock_client_cls.return_value = mock_client
 
             result = await channel.send(sample_alert)
+            await channel.close()
 
         assert result is False
 
@@ -97,12 +123,11 @@ class TestWebhookChannel:
         channel = WebhookChannel(url="https://example.com/webhook", timeout=1.0)
 
         with patch("src.alerts.channels.httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post.side_effect = httpx.TimeoutException("timed out")
-            mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            mock_client = self._make_mock_client(side_effect=httpx.TimeoutException("timed out"))
+            mock_client_cls.return_value = mock_client
 
             result = await channel.send(sample_alert)
+            await channel.close()
 
         assert result is False
 
@@ -133,12 +158,11 @@ class TestWebhookChannel:
         )
 
         with patch("src.alerts.channels.httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = _mock_response(200)
-            mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            mock_client = self._make_mock_client(return_value=_mock_response(200))
+            mock_client_cls.return_value = mock_client
 
             await channel.send(sample_alert)
+            await channel.close()
 
         call_kwargs = mock_client.post.call_args
         sent_headers = call_kwargs.kwargs.get("headers") or call_kwargs[1].get("headers")
@@ -155,19 +179,42 @@ class TestWebhookChannel:
 class TestSlackChannel:
     """Tests for SlackChannel."""
 
+    @staticmethod
+    def _make_mock_client(return_value=None) -> AsyncMock:
+        mock_client = AsyncMock()
+        mock_client.is_closed = False
+        if return_value is not None:
+            mock_client.post.return_value = return_value
+        return mock_client
+
     @pytest.mark.asyncio
     async def test_successful_send(self, sample_alert):
         channel = SlackChannel(webhook_url="https://hooks.slack.com/test")
 
         with patch("src.alerts.channels.httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = _mock_response(200)
-            mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            mock_client = self._make_mock_client(return_value=_mock_response(200))
+            mock_client_cls.return_value = mock_client
 
             result = await channel.send(sample_alert)
+            await channel.close()
 
         assert result is True
+        mock_client.aclose.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_pooled_client_reused_across_sends(self, sample_alert, info_alert):
+        channel = SlackChannel(webhook_url="https://hooks.slack.com/test")
+
+        with patch("src.alerts.channels.httpx.AsyncClient") as mock_client_cls:
+            mock_client = self._make_mock_client(return_value=_mock_response(200))
+            mock_client_cls.return_value = mock_client
+
+            assert await channel.send(sample_alert) is True
+            assert await channel.send(info_alert) is True
+            await channel.close()
+
+        mock_client_cls.assert_called_once()
+        assert mock_client.post.await_count == 2
 
     @pytest.mark.asyncio
     async def test_message_formatting(self, sample_alert):
@@ -195,12 +242,11 @@ class TestSlackChannel:
         channel = SlackChannel(webhook_url="https://hooks.slack.com/test")
 
         with patch("src.alerts.channels.httpx.AsyncClient") as mock_client_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = _mock_response(403)
-            mock_client_cls.return_value.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client_cls.return_value.__aexit__ = AsyncMock(return_value=False)
+            mock_client = self._make_mock_client(return_value=_mock_response(403))
+            mock_client_cls.return_value = mock_client
 
             result = await channel.send(sample_alert)
+            await channel.close()
 
         assert result is False
 
@@ -611,3 +657,74 @@ class TestDeliveryRecording:
         with patch("src.alerts.dispatcher.logger") as mock_logger:
             await dispatcher.dispatch(sample_alert)
             mock_logger.warning.assert_called()
+
+    @pytest.mark.asyncio
+    async def test_open_circuit_breaker_fast_fails_without_retry_sleep(self, sample_alert):
+        inner = AsyncMock(spec=NotificationChannel)
+        inner.name = "webhook"
+        inner.send.return_value = False
+        breaker = CircuitBreaker(inner, failure_threshold=1, recovery_timeout=60.0)
+        await breaker.send(sample_alert)
+        assert breaker.state == CircuitState.OPEN
+        inner.send.reset_mock()
+
+        mock_redis = AsyncMock()
+        config = NotificationConfig(
+            retry_max_attempts=3,
+            retry_delays=[1.0, 5.0, 30.0],
+        )
+        dispatcher = NotificationDispatcher(
+            channels=[breaker],
+            config=config,
+            redis_client=mock_redis,
+        )
+
+        with patch("src.alerts.dispatcher.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            start = time.perf_counter()
+            results = await dispatcher.dispatch(sample_alert)
+            elapsed_ms = (time.perf_counter() - start) * 1000
+
+        assert results == [("webhook", False)]
+        assert elapsed_ms < 50.0
+        mock_sleep.assert_not_awaited()
+        inner.send.assert_not_called()
+        mock_redis.lpush.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_batch_runs_concurrently(self):
+        in_flight = 0
+        peak_in_flight = 0
+
+        class SlowChannel(NotificationChannel):
+            @property
+            def name(self) -> str:
+                return "slow"
+
+            async def send(self, alert: Alert) -> bool:
+                nonlocal in_flight, peak_in_flight
+                in_flight += 1
+                peak_in_flight = max(peak_in_flight, in_flight)
+                await asyncio.sleep(0.05)
+                in_flight -= 1
+                return True
+
+        alerts = [
+            Alert(
+                alert_id=f"batch-{i}",
+                theme_id="t1",
+                trigger_type="volume_surge",
+                severity="warning",
+                title=f"Alert {i}",
+                message="Concurrent test",
+            )
+            for i in range(12)
+        ]
+        config = NotificationConfig(retry_max_attempts=1, retry_delays=[0.0], max_concurrency=6)
+        dispatcher = NotificationDispatcher(channels=[SlowChannel()], config=config)
+
+        start = time.perf_counter()
+        await dispatcher.dispatch_batch(alerts)
+        elapsed = time.perf_counter() - start
+
+        assert 4 <= peak_in_flight <= 6
+        assert elapsed < 0.35
