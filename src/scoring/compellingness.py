@@ -13,6 +13,7 @@ Follows the same constructor pattern as EmbeddingService/SentimentService:
   ``(config?, redis_client?)`` with lazy initialization.
 """
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -436,35 +437,39 @@ class CompellingnessService:
     async def score_themes_batch(
         self,
         themes: list[Any],
+        max_concurrency: int = 10,
     ) -> list[CompellingnessScore]:
-        """Score multiple themes with per-theme error isolation.
+        """Score multiple themes concurrently with per-theme error isolation.
 
-        Each theme is scored independently. Failures fall back to rule-based
-        scoring rather than propagating to other themes.
+        Each theme is scored independently under a bounded semaphore. Failures
+        fall back to rule-based scoring rather than propagating to other themes.
 
         Args:
             themes: List of Theme dataclass instances.
+            max_concurrency: Maximum concurrent theme scorings (default 10).
 
         Returns:
             List of CompellingnessScore, one per theme (same order).
         """
-        results: list[CompellingnessScore] = []
-        for theme in themes:
-            try:
-                score = await self.score_theme(theme)
-                results.append(score)
-            except Exception as e:
-                logger.warning(
-                    "Batch scoring failed for theme %s: %s",
-                    getattr(theme, "theme_id", "unknown"),
-                    e,
-                )
-                self._stats["errors"] += 1
-                # Fallback to rule-based
-                thesis_text = self.build_thesis_text(theme)
-                fallback = self.score_rule_based(thesis_text)
-                results.append(fallback)
-        return results
+        # ponytail: concurrent budget checks can overshoot the daily cap by up to
+        # max_concurrency - 1 calls (~$0.01 each); reserve-then-call if that matters.
+        semaphore = asyncio.Semaphore(max(1, max_concurrency))
+
+        async def _score_one(theme: Any) -> CompellingnessScore:
+            async with semaphore:
+                try:
+                    return await self.score_theme(theme)
+                except Exception as e:
+                    logger.warning(
+                        "Batch scoring failed for theme %s: %s",
+                        getattr(theme, "theme_id", "unknown"),
+                        e,
+                    )
+                    self._stats["errors"] += 1
+                    thesis_text = self.build_thesis_text(theme)
+                    return self.score_rule_based(thesis_text)
+
+        return list(await asyncio.gather(*(_score_one(theme) for theme in themes)))
 
     # ── Stats & Cleanup ──────────────────────────────────
 

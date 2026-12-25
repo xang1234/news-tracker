@@ -1,6 +1,8 @@
 """Tests for the CompellingnessService."""
 
+import asyncio
 import json
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
@@ -421,6 +423,49 @@ class TestBatchScoring:
         assert len(results) == 2
         # First should be fallback (rule-based)
         assert results[0].tier_used == "rule"
+
+    async def test_batch_runs_concurrently_and_preserves_order(
+        self,
+        scoring_config: ScoringConfig,
+        sample_centroid: np.ndarray,
+    ) -> None:
+        service = CompellingnessService(config=scoring_config)
+        themes = [
+            Theme(
+                theme_id=f"theme_{i:02d}",
+                name=f"theme_{i}",
+                centroid=sample_centroid,
+                description="Semiconductor CoWoS HBM3E yield evidence.",
+                lifecycle_stage="emerging",
+                document_count=10 + i,
+            )
+            for i in range(10)
+        ]
+
+        in_flight = peak = 0
+
+        async def _slow_score(theme: Theme) -> CompellingnessScore:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.05)
+            in_flight -= 1
+            return CompellingnessScore(
+                overall_score=float(theme.document_count % 10),
+                summary=theme.theme_id,
+                tier_used="gpt",
+                model_version="gpt-4o-mini",
+            )
+
+        with patch.object(service, "score_theme", side_effect=_slow_score):
+            t0 = time.perf_counter()
+            results = await service.score_themes_batch(themes, max_concurrency=5)
+            elapsed = time.perf_counter() - t0
+
+        assert [r.summary for r in results] == [t.theme_id for t in themes]
+        assert peak == 5
+        # Sequential would be 10 * 0.05 = 0.50s; sem(5) finishes in ~0.10s
+        assert elapsed < 0.28
 
 
 # ── Stats ────────────────────────────────────────────────
