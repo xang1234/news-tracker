@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 import structlog
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response
 
 from src.api.dependencies import ensure_app_services
@@ -155,6 +156,11 @@ Requires `X-API-KEY` header for all requests except `/health`.
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
+
+    # Compress JSON over 500 bytes. Registered inside the BaseHTTPMiddleware layers
+    # below so it sees whole bodies; outside them every body is a stream and
+    # minimum_size would never skip small responses. WebSockets pass through.
+    app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
 
     # Request timeout middleware (must be added before logging middleware
     # so timeout wraps the entire request lifecycle)

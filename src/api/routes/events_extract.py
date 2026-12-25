@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from starlette.requests import Request
 
 from src.api.auth import verify_api_key
+from src.api.concurrency import run_blocking
 from src.api.dependencies import get_pattern_extractor
 from src.api.models import (
     ErrorResponse,
@@ -63,7 +64,7 @@ async def extract_events(
             tickers_mentioned=body.tickers or [],
         )
 
-        event_records = extractor.extract(doc)
+        event_records = await run_blocking(lambda: extractor.extract(doc))
 
         events = [
             ExtractedEventItem(
