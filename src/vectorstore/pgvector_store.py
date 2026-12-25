@@ -18,6 +18,11 @@ from src.vectorstore.config import VectorStoreConfig
 
 logger = structlog.get_logger(__name__)
 
+# The exact re-rank computes one distance per filtered doc (~12 us each), so it
+# runs only when the filters leave at most this many docs (~25 ms worst case).
+# A larger filtered set keeps the first query's rows, exactly as on main.
+_EXACT_RERANK_MAX_ROWS = 2_000
+
 
 class PgVectorStore(VectorStore):
     """
@@ -152,51 +157,71 @@ class PgVectorStore(VectorStore):
                 param_idx += 1
 
         where_clause = " AND ".join(conditions)
-        columns = """
-            id, platform, url, title, content, author_name, author_verified,
-            author_followers, tickers, theme_ids, spam_score, authority_score,
-            engagement, timestamp
-        """
-        params.append(limit)
-        limit_idx = param_idx
 
-        # The threshold is applied after the LIMIT, not in WHERE: HNSW returns
-        # rows in distance order, so the same rows pass, and a short result
-        # then means the filters (not the threshold) starved the candidates.
-        rows = await self._db.fetch(
-            f"""
-            SELECT {columns}, 1 - (embedding <=> $1) AS similarity
+        # Build query with similarity calculation
+        sql = f"""
+            SELECT
+                id,
+                platform,
+                url,
+                title,
+                content,
+                author_name,
+                author_verified,
+                author_followers,
+                tickers,
+                theme_ids,
+                spam_score,
+                authority_score,
+                engagement,
+                timestamp,
+                1 - (embedding <=> $1) AS similarity
             FROM documents
             WHERE {where_clause}
+              AND 1 - (embedding <=> $1) >= ${param_idx}
             ORDER BY embedding <=> $1
-            LIMIT ${limit_idx}
-            """,
-            *params,
-        )
+            LIMIT ${param_idx + 1}
+        """
+        params.extend([threshold, limit])
+
+        rows = await self._db.fetch(sql, *params)
 
         if len(rows) < limit and filters and (filters.tickers or filters.theme_ids):
             # HNSW yields only its ef_search nearest candidates before filters
             # apply, so a ticker/theme filter can come back short or empty. Rank
-            # the GIN-filtered set exactly instead; MATERIALIZED keeps the
-            # planner from routing the ORDER BY back through the HNSW index.
-            # ponytail: cost grows with the filtered set (~12 us/doc); move to
-            # hnsw.iterative_scan once its bounded scan returns rows reliably.
-            rows = await self._db.fetch(
+            # a small GIN-filtered set exactly instead; over the cap it returns
+            # no rows and main's stand. MATERIALIZED keeps the planner from
+            # routing the ORDER BY back through the HNSW index.
+            # ponytail: move to hnsw.iterative_scan once its bounded scan
+            # returns rows reliably.
+            columns = """
+                id, platform, url, title, content, author_name, author_verified,
+                author_followers, tickers, theme_ids, spam_score, authority_score,
+                engagement, timestamp
+            """
+            exact = await self._db.fetch(
                 f"""
                 WITH candidates AS MATERIALIZED (
+                    SELECT id FROM documents
+                    WHERE {where_clause}
+                    LIMIT {_EXACT_RERANK_MAX_ROWS + 1}
+                ), ranked AS MATERIALIZED (
                     SELECT {columns}, embedding <=> $1 AS distance
                     FROM documents
-                    WHERE {where_clause}
+                    WHERE id IN (SELECT id FROM candidates)
+                      AND (SELECT count(*) FROM candidates) <= {_EXACT_RERANK_MAX_ROWS}
                 )
                 SELECT *, 1 - distance AS similarity
-                FROM candidates
+                FROM ranked
+                WHERE 1 - distance >= ${param_idx}
                 ORDER BY distance
-                LIMIT ${limit_idx}
+                LIMIT ${param_idx + 1}
                 """,
                 *params,
             )
+            rows = exact or rows
 
-        return [self._row_to_result(row) for row in rows if row["similarity"] >= threshold]
+        return [self._row_to_result(row) for row in rows]
 
     async def search_by_centroid(
         self,

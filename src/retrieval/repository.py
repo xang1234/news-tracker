@@ -19,6 +19,11 @@ from src.storage.pgvector import to_pgvector_literal
 
 logger = logging.getLogger(__name__)
 
+# The exact re-rank computes one distance per filtered claim, so it runs only
+# when the filters leave at most this many claims; a larger set keeps the first
+# query's rows, exactly as on main.
+_EXACT_RERANK_MAX_ROWS = 2_000
+
 
 class ClaimRetrievalRepository:
     """Embedding persistence + semantic search over evidence claims."""
@@ -63,9 +68,9 @@ class ClaimRetrievalRepository:
     ) -> list[tuple[EvidenceClaim, float]]:
         """Return ``(claim, similarity)`` pairs ranked by cosine similarity.
 
-        Structured constraints in ``filters`` are applied as SQL predicates and
-        the similarity threshold to the ranked rows; ``theme_id`` is resolved
-        through the GIN index on the source documents' ``theme_ids``. The
+        Structured constraints in ``filters`` are applied as SQL predicates
+        alongside the similarity threshold; ``theme_id`` is resolved through
+        the source document's ``theme_ids`` via a correlated ``EXISTS``. The
         service wraps these pairs into :class:`RetrievedClaim`.
         """
         conditions = ["embedding IS NOT NULL"]
@@ -90,50 +95,53 @@ class ClaimRetrievalRepository:
             if filters.theme_id is not None:
                 params.append(filters.theme_id)
                 conditions.append(
-                    "source_type = 'document' AND source_id IN ("
-                    "SELECT id FROM documents "
-                    f"WHERE theme_ids @> ARRAY[${len(params)}]::text[])"
+                    "source_type = 'document' AND EXISTS ("
+                    "SELECT 1 FROM documents d "
+                    "WHERE d.id = source_id "
+                    f"AND d.theme_ids && ARRAY[${len(params)}]::text[])"
                 )
 
+        params.append(threshold)
+        threshold_idx = len(params)
         params.append(limit)
         limit_idx = len(params)
 
         where_clause = " AND ".join(conditions)
-        # The threshold is applied after the LIMIT, not in WHERE: HNSW returns
-        # rows in distance order, so the same rows pass, and a short result
-        # then means the filters (not the threshold) starved the candidates.
-        rows = await self._db.fetch(
-            f"""
+        sql = f"""
             SELECT *, 1 - (embedding <=> $1) AS similarity
             FROM news_intel.evidence_claims
             WHERE {where_clause}
+              AND 1 - (embedding <=> $1) >= ${threshold_idx}
             ORDER BY embedding <=> $1
             LIMIT ${limit_idx}
-            """,
-            *params,
-        )
+        """
+        rows = await self._db.fetch(sql, *params)
 
         if len(rows) < limit and filters is not None and filters.theme_id is not None:
             # HNSW yields only its ef_search nearest candidates before filters
-            # apply, so a theme filter can come back short or empty. Rank the
-            # theme's claims exactly instead; MATERIALIZED keeps the planner
-            # from routing the ORDER BY back through the HNSW index.
-            rows = await self._db.fetch(
+            # apply, so a theme filter can come back short or empty. Rank a
+            # small filtered set exactly instead; over the cap it returns no
+            # rows and main's stand. MATERIALIZED keeps the planner from
+            # routing the ORDER BY back through the HNSW index.
+            exact = await self._db.fetch(
                 f"""
                 WITH candidates AS MATERIALIZED (
+                    SELECT claim_id FROM news_intel.evidence_claims
+                    WHERE {where_clause}
+                    LIMIT {_EXACT_RERANK_MAX_ROWS + 1}
+                ), ranked AS MATERIALIZED (
                     SELECT *, embedding <=> $1 AS distance
                     FROM news_intel.evidence_claims
-                    WHERE {where_clause}
+                    WHERE claim_id IN (SELECT claim_id FROM candidates)
+                      AND (SELECT count(*) FROM candidates) <= {_EXACT_RERANK_MAX_ROWS}
                 )
                 SELECT *, 1 - distance AS similarity
-                FROM candidates
+                FROM ranked
+                WHERE 1 - distance >= ${threshold_idx}
                 ORDER BY distance
                 LIMIT ${limit_idx}
                 """,
                 *params,
             )
-        return [
-            (claim_from_row(row), float(row["similarity"]))
-            for row in rows
-            if row["similarity"] >= threshold
-        ]
+            rows = exact or rows
+        return [(claim_from_row(row), float(row["similarity"])) for row in rows]

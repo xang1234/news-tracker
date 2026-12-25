@@ -7,7 +7,27 @@ from unittest.mock import AsyncMock
 import pytest
 
 from src.vectorstore.base import VectorSearchFilter
-from src.vectorstore.pgvector_store import PgVectorStore
+from src.vectorstore.pgvector_store import _EXACT_RERANK_MAX_ROWS, PgVectorStore
+
+
+def _row(doc_id: str, similarity: float) -> dict:
+    return {
+        "id": doc_id,
+        "platform": "news",
+        "url": None,
+        "title": None,
+        "content": "x",
+        "author_name": None,
+        "author_verified": False,
+        "author_followers": 0,
+        "tickers": ["NVDA"],
+        "theme_ids": [],
+        "spam_score": 0.0,
+        "authority_score": 0.5,
+        "engagement": json.dumps({}),
+        "timestamp": datetime.now(UTC),
+        "similarity": similarity,
+    }
 
 
 class TestPgVectorStoreUpsert:
@@ -210,46 +230,52 @@ class TestPgVectorStoreSearch:
         assert "ORDER BY embedding <=> $1" in sql
 
     @pytest.mark.asyncio
-    async def test_threshold_cut_does_not_trigger_exact_pass(
+    async def test_first_query_is_mains_and_exact_pass_keeps_its_threshold(
         self,
         mock_database,
         sample_embedding,
     ):
-        # A full page of filter-matching HNSW rows means the filter did not
-        # starve the scan; rows under the threshold are just dropped.
-        def row(doc_id: str, similarity: float) -> dict:
-            return {
-                "id": doc_id,
-                "platform": "news",
-                "url": None,
-                "title": None,
-                "content": "x",
-                "author_name": None,
-                "author_verified": False,
-                "author_followers": 0,
-                "tickers": ["NVDA"],
-                "theme_ids": [],
-                "spam_score": 0.0,
-                "authority_score": 0.5,
-                "engagement": json.dumps({}),
-                "timestamp": datetime.now(UTC),
-                "similarity": similarity,
-            }
-
-        mock_database.fetch = AsyncMock(
-            return_value=[row("doc_1", 0.75), row("doc_2", 0.70), row("doc_3", 0.69)]
-        )
+        # The first query is main's (threshold in WHERE), so a full page is
+        # main's answer; the exact pass applies the same threshold.
+        mock_database.fetch = AsyncMock(return_value=[])
         store = PgVectorStore(database=mock_database)
 
-        results = await store.search(
+        await store.search(
             query_embedding=sample_embedding,
-            limit=3,
+            limit=10,
             threshold=0.7,
             filters=VectorSearchFilter(tickers=["NVDA"]),
         )
 
-        assert mock_database.fetch.await_count == 1
-        assert [r.document_id for r in results] == ["doc_1", "doc_2"]
+        first, exact = (c.args for c in mock_database.fetch.await_args_list)
+        assert "AND 1 - (embedding <=> $1) >= $3" in first[0] and "LIMIT $4" in first[0]
+        assert "WHERE 1 - distance >= $3" in exact[0] and "LIMIT $4" in exact[0]
+        assert first[1:] == exact[1:] and first[-2:] == (0.7, 10)
+
+    @pytest.mark.asyncio
+    async def test_exact_pass_is_capped_and_keeps_hnsw_rows_over_the_cap(
+        self,
+        mock_database,
+        sample_embedding,
+    ):
+        # The exact pass costs ~12 us per filtered doc, so it ranks at most
+        # 2,000 of them (~25 ms). Over the cap it returns nothing and the HNSW
+        # rows stand, as on main.
+        assert _EXACT_RERANK_MAX_ROWS == 2_000
+        mock_database.fetch = AsyncMock(side_effect=[[_row("doc_1", 0.9)], []])
+        store = PgVectorStore(database=mock_database)
+
+        results = await store.search(
+            query_embedding=sample_embedding,
+            limit=10,
+            threshold=0.5,
+            filters=VectorSearchFilter(theme_ids=["theme_mid"]),
+        )
+
+        exact_sql = mock_database.fetch.await_args_list[1][0][0]
+        assert "LIMIT 2001" in exact_sql
+        assert "(SELECT count(*) FROM candidates) <= 2000" in exact_sql
+        assert [r.document_id for r in results] == ["doc_1"]
 
     @pytest.mark.asyncio
     async def test_search_with_authority_filter(
