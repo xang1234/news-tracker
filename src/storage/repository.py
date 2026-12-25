@@ -1121,7 +1121,9 @@ class DocumentRepository:
         ``@>`` (not ``= ANY``) lets the GIN index on the array column drive the
         scan. Only the keys aggregation reads leave the database: the stored
         payload also carries per-entity sentiments with context text, which
-        dominated transfer and decode cost.
+        dominated transfer and decode cost. A payload that is not an object or
+        has none of those keys comes back whole, as before, so consumers'
+        truthiness checks see the same value.
         """
         sql = f"""
             SELECT
@@ -1131,7 +1133,10 @@ class DocumentRepository:
                 authority_score,
                 sentiment->'label' AS label,
                 sentiment->'confidence' AS confidence,
-                sentiment->'scores' AS scores
+                sentiment->'scores' AS scores,
+                CASE WHEN jsonb_typeof(sentiment) = 'object'
+                      AND sentiment ?| ARRAY['label', 'confidence', 'scores']
+                     THEN NULL ELSE sentiment END AS raw_sentiment
             FROM documents
             WHERE {array_column} @> ARRAY[$1]::text[]
               AND sentiment IS NOT NULL
@@ -1146,7 +1151,9 @@ class DocumentRepository:
                 "timestamp": row["timestamp"],
                 "platform": row["platform"],
                 "authority_score": row["authority_score"],
-                "sentiment": {
+                "sentiment": json.loads(row["raw_sentiment"])
+                if row["raw_sentiment"] is not None
+                else {
                     key: json.loads(row[key])
                     for key in ("label", "confidence", "scores")
                     if row[key] is not None
