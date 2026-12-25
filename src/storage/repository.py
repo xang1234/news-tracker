@@ -669,6 +669,38 @@ class DocumentRepository:
         result = await self._db.fetchval(sql, doc_id, embedding_str)
         return result is not None
 
+    async def update_embedding_batch(
+        self,
+        updates: list[tuple[str, list[float]]],
+        *,
+        minilm: bool = False,
+    ) -> set[str]:
+        """
+        Batch update document embeddings using a single UNNEST query.
+
+        Args:
+            updates: List of (doc_id, embedding) tuples
+            minilm: If True, update ``embedding_minilm``; otherwise ``embedding``
+
+        Returns:
+            Set of document IDs that were updated
+        """
+        if not updates:
+            return set()
+
+        doc_ids = [doc_id for doc_id, _ in updates]
+        vec_literals = [to_pgvector_literal(embedding) for _, embedding in updates]
+        column = "embedding_minilm" if minilm else "embedding"
+        sql = f"""
+            UPDATE documents AS d
+            SET {column} = v.emb::vector, updated_at = NOW()
+            FROM unnest($1::text[], $2::text[]) AS v(id, emb)
+            WHERE d.id = v.id
+            RETURNING d.id
+        """
+        rows = await self._db.fetch(sql, doc_ids, vec_literals)
+        return {row["id"] for row in rows}
+
     async def update_sentiment(
         self,
         doc_id: str,
@@ -692,6 +724,34 @@ class DocumentRepository:
         """
         result = await self._db.fetchval(sql, doc_id, json.dumps(sentiment))
         return result is not None
+
+    async def update_sentiment_batch(
+        self,
+        updates: list[tuple[str, dict[str, Any]]],
+    ) -> set[str]:
+        """
+        Batch update document sentiment results using a single UNNEST query.
+
+        Args:
+            updates: List of (doc_id, sentiment_dict) tuples
+
+        Returns:
+            Set of document IDs that were updated
+        """
+        if not updates:
+            return set()
+
+        doc_ids = [doc_id for doc_id, _ in updates]
+        payloads = [json.dumps(sentiment) for _, sentiment in updates]
+        sql = """
+            UPDATE documents AS d
+            SET sentiment = v.sent::jsonb, updated_at = NOW()
+            FROM unnest($1::text[], $2::text[]) AS v(id, sent)
+            WHERE d.id = v.id
+            RETURNING d.id
+        """
+        rows = await self._db.fetch(sql, doc_ids, payloads)
+        return {row["id"] for row in rows}
 
     async def update_themes(
         self,

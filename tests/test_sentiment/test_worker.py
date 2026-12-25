@@ -45,6 +45,7 @@ def mock_queue() -> AsyncMock:
     queue = AsyncMock(spec=SentimentQueue)
     queue.ack = AsyncMock()
     queue.nack = AsyncMock()
+    queue.redis = MagicMock(xack=AsyncMock())
     return queue
 
 
@@ -61,6 +62,7 @@ def mock_sentiment_service() -> AsyncMock:
     service.analyze = AsyncMock()
     service.analyze_batch = AsyncMock()
     service.analyze_with_entities = AsyncMock()
+    service.analyze_with_entities_batch = AsyncMock()
     return service
 
 
@@ -97,7 +99,7 @@ class TestSentimentWorker:
         mock_database,
         mock_sentiment_service,
     ):
-        """Should batch plain docs and keep entity sentiment per document."""
+        """Should batch plain docs and entity docs in separate lanes, then write once."""
         config = SentimentConfig(enable_entity_sentiment=True, batch_size=4)
         worker = SentimentWorker(
             queue=mock_queue,
@@ -125,11 +127,11 @@ class TestSentimentWorker:
             "entity_sentiments": [{"entity": "NVIDIA", "label": "positive"}],
         }
         mock_sentiment_service.analyze_batch.return_value = [plain_result]
-        mock_sentiment_service.analyze_with_entities.return_value = entity_result
+        mock_sentiment_service.analyze_with_entities_batch.return_value = [entity_result]
 
         mock_repo = AsyncMock(spec=DocumentRepository)
         mock_repo.get_by_ids = AsyncMock(return_value=[plain_doc, entity_doc])
-        mock_repo.update_sentiment = AsyncMock(return_value=True)
+        mock_repo.update_sentiment_batch = AsyncMock(return_value={"doc_plain", "doc_entity"})
         worker._repository = mock_repo
 
         metrics = MagicMock()
@@ -145,18 +147,16 @@ class TestSentimentWorker:
             ["Plain title. Plain content"]
         )
         mock_sentiment_service.analyze.assert_not_called()
-        mock_sentiment_service.analyze_with_entities.assert_awaited_once_with(
-            "Entity title. Entity content",
-            entity_doc.entities_mentioned,
+        mock_sentiment_service.analyze_with_entities.assert_not_called()
+        mock_sentiment_service.analyze_with_entities_batch.assert_awaited_once_with(
+            [("Entity title. Entity content", entity_doc.entities_mentioned)]
         )
-        assert mock_repo.update_sentiment.await_args_list == [
-            call("doc_plain", plain_result),
-            call("doc_entity", entity_result),
-        ]
-        assert mock_queue.ack.await_args_list == [call("msg_plain"), call("msg_entity")]
+        mock_repo.update_sentiment_batch.assert_awaited_once_with(
+            [("doc_plain", plain_result), ("doc_entity", entity_result)]
+        )
+        assert mock_queue.redis.xack.await_args.args[2:] == ("msg_plain", "msg_entity")
         mock_queue.nack.assert_not_called()
-        assert mock_repo.update_sentiment.await_count == 2
-        assert mock_queue.ack.await_count == 2
+        mock_queue.ack.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_process_batch_nacks_plain_jobs_on_batch_result_mismatch(
@@ -191,7 +191,7 @@ class TestSentimentWorker:
 
         mock_repo = AsyncMock(spec=DocumentRepository)
         mock_repo.get_by_ids = AsyncMock(return_value=[plain_doc_one, plain_doc_two])
-        mock_repo.update_sentiment = AsyncMock(return_value=True)
+        mock_repo.update_sentiment_batch = AsyncMock(return_value=set())
         worker._repository = mock_repo
 
         metrics = MagicMock()
@@ -209,8 +209,9 @@ class TestSentimentWorker:
                 "Plain title two. Plain content two",
             ]
         )
-        mock_repo.update_sentiment.assert_not_called()
+        mock_repo.update_sentiment_batch.assert_not_called()
         mock_queue.ack.assert_not_called()
+        mock_queue.redis.xack.assert_not_called()
         assert mock_queue.nack.await_args_list == [
             call("msg_plain_1", "analyze_batch returned 1 results for 2 jobs"),
             call("msg_plain_2", "analyze_batch returned 1 results for 2 jobs"),

@@ -18,6 +18,7 @@ import structlog
 from src.config.settings import get_settings
 from src.observability.metrics import get_metrics
 from src.queues.backoff import ExponentialBackoff
+from src.queues.batch_ack import ack_all
 from src.sentiment.config import SentimentConfig
 from src.sentiment.queue import SentimentJob, SentimentQueue
 from src.sentiment.service import SentimentService
@@ -279,106 +280,65 @@ class SentimentWorker:
                 metrics.record_sentiment_error(type(e).__name__)
                 await self._queue.nack(job.message_id, str(e))
 
+        scored: list[tuple[SentimentJob, Any, dict[str, Any]]] = []
+
         if plain_jobs:
             try:
-                texts = [text for _, _, text in plain_jobs]
-                results = await self._sentiment_service.analyze_batch(texts)
-
+                results = await self._sentiment_service.analyze_batch(
+                    [text for _, _, text in plain_jobs]
+                )
                 if len(results) != len(plain_jobs):
                     raise ValueError(
                         f"analyze_batch returned {len(results)} results for {len(plain_jobs)} jobs"
                     )
+                scored.extend(
+                    (job, doc, result)
+                    for (job, doc, _), result in zip(plain_jobs, results, strict=True)
+                )
+            except Exception as e:
+                errors += await self._nack_all([job for job, _, _ in plain_jobs], e)
 
-                for (job, doc, _), result in zip(plain_jobs, results, strict=False):
-                    try:
-                        success = await self._repository.update_sentiment(job.document_id, result)
+        if entity_jobs:
+            try:
+                results = await self._sentiment_service.analyze_with_entities_batch(
+                    [(text, doc.entities_mentioned) for _, doc, text in entity_jobs]
+                )
+                if len(results) != len(entity_jobs):
+                    raise ValueError(
+                        f"analyze_with_entities_batch returned {len(results)} results "
+                        f"for {len(entity_jobs)} jobs"
+                    )
+                scored.extend(
+                    (job, doc, result)
+                    for (job, doc, _), result in zip(entity_jobs, results, strict=True)
+                )
+            except Exception as e:
+                errors += await self._nack_all([job for job, _, _ in entity_jobs], e)
 
-                        if success:
-                            processed += 1
-                            metrics.record_sentiment_analyzed(
-                                platform=doc.platform,
-                                label=result["label"],
-                                confidence=result["confidence"],
-                            )
-                            logger.debug(
-                                "Sentiment updated",
-                                document_id=job.document_id,
-                                label=result["label"],
-                                confidence=result["confidence"],
-                            )
-                        else:
-                            logger.error(
-                                "Failed to update sentiment",
-                                document_id=job.document_id,
-                            )
-                            errors += 1
-                            metrics.record_sentiment_error("db_update_failed")
-
-                        await self._queue.ack(job.message_id)
-
-                    except Exception as e:
+        if scored:
+            try:
+                updated_ids = await self._repository.update_sentiment_batch(
+                    [(job.document_id, result) for job, _, result in scored]
+                )
+            except Exception as e:
+                errors += await self._nack_all([job for job, _, _ in scored], e)
+            else:
+                for job, doc, result in scored:
+                    if job.document_id in updated_ids:
+                        processed += 1
+                        metrics.record_sentiment_analyzed(
+                            platform=doc.platform,
+                            label=result["label"],
+                            confidence=result["confidence"],
+                        )
+                    else:
                         logger.error(
-                            "Error processing sentiment job",
+                            "Failed to update sentiment",
                             document_id=job.document_id,
-                            error=str(e),
                         )
                         errors += 1
-                        metrics.record_sentiment_error(type(e).__name__)
-                        await self._queue.nack(job.message_id, str(e))
-
-            except Exception as e:
-                for job, _, _ in plain_jobs:
-                    logger.error(
-                        "Error processing sentiment job",
-                        document_id=job.document_id,
-                        error=str(e),
-                    )
-                    errors += 1
-                    metrics.record_sentiment_error(type(e).__name__)
-                    await self._queue.nack(job.message_id, str(e))
-
-        for job, doc, text in entity_jobs:
-            try:
-                result = await self._sentiment_service.analyze_with_entities(
-                    text, doc.entities_mentioned
-                )
-
-                # Update document with sentiment
-                success = await self._repository.update_sentiment(job.document_id, result)
-
-                if success:
-                    processed += 1
-                    # Record sentiment metrics
-                    metrics.record_sentiment_analyzed(
-                        platform=doc.platform,
-                        label=result["label"],
-                        confidence=result["confidence"],
-                    )
-                    logger.debug(
-                        "Sentiment updated",
-                        document_id=job.document_id,
-                        label=result["label"],
-                        confidence=result["confidence"],
-                    )
-                else:
-                    logger.error(
-                        "Failed to update sentiment",
-                        document_id=job.document_id,
-                    )
-                    errors += 1
-                    metrics.record_sentiment_error("db_update_failed")
-
-                await self._queue.ack(job.message_id)
-
-            except Exception as e:
-                logger.error(
-                    "Error processing sentiment job",
-                    document_id=job.document_id,
-                    error=str(e),
-                )
-                errors += 1
-                metrics.record_sentiment_error(type(e).__name__)
-                await self._queue.nack(job.message_id, str(e))
+                        metrics.record_sentiment_error("db_update_failed")
+                await ack_all(self._queue, [job.message_id for job, _, _ in scored])
 
         # Log batch results
         elapsed = time.monotonic() - start_time
@@ -399,6 +359,19 @@ class SentimentWorker:
             errors=errors,
             elapsed_seconds=round(elapsed, 2),
         )
+
+    async def _nack_all(self, jobs: list[SentimentJob], error: Exception) -> int:
+        """Nack every job after a failure that covered all of them; return the count."""
+        metrics = get_metrics()
+        for job in jobs:
+            logger.error(
+                "Error processing sentiment job",
+                document_id=job.document_id,
+                error=str(error),
+            )
+            metrics.record_sentiment_error(type(error).__name__)
+            await self._queue.nack(job.message_id, str(error))
+        return len(jobs)
 
     async def _fetch_documents(self, doc_ids: list[str]) -> list[Any]:
         """Fetch documents from database by IDs."""

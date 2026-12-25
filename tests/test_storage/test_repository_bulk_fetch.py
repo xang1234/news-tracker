@@ -81,3 +81,45 @@ async def test_get_by_ids_empty_returns_empty_without_fetch(repo, mock_db):
 
     assert result == []
     mock_db.fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_update_embedding_batch_finbert_and_minilm(repo, mock_db):
+    mock_db.fetch.return_value = [{"id": "doc_1"}, {"id": "doc_2"}]
+
+    updated = await repo.update_embedding_batch([("doc_1", [0.1, 0.2]), ("doc_2", [0.3, 0.4])])
+
+    assert updated == {"doc_1", "doc_2"}
+    sql, ids, vecs = mock_db.fetch.await_args.args
+    assert "SET embedding = v.emb::vector" in sql
+    assert "FROM unnest($1::text[], $2::text[])" in sql
+    assert ids == ["doc_1", "doc_2"]
+    assert vecs == ["[0.1,0.2]", "[0.3,0.4]"]
+
+    mock_db.fetch.reset_mock()
+    mock_db.fetch.return_value = [{"id": "doc_3"}]
+    updated_ml = await repo.update_embedding_batch([("doc_3", [0.5, 0.6])], minilm=True)
+    assert updated_ml == {"doc_3"}
+    sql_ml, _, _ = mock_db.fetch.await_args.args
+    assert "SET embedding_minilm = v.emb::vector" in sql_ml
+
+    assert await repo.update_embedding_batch([]) == set()
+
+
+@pytest.mark.asyncio
+async def test_update_sentiment_batch_unnest(repo, mock_db):
+    mock_db.fetch.return_value = [{"id": "doc_1"}]
+    payload = {"label": "positive", "confidence": 0.91}
+
+    updated = await repo.update_sentiment_batch([("doc_1", payload), ("missing", payload)])
+
+    assert updated == {"doc_1"}
+    sql, ids, payloads = mock_db.fetch.await_args.args
+    assert "SET sentiment = v.sent::jsonb" in sql
+    assert "FROM unnest($1::text[], $2::text[])" in sql
+    assert ids == ["doc_1", "missing"]
+    assert len(payloads) == 2
+
+    mock_db.fetch.reset_mock()
+    assert await repo.update_sentiment_batch([]) == set()
+    mock_db.fetch.assert_not_awaited()
