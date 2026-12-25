@@ -224,10 +224,7 @@ class PointInTimeService:
                     bullish_ratio=row["bullish_ratio"],
                 )
             )
-        return {
-            tid: (dates_by_theme[tid], objs_by_theme[tid])
-            for tid in dates_by_theme
-        }
+        return {tid: (dates_by_theme[tid], objs_by_theme[tid]) for tid in dates_by_theme}
 
     async def get_documents_as_of(
         self,

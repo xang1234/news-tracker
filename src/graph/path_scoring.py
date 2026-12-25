@@ -541,9 +541,7 @@ def score_paths_from(
                                 breakdown=breakdown_cls(
                                     confidence_product=_round(c1 * rel2.confidence, 4),
                                     freshness_product=_round(f1 * se2.freshness_factor, 4),
-                                    corroboration_product=_round(
-                                        cr1 * se2.corroboration_factor, 4
-                                    ),
+                                    corroboration_product=_round(cr1 * se2.corroboration_factor, 4),
                                     hop_decay=rounded_decay,
                                 ),
                                 edges=[se1, se2],

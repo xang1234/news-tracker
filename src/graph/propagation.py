@@ -105,8 +105,7 @@ class SentimentPropagation:
     def _weight_lookup(self) -> dict[str, float]:
         """Build a local dict of relation -> propagation weight for hot loops."""
         return {
-            rel: getattr(self._config, field_name)
-            for rel, field_name in _WEIGHT_FIELD_MAP.items()
+            rel: getattr(self._config, field_name) for rel, field_name in _WEIGHT_FIELD_MAP.items()
         }
 
     def _propagate_from_depth_edges(
