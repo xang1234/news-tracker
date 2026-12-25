@@ -1,6 +1,8 @@
 """Tests for AlertBroadcaster — connection management, filtering, and publish."""
 
+import asyncio
 import json
+import time
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
@@ -285,3 +287,55 @@ class TestDispatchMessage:
         ws_critical.send_text.assert_not_called()
         ws_warning.send_text.assert_called_once()
         ws_all.send_text.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_stalled_client_evicted_without_blocking_healthy_clients(self):
+        broadcaster = AlertBroadcaster(max_connections=50, send_timeout=0.1)
+        healthy_received_at: list[float] = []
+
+        class StalledWS:
+            async def send_text(self, text: str) -> None:
+                await asyncio.sleep(2.0)
+
+        class FastWS:
+            async def send_text(self, text: str) -> None:
+                healthy_received_at.append(time.perf_counter())
+
+        stalled = StalledWS()
+        healthy = [FastWS() for _ in range(10)]
+        broadcaster.connect(stalled)  # type: ignore[arg-type]
+        for ws in healthy:
+            broadcaster.connect(ws)  # type: ignore[arg-type]
+
+        payload = json.dumps(
+            {
+                "type": "alert",
+                "data": {"severity": "critical", "theme_id": "t1"},
+            }
+        )
+        t0 = time.perf_counter()
+        await broadcaster._dispatch_message(payload)
+
+        assert len(healthy_received_at) == 10
+        assert max(healthy_received_at) - t0 < 0.5  # stalled send sleeps 2s
+        assert broadcaster.active_connections == 10
+        assert stalled not in broadcaster._clients
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_evicts_stalled_client(self):
+        broadcaster = AlertBroadcaster(max_connections=10, send_timeout=0.05)
+
+        class StalledWS:
+            async def send_text(self, text: str) -> None:
+                await asyncio.sleep(2.0)
+
+        fast = _mock_ws()
+        stalled = StalledWS()
+        broadcaster.connect(stalled)  # type: ignore[arg-type]
+        broadcaster.connect(fast)
+
+        await broadcaster._fan_out(list(broadcaster._clients), '{"type":"heartbeat"}')
+
+        fast.send_text.assert_awaited_once()
+        assert broadcaster.active_connections == 1
+        assert stalled not in broadcaster._clients
