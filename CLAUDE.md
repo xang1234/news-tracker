@@ -162,6 +162,7 @@ class Config: ...  # ❌ Never use this
 
 - **Worker Supervisor Loop**: `start()` wraps `_connect_dependencies()` + `_process_loop()` in a retry loop with `ExponentialBackoff`; `_cleanup()` between retries
 - **Queue Exponential Backoff**: `consume()` uses `ExponentialBackoff` from `QueueConfig` on error, with dedicated `_reconnect()` for Redis connection failures
+- **Bounded-Latency Batches**: workers use `BaseRedisQueue.consume_batches(batch_size, batch_timeout)` — yields a full batch, or a partial one `batch_timeout`s after its first job (XREADGROUP blocks only for the time left), then settle it with one variadic `ack_batch()`. XAUTOCLAIM runs on start, after a reconnect, and every `reclaim_interval_seconds` (not before every read); jobs buffered across a dropped connection stay pending, so delivery is still at-least-once
 - **Adapter Pattern**: Extend `BaseAdapter`, implement `_fetch_raw()` (with rate limiting) and `_transform()`
 - **Lazy Model Loading**: All ML services defer model loading until first use
 - **Redis SET NX Idempotency**: Prevents reprocessing in ClusteringWorker and alert dedup

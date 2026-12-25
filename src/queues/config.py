@@ -26,11 +26,16 @@ class QueueConfig:
         reclaim_batch_size: Number of pending messages to attempt to reclaim
             in a single XAUTOCLAIM call. Larger batches are more efficient
             but may delay processing new messages.
+
+        reclaim_interval_seconds: Minimum seconds between XAUTOCLAIM passes
+            while consuming. Messages only become reclaimable after
+            idle_timeout_ms, so reclaiming before every read is wasted work.
     """
 
     idle_timeout_ms: int = 30_000  # 30 seconds
     max_delivery_attempts: int = 3
     reclaim_batch_size: int = 10
+    reclaim_interval_seconds: float = 5.0
 
     # Backoff settings for consume() error recovery
     backoff_base_delay: float = 1.0

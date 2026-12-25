@@ -409,28 +409,15 @@ class ProcessingService:
         logger.info("Processing service cleaned up")
 
     async def _process_loop(self) -> None:
-        """Main processing loop."""
-        batch: list[tuple[str, NormalizedDocument]] = []
-        batch_start = time.monotonic()
-
-        async for msg in self._queue.consume(
-            count=self._batch_size,
+        """Main processing loop: full batches, or partial ones after 5s."""
+        async for msgs in self._queue.consume_batches(
+            batch_size=self._batch_size,
+            batch_timeout=5.0,
             block_ms=5000,
         ):
+            await self._process_batch([(msg.message_id, msg.document) for msg in msgs])
             if not self._running:
                 break
-
-            batch.append((msg.message_id, msg.document))
-
-            # Process batch when full or timeout
-            if len(batch) >= self._batch_size or (time.monotonic() - batch_start) > 5.0:
-                await self._process_batch(batch)
-                batch = []
-                batch_start = time.monotonic()
-
-        # Process remaining documents
-        if batch:
-            await self._process_batch(batch)
 
     async def _process_batch(
         self,
@@ -451,6 +438,8 @@ class ProcessingService:
         filtered = 0
         duplicates = 0
         errors = 0
+        ack_ids: list[str] = []
+        stored: list[tuple[str, NormalizedDocument]] = []
 
         for msg_id, doc in batch:
             try:
@@ -483,7 +472,7 @@ class ProcessingService:
                     self._metrics.spam_filtered.labels(
                         platform=doc.platform,
                     ).inc()
-                    await self._queue.ack(msg_id)
+                    ack_ids.append(msg_id)
                     continue
 
                 # Stage 2/3: Shared deduplication + transactional storage
@@ -517,47 +506,13 @@ class ProcessingService:
                     self._metrics.duplicates_detected.labels(
                         platform=doc.platform,
                     ).inc()
-                    await self._queue.ack(msg_id)
+                    ack_ids.append(msg_id)
                     continue
 
-                # Stage 4: Queue for embedding generation
-                if self._embedding_queue:
-                    try:
-                        await self._embedding_queue.publish(doc.id)
-                    except Exception as e:
-                        # Log but don't fail the document processing
-                        logger.warning(
-                            "Failed to queue embedding job",
-                            doc_id=doc.id,
-                            error=str(e),
-                        )
-
-                # Stage 5: Queue for sentiment analysis
-                if self._sentiment_queue:
-                    try:
-                        await self._sentiment_queue.publish(doc.id)
-                    except Exception as e:
-                        # Log but don't fail the document processing
-                        logger.warning(
-                            "Failed to queue sentiment job",
-                            doc_id=doc.id,
-                            error=str(e),
-                        )
-
-                # Stage 6: Extract narrative claims (events/entities → claims)
-                if self._claim_extraction_enabled and self._claim_repo is not None:
-                    await self._extract_and_persist_claims(doc, self._claim_repo)
-
-                processed += 1
-                self._metrics.documents_stored.labels(
-                    platform=doc.platform,
-                ).inc()
-
-                # Acknowledge successful processing
-                await self._queue.ack(msg_id)
+                stored.append((msg_id, doc))
 
             except Exception as e:
-                # Catch any unexpected errors (e.g., from queue.ack/nack themselves)
+                # Catch any unexpected errors (e.g., from queue.nack itself)
                 errors += 1
                 logger.error(
                     "Unexpected error processing document",
@@ -569,6 +524,58 @@ class ProcessingService:
                     type(e).__name__,
                     is_adapter=False,
                 )
+
+        # Stages 4-5: queue embedding + sentiment jobs, one pipeline each.
+        # Best effort, as before: a failure is logged, not retried.
+        stored_ids = [doc.id for _, doc in stored]
+        for name, queue in (
+            ("embedding", self._embedding_queue),
+            ("sentiment", self._sentiment_queue),
+        ):
+            if queue and stored_ids:
+                try:
+                    await queue.publish_batch(stored_ids)
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to queue {name} jobs",
+                        doc_ids=stored_ids,
+                        error=str(e),
+                    )
+
+        for msg_id, doc in stored:
+            try:
+                # Stage 6: Extract narrative claims (events/entities → claims)
+                if self._claim_extraction_enabled and self._claim_repo is not None:
+                    await self._extract_and_persist_claims(doc, self._claim_repo)
+
+                processed += 1
+                self._metrics.documents_stored.labels(
+                    platform=doc.platform,
+                ).inc()
+                ack_ids.append(msg_id)
+
+            except Exception as e:
+                # Catch any unexpected errors (e.g., from claim extraction)
+                errors += 1
+                logger.error(
+                    "Unexpected error processing document",
+                    doc_id=doc.id,
+                    error=str(e),
+                )
+                self._metrics.record_error(
+                    "unknown",
+                    type(e).__name__,
+                    is_adapter=False,
+                )
+
+        # Acknowledge every finished message with one XACK. Unacked messages
+        # stay pending and are redelivered (then caught as duplicates).
+        try:
+            await self._queue.ack_batch(ack_ids)
+        except Exception as e:
+            errors += 1
+            logger.error("Failed to acknowledge batch", count=len(ack_ids), error=str(e))
+            self._metrics.record_error("unknown", type(e).__name__, is_adapter=False)
 
         # Update metrics
         elapsed = time.monotonic() - start_time
