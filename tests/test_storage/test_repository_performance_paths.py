@@ -14,7 +14,7 @@ from click.testing import CliRunner
 
 from src.cli import main
 from src.clustering.config import ClusteringConfig
-from src.clustering.daily_job import run_daily_clustering
+from src.clustering.daily_job import _aggregate_sentiment_metrics, run_daily_clustering
 from src.sentiment.aggregation import document_sentiments_from_rows
 from src.storage.repository import DocumentRepository
 from src.themes.schemas import Theme
@@ -105,33 +105,55 @@ async def test_sentiment_rows_carry_only_the_stored_aggregation_keys(mock_db: As
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("payload", [{"model": "finbert"}, ["positive"], "positive", None])
+@pytest.mark.parametrize("payload", [{"model": "finbert"}, {}, ["positive"], "positive", None])
 async def test_sentiment_without_aggregation_keys_comes_back_whole(
     mock_db: AsyncMock, payload: object
 ) -> None:
-    # The SQL sends the whole payload when it is not an object or has none of
-    # label/confidence/scores, so daily metrics' `if sent and isinstance(...)`
-    # sees what main returned (main: json.loads of the full column).
-    mock_db.fetch.return_value = [
-        {
-            "document_id": "doc_1",
-            "timestamp": NOW,
-            "platform": "news",
-            "authority_score": 0.8,
-            "label": None,
-            "confidence": None,
-            "scores": None,
-            "raw_sentiment": json.dumps(payload),
-        }
-    ]
+    # The SQL sends the whole payload when it has none of label/confidence/
+    # scores, so daily metrics' `if sent and isinstance(sent, dict)` sees what
+    # main returned (main: json.loads of the full column).
+    mock_db.fetch.return_value = [_sentiment_row(raw_sentiment=json.dumps(payload))]
     repo = DocumentRepository(mock_db)
 
     rows = await repo.get_sentiments_for_theme("theme_ai", NOW - timedelta(days=1), NOW)
 
     sql = mock_db.fetch.call_args.args[0]
-    assert "sentiment ?| ARRAY['label', 'confidence', 'scores']" in sql
-    assert "jsonb_typeof(sentiment) = 'object'" in sql
+    assert "CASE WHEN sentiment ?| ARRAY['label', 'confidence', 'scores']" in sql
     assert rows[0]["sentiment"] == payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", ["label", ["scores"]])
+async def test_non_object_sentiment_is_skipped_like_mains(
+    mock_db: AsyncMock, payload: object
+) -> None:
+    # `?|` also matches a string or array naming a key, so such a payload
+    # comes back slim ({}). Every consumer skips it, as it skips main's value.
+    mock_db.fetch.return_value = [_sentiment_row(raw_sentiment=None)]
+    repo = DocumentRepository(mock_db)
+
+    rows = await repo.get_sentiments_for_theme("theme_ai", NOW - timedelta(days=1), NOW)
+
+    main_rows = [{**rows[0], "sentiment": payload}]
+    assert rows[0]["sentiment"] == {}
+    assert document_sentiments_from_rows(rows) == document_sentiments_from_rows(main_rows) == []
+    assert _aggregate_sentiment_metrics("t", NOW.date(), 1, rows) == _aggregate_sentiment_metrics(
+        "t", NOW.date(), 1, main_rows
+    )
+
+
+def _sentiment_row(**overrides: object) -> dict:
+    row = {
+        "document_id": "doc_1",
+        "timestamp": NOW,
+        "platform": "news",
+        "authority_score": 0.8,
+        "label": None,
+        "confidence": None,
+        "scores": None,
+        "raw_sentiment": None,
+    }
+    return {**row, **overrides}
 
 
 @pytest.mark.asyncio
