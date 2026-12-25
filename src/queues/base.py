@@ -605,14 +605,22 @@ class BaseRedisQueue(ABC, Generic[T]):
         logger.debug(f"Acknowledged message {message_id}")
 
     async def ack_batch(self, message_ids: list[str]) -> None:
-        """Acknowledge several messages with one variadic XACK."""
+        """Acknowledge several messages with one variadic XACK.
+
+        If the connection dropped, reconnect and send the same XACK once more
+        (acking is idempotent), so a lost connection doesn't turn the whole
+        batch into redeliveries. A second failure raises; the messages stay
+        pending and are reclaimed, as before.
+        """
         if not message_ids:
             return
-        await self.redis.xack(
-            self.stream_config.stream_name,
-            self.stream_config.consumer_group,
-            *message_ids,
-        )
+        args = (self.stream_config.stream_name, self.stream_config.consumer_group, *message_ids)
+        try:
+            await self.redis.xack(*args)
+        except redis.ConnectionError as e:
+            logger.warning(f"XACK of {len(message_ids)} messages lost its connection: {e}")
+            await self._reconnect()
+            await self.redis.xack(*args)
 
     async def nack(
         self,

@@ -139,6 +139,33 @@ async def test_ack_batch_uses_single_variadic_xack() -> None:
 
 
 @pytest.mark.asyncio
+async def test_ack_batch_retries_once_on_a_fresh_connection() -> None:
+    """Bad condition: the connection drops during XACK.
+
+    The same IDs are acked once more after _reconnect(), so the batch is not
+    left pending for redelivery. A second failure still raises.
+    """
+    q = _make_queue()
+    dead = q._redis
+    dead.xack = AsyncMock(side_effect=aioredis.ConnectionError("killed"))
+    fresh = AsyncMock()
+
+    async def fake_reconnect() -> None:
+        q._redis = fresh
+
+    q._reconnect = fake_reconnect  # type: ignore[method-assign]
+
+    await q.ack_batch(["1-0", "1-1"])
+
+    fresh.xack.assert_awaited_once_with("batch_stream", "batch_workers", "1-0", "1-1")
+
+    fresh.xack.side_effect = aioredis.ConnectionError("still down")
+    q._redis = dead
+    with pytest.raises(aioredis.ConnectionError):
+        await q.ack_batch(["2-0"])
+
+
+@pytest.mark.asyncio
 async def test_dropped_redis_reconnect_recovery_in_consume_batches() -> None:
     """Bad condition: Redis ConnectionError triggers _reconnect() and preserves delivery."""
     q = _make_queue(
