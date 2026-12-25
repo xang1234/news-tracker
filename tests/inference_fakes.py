@@ -73,6 +73,7 @@ class FakeRedis:
 
     def __init__(self) -> None:
         self.store: dict[str, str] = {}
+        self.ttls: dict[str, int] = {}
         self.calls: dict[str, int] = {"get": 0, "mget": 0, "setex": 0, "pipeline": 0}
         self.down = False
 
@@ -92,6 +93,7 @@ class FakeRedis:
     async def setex(self, key: str, ttl: int, value: str) -> None:
         self._hit("setex")
         self.store[key] = value
+        self.ttls[key] = ttl
 
     def pipeline(self, transaction: bool = True) -> _FakePipeline:
         return _FakePipeline(self)
@@ -100,13 +102,15 @@ class FakeRedis:
 class _FakePipeline:
     def __init__(self, redis: FakeRedis) -> None:
         self._redis = redis
-        self._ops: list[tuple[str, str]] = []
+        self._ops: list[tuple[str, int, str]] = []
 
     def setex(self, key: str, ttl: int, value: str) -> _FakePipeline:
-        self._ops.append((key, value))
+        self._ops.append((key, ttl, value))
         return self
 
     async def execute(self) -> list[bool]:
         self._redis._hit("pipeline")
-        self._redis.store.update(self._ops)
+        for key, ttl, value in self._ops:
+            self._redis.store[key] = value
+            self._redis.ttls[key] = ttl
         return [True] * len(self._ops)

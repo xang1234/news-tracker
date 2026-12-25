@@ -313,7 +313,17 @@ class SentimentWorker:
                     for (job, doc, _), result in zip(entity_jobs, results, strict=True)
                 )
             except Exception as e:
-                errors += await self._nack_all([job for job, _, _ in entity_jobs], e)
+                # nack dead-letters, so retry one by one rather than lose the whole lane.
+                logger.warning("Entity sentiment batch failed; retrying per document", error=str(e))
+                for job, doc, text in entity_jobs:
+                    try:
+                        result = await self._sentiment_service.analyze_with_entities(
+                            text, doc.entities_mentioned
+                        )
+                    except Exception as doc_err:
+                        errors += await self._nack_all([job], doc_err)
+                    else:
+                        scored.append((job, doc, result))
 
         if scored:
             try:
@@ -321,24 +331,25 @@ class SentimentWorker:
                     [(job.document_id, result) for job, _, result in scored]
                 )
             except Exception as e:
-                errors += await self._nack_all([job for job, _, _ in scored], e)
-            else:
-                for job, doc, result in scored:
-                    if job.document_id in updated_ids:
-                        processed += 1
-                        metrics.record_sentiment_analyzed(
-                            platform=doc.platform,
-                            label=result["label"],
-                            confidence=result["confidence"],
-                        )
-                    else:
-                        logger.error(
-                            "Failed to update sentiment",
-                            document_id=job.document_id,
-                        )
-                        errors += 1
-                        metrics.record_sentiment_error("db_update_failed")
-                await ack_all(self._queue, [job.message_id for job, _, _ in scored])
+                logger.warning("Batch sentiment write failed; retrying per document", error=str(e))
+                updated_ids, scored, failed = await self._write_each(scored)
+                errors += failed
+            for job, doc, result in scored:
+                if job.document_id in updated_ids:
+                    processed += 1
+                    metrics.record_sentiment_analyzed(
+                        platform=doc.platform,
+                        label=result["label"],
+                        confidence=result["confidence"],
+                    )
+                else:
+                    logger.error(
+                        "Failed to update sentiment",
+                        document_id=job.document_id,
+                    )
+                    errors += 1
+                    metrics.record_sentiment_error("db_update_failed")
+            await ack_all(self._queue, [job.message_id for job, _, _ in scored])
 
         # Log batch results
         elapsed = time.monotonic() - start_time
@@ -359,6 +370,28 @@ class SentimentWorker:
             errors=errors,
             elapsed_seconds=round(elapsed, 2),
         )
+
+    async def _write_each(
+        self, scored: list[tuple[SentimentJob, Any, dict[str, Any]]]
+    ) -> tuple[set[str], list[tuple[SentimentJob, Any, dict[str, Any]]], int]:
+        """Write one by one after a failed batch write; nack only the documents that fail.
+
+        nack dead-letters, so this keeps one bad row from taking the batch with it.
+        Returns (updated ids, items still to ack, failure count).
+        """
+        updated: set[str] = set()
+        kept: list[tuple[SentimentJob, Any, dict[str, Any]]] = []
+        failed = 0
+        for item in scored:
+            job, _, result = item
+            try:
+                if await self._repository.update_sentiment(job.document_id, result):
+                    updated.add(job.document_id)
+            except Exception as e:
+                failed += await self._nack_all([job], e)
+            else:
+                kept.append(item)
+        return updated, kept, failed
 
     async def _nack_all(self, jobs: list[SentimentJob], error: Exception) -> int:
         """Nack every job after a failure that covered all of them; return the count."""

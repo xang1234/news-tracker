@@ -93,3 +93,20 @@ async def test_redis_down_falls_back_to_inference() -> None:
     dropped = await svc.embed_batch([TWEET, ARTICLE])
 
     np.testing.assert_allclose(dropped, healthy, rtol=0, atol=1e-6)
+
+
+async def test_batch_cache_matches_the_single_key_entries_main_wrote() -> None:
+    """main wrote one SETEX per text via _cache_embedding (unchanged here): those entries are
+    hits for the batch path, and batch writes carry the same key, value and TTL."""
+    main_redis = FakeRedis()
+    svc, model = _service(main_redis)
+    await svc._cache_embedding(TWEET, [0.5] * 8, ModelType.FINBERT)
+    assert await svc.embed_batch([TWEET], ModelType.FINBERT) == [[0.5] * 8]
+    assert model.shapes == []
+
+    batch_redis, single_redis = FakeRedis(), FakeRedis()
+    batch_svc, _ = _service(batch_redis)
+    embedding = (await batch_svc.embed_batch([ARTICLE], ModelType.FINBERT))[0]
+    single_svc, _ = _service(single_redis)
+    await single_svc._cache_embedding(ARTICLE, embedding, ModelType.FINBERT)
+    assert (batch_redis.store, batch_redis.ttls) == (single_redis.store, single_redis.ttls)

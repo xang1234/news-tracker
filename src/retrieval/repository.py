@@ -55,6 +55,7 @@ class ClaimRetrievalRepository:
         """
         if not pairs:
             return 0
+        pairs = list(dict(pairs).items())  # a repeated id keeps its last value
         claim_ids = [claim_id for claim_id, _ in pairs]
         vec_literals = [to_pgvector_literal(embedding) for _, embedding in pairs]
         rows = await self._db.fetch(

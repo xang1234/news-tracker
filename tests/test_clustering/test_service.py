@@ -1126,3 +1126,33 @@ class TestCentroidCacheAndBoundedCandidates:
         svc.transform([""] * 12, embs, [f"cand_{i}" for i in range(12)])
 
         assert [did for did, _ in svc.new_theme_candidates] == [f"cand_{i}" for i in range(7, 12)]
+        assert svc.get_stats()["n_new_theme_candidates_evicted"] == 7
+
+    def test_candidate_eviction_is_logged(self, caplog):
+        svc = BERTopicService(config=ClusteringConfig(max_new_theme_candidates=2))
+        svc._initialized = True
+        rng = np.random.RandomState(3)
+        svc._themes["t0"] = ThemeCluster(
+            theme_id="t0", name="t0", topic_words=[], centroid=rng.randn(768), document_count=1
+        )
+
+        with caplog.at_level("WARNING", logger="src.clustering.service"):
+            svc.transform([""] * 5, rng.randn(5, 768), [f"c{i}" for i in range(5)])
+
+        # Evictions 1 and 3 start a new full turnover of the 2-slot buffer.
+        assert [r.args[1] for r in caplog.records if "buffer full" in r.message] == [1, 3]
+
+    async def test_daily_new_theme_check_reads_every_unassigned_doc_not_the_buffer(self):
+        """The daily job, the only caller of check_new_themes, builds its own candidates from
+        the DB, so the buffer cap cannot change which themes it creates."""
+        from src.clustering.daily_job import _detect_new_themes
+
+        n = 50
+        config = ClusteringConfig(max_new_theme_candidates=5)
+        docs = [{"id": f"d{i}", "content": f"text {i}"} for i in range(n)]
+        embeddings = np.random.RandomState(1).randn(n, 768)
+        with patch.object(BERTopicService, "check_new_themes", return_value=[]) as check:
+            await _detect_new_themes(docs, embeddings, list(range(n)), [], config, MagicMock())
+
+        candidates = check.call_args.args[0]
+        assert [c[0] for c in candidates] == [f"d{i}" for i in range(n)]

@@ -216,3 +216,108 @@ class TestSentimentWorker:
             call("msg_plain_1", "analyze_batch returned 1 results for 2 jobs"),
             call("msg_plain_2", "analyze_batch returned 1 results for 2 jobs"),
         ]
+
+
+class _MemoryDocuments:
+    """Documents-table stand-in. A batch UPDATE is one statement, so a bad row fails it whole."""
+
+    def __init__(self, docs: list[NormalizedDocument], poison: set[str]) -> None:
+        self.docs = {d.id: d for d in docs}
+        self.sentiment: dict[str, dict] = {}
+        self.poison = poison
+
+    async def get_by_ids(self, ids: list[str]) -> list[NormalizedDocument]:
+        return [
+            self.docs[i].model_copy(update={"sentiment": self.sentiment.get(i)})
+            for i in ids
+            if i in self.docs
+        ]
+
+    async def update_sentiment_batch(self, updates: list[tuple[str, dict]]) -> set[str]:
+        if any(doc_id in self.poison for doc_id, _ in updates):
+            raise ValueError("invalid input syntax for type json")
+        self.sentiment.update(updates)
+        return {doc_id for doc_id, _ in updates}
+
+    async def update_sentiment(self, doc_id: str, sentiment: dict) -> bool:
+        if doc_id in self.poison:
+            raise ValueError("invalid input syntax for type json")
+        self.sentiment[doc_id] = sentiment
+        return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entities", [False, True])
+async def test_bad_row_dead_letters_only_itself_and_redelivery_converges(
+    mock_queue, mock_database, mock_sentiment_service, entities
+):
+    """A failed batch write falls back to per-document writes (main's semantics): only the
+    bad document is nacked, and redelivering the batch converges to the all-written state."""
+    ents = [{"text": "NVIDIA", "type": "COMPANY", "start": 0, "end": 6}] if entities else []
+    docs = [
+        _make_document(f"doc_{i}", content=f"NVIDIA text {i}", entities_mentioned=ents)
+        for i in range(4)
+    ]
+    repo = _MemoryDocuments(docs, poison={"doc_2"})
+
+    def result(text: str) -> dict:
+        return {"label": "positive", "confidence": 0.9, "text": text}
+
+    mock_sentiment_service.analyze_batch.side_effect = lambda texts: [result(t) for t in texts]
+    mock_sentiment_service.analyze_with_entities_batch.side_effect = lambda items: [
+        result(t) for t, _ in items
+    ]
+    worker = SentimentWorker(
+        queue=mock_queue,
+        database=mock_database,
+        sentiment_service=mock_sentiment_service,
+        config=SentimentConfig(enable_entity_sentiment=True),
+    )
+    worker._repository = repo
+    jobs = [SentimentJob(message_id=f"msg_{i}", document_id=f"doc_{i}") for i in range(4)]
+
+    await worker._process_batch(jobs)
+
+    assert [c.args[0] for c in mock_queue.nack.await_args_list] == ["msg_2"]
+    assert mock_queue.redis.xack.await_args.args[2:] == ("msg_0", "msg_1", "msg_3")
+    assert repo.sentiment == {f"doc_{i}": result(f"NVIDIA text {i}") for i in (0, 1, 3)}
+
+    repo.poison.clear()  # the bad row is fixed and the whole batch is redelivered
+    await worker._process_batch(jobs)
+
+    assert repo.sentiment == {f"doc_{i}": result(f"NVIDIA text {i}") for i in range(4)}
+    assert mock_queue.nack.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_entity_batch_retries_each_document(
+    mock_queue, mock_database, mock_sentiment_service
+):
+    """A failed entity batch is retried per document, so one bad document is the only nack."""
+    ents = [{"text": "NVIDIA", "type": "COMPANY", "start": 0, "end": 6}]
+    docs = [
+        _make_document(f"doc_{i}", content=f"NVIDIA {i}", entities_mentioned=ents) for i in range(3)
+    ]
+    repo = _MemoryDocuments(docs, poison=set())
+
+    async def one(text: str, _ents: list) -> dict:
+        if text.endswith("1"):
+            raise ValueError("bad entity span")
+        return {"label": "neutral", "confidence": 0.5}
+
+    mock_sentiment_service.analyze_with_entities_batch.side_effect = ValueError("bad entity span")
+    mock_sentiment_service.analyze_with_entities.side_effect = one
+    worker = SentimentWorker(
+        queue=mock_queue,
+        database=mock_database,
+        sentiment_service=mock_sentiment_service,
+        config=SentimentConfig(enable_entity_sentiment=True),
+    )
+    worker._repository = repo
+
+    await worker._process_batch(
+        [SentimentJob(message_id=f"msg_{i}", document_id=f"doc_{i}") for i in range(3)]
+    )
+
+    assert [c.args[0] for c in mock_queue.nack.await_args_list] == ["msg_1"]
+    assert set(repo.sentiment) == {"doc_0", "doc_2"}

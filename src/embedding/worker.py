@@ -341,15 +341,8 @@ class EmbeddingWorker:
             embeddings = await self._embedding_service.embed_batch(
                 texts, model_type=model_type, show_progress=True
             )
-            updated_ids = await self._repository.update_embedding_batch(
-                [
-                    (job.document_id, embedding)
-                    for (job, _), embedding in zip(jobs, embeddings, strict=True)
-                ],
-                minilm=model_type == ModelType.MINILM,
-            )
         except Exception as e:
-            # Batch embedding or write failed - nack all jobs
+            # Batch embedding failed - nack all jobs
             logger.error(
                 "Batch embedding failed",
                 model=model_type.value,
@@ -358,6 +351,45 @@ class EmbeddingWorker:
             for job, _ in jobs:
                 await self._queue.nack(job.message_id, str(e))
             return 0
+
+        pairs = [
+            (job.document_id, embedding)
+            for (job, _), embedding in zip(jobs, embeddings, strict=True)
+        ]
+        try:
+            updated_ids = await self._repository.update_embedding_batch(
+                pairs, minilm=model_type == ModelType.MINILM
+            )
+        except Exception as e:
+            # nack dead-letters, so one bad row must not take the whole batch with it:
+            # write one by one and nack only the documents that fail, as before batching.
+            logger.warning(
+                "Batch embedding write failed; retrying per document",
+                model=model_type.value,
+                error=str(e),
+            )
+            update_one = (
+                self._repository.update_embedding_minilm
+                if model_type == ModelType.MINILM
+                else self._repository.update_embedding
+            )
+            updated_ids = set()
+            kept: list[tuple[EmbeddingJob, str]] = []
+            for (job, text), (doc_id, embedding) in zip(jobs, pairs, strict=True):
+                try:
+                    if await update_one(doc_id, embedding):
+                        updated_ids.add(doc_id)
+                except Exception as doc_err:
+                    logger.error(
+                        "Error updating embedding",
+                        document_id=doc_id,
+                        model=model_type.value,
+                        error=str(doc_err),
+                    )
+                    await self._queue.nack(job.message_id, str(doc_err))
+                else:
+                    kept.append((job, text))
+            jobs = kept
 
         updated_doc_ids: list[str] = []
         for job, _ in jobs:

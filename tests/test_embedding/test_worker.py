@@ -580,3 +580,62 @@ class TestEmbeddingWorkerClusteringIntegration:
             await worker._cleanup()
 
             mock_clustering_queue.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_bad_row_dead_letters_only_itself_and_redelivery_converges(
+    mock_queue, mock_database, sample_documents
+):
+    """A failed batch write falls back to per-document writes (main's semantics): only the
+    bad document is nacked, and redelivering the batch converges to the all-written state."""
+    stored: dict[str, list[float]] = {}
+    poison = {"doc_2"}
+
+    async def get_by_ids(ids):
+        return [
+            d.model_copy(update={"embedding": stored.get(d.id)})
+            for d in sample_documents
+            if d.id in ids
+        ]
+
+    async def write_batch(updates, minilm=False):
+        if any(doc_id in poison for doc_id, _ in updates):
+            raise ValueError("expected 768 dimensions")  # one statement: the batch fails whole
+        stored.update(updates)
+        return {doc_id for doc_id, _ in updates}
+
+    async def write_one(doc_id, embedding):
+        if doc_id in poison:
+            raise ValueError("expected 768 dimensions")
+        stored[doc_id] = embedding
+        return True
+
+    repo = AsyncMock(spec=DocumentRepository)
+    repo.get_by_ids = AsyncMock(side_effect=get_by_ids)
+    repo.update_embedding_batch = AsyncMock(side_effect=write_batch)
+    repo.update_embedding = AsyncMock(side_effect=write_one)
+    service = AsyncMock(spec=EmbeddingService)
+    service.embed_batch = AsyncMock(
+        side_effect=lambda texts, model_type=None, show_progress=False: [
+            [float(len(t))] * 4 for t in texts
+        ]
+    )
+    worker = EmbeddingWorker(queue=mock_queue, database=mock_database, embedding_service=service)
+    worker._repository = repo
+    jobs = [EmbeddingJob(message_id=f"msg_{i}", document_id=f"doc_{i}") for i in range(4)]
+    expected = {
+        f"doc_{i}": [float(len(f"Article Title {i}. {sample_documents[i].content}"))] * 4
+        for i in range(4)
+    }
+
+    await worker._process_batch(jobs)
+
+    assert [c.args[0] for c in mock_queue.nack.await_args_list] == ["msg_2"]
+    assert mock_queue.redis.xack.await_args.args[2:] == ("msg_0", "msg_1", "msg_3")
+    assert stored == {k: v for k, v in expected.items() if k != "doc_2"}
+
+    poison.clear()  # the bad row is fixed and the whole batch is redelivered
+    await worker._process_batch(jobs)
+
+    assert stored == expected
+    assert mock_queue.nack.await_count == 1

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import torch
 
@@ -110,3 +112,21 @@ async def test_redis_down_falls_back_to_inference() -> None:
 
     assert [r["scores"] for r in dropped[:2]] == [r["scores"] for r in healthy]
     assert np.isclose(sum(dropped[2]["scores"].values()), 1.0, atol=1e-3)
+
+
+async def test_batch_cache_matches_the_single_key_entries_main_wrote() -> None:
+    """main wrote one SETEX per text via _cache_result (unchanged here): those entries are hits
+    for the batch path, and batch writes carry the same key, value and TTL."""
+    main_redis = FakeRedis()
+    svc, model = _service(main_redis)
+    await svc._cache_result(TWEET, {"label": "negative", "confidence": 0.77})
+    assert (await svc.analyze_batch([TWEET]))[0] == {"label": "negative", "confidence": 0.77}
+    assert model.shapes == []
+
+    batch_redis = FakeRedis()
+    batch_svc, _ = _service(batch_redis)
+    result = (await batch_svc.analyze_batch([ARTICLE]))[0]
+    key = batch_svc._make_cache_key(ARTICLE)
+    assert batch_redis.ttls == {key: batch_svc._config.cache_ttl_seconds}
+    # Like main, the entry is cached before processing_time_ms is filled in.
+    assert json.loads(batch_redis.store[key]) == {**result, "processing_time_ms": 0.0}

@@ -61,6 +61,7 @@ class BERTopicService:
         self._new_theme_candidates: deque[tuple[str, np.ndarray]] = deque(
             maxlen=self.config.max_new_theme_candidates
         )
+        self._evicted_candidates = 0
         # (theme ids, centroid arrays, L2-normalized centroid rows); reused while
         # every theme id and centroid array is the one the rows were built from.
         self._centroid_cache: tuple[list[str], list[np.ndarray], np.ndarray] | None = None
@@ -273,8 +274,19 @@ class BERTopicService:
                 results.append((doc_id, [theme_ids_ordered[max_idx]], max_sim))
 
             else:
-                # New theme candidate: buffer for future theme creation
-                self._new_theme_candidates.append((doc_id, embeddings[i].copy()))
+                # New theme candidate, kept in a bounded buffer. The daily new-theme
+                # check reads unassigned docs from the DB, not this buffer, so an
+                # eviction cannot change which themes it creates.
+                buffer = self._new_theme_candidates
+                if len(buffer) == buffer.maxlen:
+                    self._evicted_candidates += 1
+                    if self._evicted_candidates % buffer.maxlen == 1 or buffer.maxlen == 1:
+                        logger.warning(
+                            "New-theme candidate buffer full (%d); evicted %d oldest so far",
+                            buffer.maxlen,
+                            self._evicted_candidates,
+                        )
+                buffer.append((doc_id, embeddings[i].copy()))
                 results.append((doc_id, [], max_sim))
 
         return results
@@ -718,6 +730,7 @@ class BERTopicService:
                 "n_themes": 0,
                 "n_documents": 0,
                 "n_new_theme_candidates": len(self._new_theme_candidates),
+                "n_new_theme_candidates_evicted": self._evicted_candidates,
             }
 
         total_docs = sum(t.document_count for t in self._themes.values())
@@ -726,6 +739,7 @@ class BERTopicService:
             "n_themes": len(self._themes),
             "n_documents": total_docs,
             "n_new_theme_candidates": len(self._new_theme_candidates),
+            "n_new_theme_candidates_evicted": self._evicted_candidates,
             "themes": [
                 {
                     "theme_id": t.theme_id,

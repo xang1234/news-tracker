@@ -123,3 +123,16 @@ async def test_update_sentiment_batch_unnest(repo, mock_db):
     mock_db.fetch.reset_mock()
     assert await repo.update_sentiment_batch([]) == set()
     mock_db.fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_batch_writes_keep_the_last_value_for_a_repeated_id(repo, mock_db):
+    """UPDATE ... FROM unnest() joins a repeated id to an arbitrary row; sequential
+    per-document writes kept the last one, so the batch sends only the last."""
+    await repo.update_embedding_batch([("a", [1.0]), ("b", [2.0]), ("a", [3.0])])
+    _, ids, vecs = mock_db.fetch.await_args.args
+    assert (ids, vecs) == (["a", "b"], ["[3.0]", "[2.0]"])
+
+    await repo.update_sentiment_batch([("a", {"label": "negative"}), ("a", {"label": "positive"})])
+    _, ids, payloads = mock_db.fetch.await_args.args
+    assert (ids, payloads) == (["a"], ['{"label": "positive"}'])

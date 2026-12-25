@@ -87,7 +87,7 @@ class PgVectorStore(VectorStore):
             list(zip(ids, embeddings, strict=True)),
             minilm=False,
         )
-        updated = len(updated_ids)
+        updated = sum(doc_id in updated_ids for doc_id in ids)  # per input id, as before
 
         logger.info(f"Upserted {updated}/{len(ids)} embeddings")
         return updated

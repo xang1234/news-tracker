@@ -687,6 +687,7 @@ class DocumentRepository:
         """
         if not updates:
             return set()
+        updates = list(dict(updates).items())  # a repeated id keeps its last value
 
         doc_ids = [doc_id for doc_id, _ in updates]
         vec_literals = [to_pgvector_literal(embedding) for _, embedding in updates]
@@ -740,6 +741,7 @@ class DocumentRepository:
         """
         if not updates:
             return set()
+        updates = list(dict(updates).items())  # a repeated id keeps its last value
 
         doc_ids = [doc_id for doc_id, _ in updates]
         payloads = [json.dumps(sentiment) for _, sentiment in updates]

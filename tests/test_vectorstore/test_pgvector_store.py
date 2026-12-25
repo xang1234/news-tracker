@@ -101,6 +101,21 @@ class TestPgVectorStoreUpsert:
         assert result == 2  # Only 2 succeeded
 
     @pytest.mark.asyncio
+    async def test_upsert_counts_each_input_id_like_sequential_writes(
+        self,
+        mock_database,
+        mock_repository,
+        sample_embeddings,
+    ):
+        """A repeated id counts once per occurrence, as one write per id did."""
+        mock_repository.update_embedding_batch = AsyncMock(return_value={"doc_0"})
+        store = PgVectorStore(database=mock_database, repository=mock_repository)
+
+        result = await store.upsert(ids=["doc_0", "doc_0"], embeddings=sample_embeddings[:2])
+
+        assert result == 2
+
+    @pytest.mark.asyncio
     async def test_upsert_mismatched_lengths(
         self,
         mock_database,
