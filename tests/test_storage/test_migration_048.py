@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from src.storage.migrations import list_migrations
+from src.storage.migrations import _CONCURRENT_INDEX_RE, list_migrations
 
 MIGRATION_PATH = Path(__file__).resolve().parents[2] / "migrations" / "048_performance_indexes.sql"
 
@@ -20,11 +20,15 @@ def test_runs_after_047() -> None:
     )
 
 
-def test_every_statement_is_an_idempotent_index_build() -> None:
+def test_every_statement_is_an_idempotent_concurrent_index_build() -> None:
+    # Concurrent builds cannot run in a transaction block; the marker makes the
+    # runner execute this file statement by statement instead.
+    assert MIGRATION_PATH.read_text(encoding="utf-8").startswith("-- migrate: no-transaction\n")
     statements = _statements()
-    assert statements
+    assert len(statements) == 11
     for statement in statements:
-        assert statement.startswith("CREATE INDEX IF NOT EXISTS "), statement
+        assert statement.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS "), statement
+        assert _CONCURRENT_INDEX_RE.match(statement), statement
 
 
 def test_indexes_match_the_queries_that_need_them() -> None:
