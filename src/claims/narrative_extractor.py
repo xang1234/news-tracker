@@ -334,9 +334,7 @@ def extract_claims_from_cooccurrence(
             if low_a == low_b:
                 continue
 
-            sub_text, obj_text = (
-                (entity_a, entity_b) if orig_a < orig_b else (entity_b, entity_a)
-            )
+            sub_text, obj_text = (entity_a, entity_b) if orig_a < orig_b else (entity_b, entity_a)
             pair_lo, pair_hi = (low_a, low_b) if low_a < low_b else (low_b, low_a)
 
             for predicate in matched_predicates:

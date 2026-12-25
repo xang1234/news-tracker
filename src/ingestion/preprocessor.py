@@ -510,9 +510,7 @@ class TickerExtractor:
 
         # 5) Company name / alias lookup (O(len(text)) token-indexed exact match)
         run_company = self.enable_company_lookup and self._has_company_index
-        run_fuzzy_eligible = (
-            allow_fuzzy and self.enable_fuzzy and bool(self._fuzzy_companies)
-        )
+        run_fuzzy_eligible = allow_fuzzy and self.enable_fuzzy and bool(self._fuzzy_companies)
         if not run_company and not (run_fuzzy_eligible and len(tickers_found) < 3):
             return sorted(tickers_found)
 

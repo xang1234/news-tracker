@@ -394,9 +394,7 @@ class NERService:
             working_batch = list(batch)
             if self._coref_model is not None:
                 long_indices = [
-                    idx
-                    for idx, t in enumerate(batch)
-                    if len(t) >= self.config.coref_min_length
+                    idx for idx, t in enumerate(batch) if len(t) >= self.config.coref_min_length
                 ]
                 if long_indices:
                     long_texts = [batch[idx] for idx in long_indices]
@@ -414,9 +412,7 @@ class NERService:
             with self._memory_zone():
                 batch_doc_entities = [
                     self._extract_from_doc(doc, text)
-                    for doc, text in zip(
-                        self._nlp.pipe(working_batch), working_batch, strict=True
-                    )
+                    for doc, text in zip(self._nlp.pipe(working_batch), working_batch, strict=True)
                 ]
 
             for entities, text in zip(batch_doc_entities, working_batch, strict=True):
@@ -709,9 +705,7 @@ class NERService:
         if not missing_companies:
             return entities
 
-        unique_words = list(
-            dict.fromkeys(word for word in text_lower.split() if len(word) >= 4)
-        )
+        unique_words = list(dict.fromkeys(word for word in text_lower.split() if len(word) >= 4))
         if not unique_words:
             return entities
 

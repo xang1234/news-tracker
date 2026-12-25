@@ -382,9 +382,7 @@ class TestAnchorWindowingParity:
 
     def test_context_tickers_skip_fuzzy_false_positives(self, pattern_extractor):
         """Context ticker linking uses exact lookup and avoids fuzzy false positives."""
-        doc = _make_doc(
-            "Desk lamp makers reported that Acme Corp launched a new product line."
-        )
+        doc = _make_doc("Desk lamp makers reported that Acme Corp launched a new product line.")
         events = pattern_extractor.extract(doc)
         assert len(events) >= 1
         # "lamp" must not fuzzy-match "lam" -> LRCX in context ticker extraction
