@@ -1,11 +1,19 @@
 """Embedding service configuration."""
 
+from enum import Enum
 from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from src.inference.runtime import ExecutionProvider, InferenceBackend
+
+
+class ModelType(str, Enum):
+    """Available embedding models."""
+
+    FINBERT = "finbert"
+    MINILM = "minilm"
 
 
 class EmbeddingConfig(BaseSettings):

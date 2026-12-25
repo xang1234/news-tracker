@@ -24,8 +24,8 @@ from types import TracebackType
 from typing import Generic, TypeVar
 
 import redis.asyncio as redis
-from opentelemetry import context as otel_context
 
+from src.config.settings import get_settings
 from src.observability.metrics import get_metrics
 from src.observability.tracing import (
     extract_trace_context,
@@ -98,6 +98,8 @@ class BaseRedisQueue(ABC, Generic[T]):
         self,
         redis_url: str,
         queue_config: QueueConfig | None = None,
+        socket_connect_timeout: float | None = None,
+        socket_timeout: float | None = None,
     ):
         """
         Initialize the base queue.
@@ -105,9 +107,20 @@ class BaseRedisQueue(ABC, Generic[T]):
         Args:
             redis_url: Redis connection URL
             queue_config: Configuration for reclaim behavior
+            socket_connect_timeout: TCP connect timeout in seconds
+            socket_timeout: Socket read/write timeout in seconds
         """
+        settings = get_settings()
         self._redis_url = redis_url
         self._queue_config = queue_config or QueueConfig()
+        self._socket_connect_timeout = (
+            socket_connect_timeout
+            if socket_connect_timeout is not None
+            else settings.redis_socket_connect_timeout
+        )
+        self._socket_timeout = (
+            socket_timeout if socket_timeout is not None else settings.queue_socket_timeout
+        )
 
         self._redis: redis.Redis | None = None
         self._consumer_name: str | None = None
@@ -164,6 +177,8 @@ class BaseRedisQueue(ABC, Generic[T]):
             self._redis_url,
             encoding="utf-8",
             decode_responses=True,
+            socket_connect_timeout=self._socket_connect_timeout,
+            socket_timeout=self._socket_timeout,
         )
 
         # Cache stream config
@@ -217,6 +232,8 @@ class BaseRedisQueue(ABC, Generic[T]):
             self._redis_url,
             encoding="utf-8",
             decode_responses=True,
+            socket_connect_timeout=self._socket_connect_timeout,
+            socket_timeout=self._socket_timeout,
         )
 
         # Re-create consumer group idempotently
@@ -321,15 +338,18 @@ class BaseRedisQueue(ABC, Generic[T]):
 
                             # Attach trace context from message for consumer
                             token = None
+                            otel_context = None
                             if is_tracing_enabled():
                                 parent_ctx = extract_trace_context(fields)
                                 if parent_ctx is not None:
+                                    from opentelemetry import context as otel_context
+
                                     token = otel_context.attach(parent_ctx)
 
                             try:
                                 yield job
                             finally:
-                                if token is not None:
+                                if token is not None and otel_context is not None:
                                     otel_context.detach(token)
                         except Exception as e:
                             logger.error(f"Failed to parse message {msg_id}: {e}")
@@ -420,15 +440,18 @@ class BaseRedisQueue(ABC, Generic[T]):
 
                     # Attach trace context from reclaimed message
                     token = None
+                    otel_context = None
                     if is_tracing_enabled():
                         parent_ctx = extract_trace_context(fields)
                         if parent_ctx is not None:
+                            from opentelemetry import context as otel_context
+
                             token = otel_context.attach(parent_ctx)
 
                     try:
                         yield job
                     finally:
-                        if token is not None:
+                        if token is not None and otel_context is not None:
                             otel_context.detach(token)
                 except Exception as e:
                     logger.error(f"Failed to parse reclaimed message {msg_id}: {e}")

@@ -13,14 +13,29 @@ Main components:
 - VectorSearchFilter: Filter criteria for searches
 """
 
-from src.vectorstore.base import (
-    VectorSearchFilter,
-    VectorSearchResult,
-    VectorStore,
-)
-from src.vectorstore.config import VectorStoreConfig
-from src.vectorstore.manager import VectorStoreManager
-from src.vectorstore.pgvector_store import PgVectorStore
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from src.vectorstore.base import (
+        VectorSearchFilter,
+        VectorSearchResult,
+        VectorStore,
+    )
+    from src.vectorstore.config import VectorStoreConfig
+    from src.vectorstore.manager import VectorStoreManager
+    from src.vectorstore.pgvector_store import PgVectorStore
+
+_EXPORTS: dict[str, tuple[str, str]] = {
+    "VectorStore": ("src.vectorstore.base", "VectorStore"),
+    "VectorSearchResult": ("src.vectorstore.base", "VectorSearchResult"),
+    "VectorSearchFilter": ("src.vectorstore.base", "VectorSearchFilter"),
+    "VectorStoreConfig": ("src.vectorstore.config", "VectorStoreConfig"),
+    "PgVectorStore": ("src.vectorstore.pgvector_store", "PgVectorStore"),
+    "VectorStoreManager": ("src.vectorstore.manager", "VectorStoreManager"),
+}
 
 __all__ = [
     "VectorStore",
@@ -30,3 +45,17 @@ __all__ = [
     "PgVectorStore",
     "VectorStoreManager",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    target = _EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_path, attr_name = target
+    value = getattr(importlib.import_module(module_path), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

@@ -61,7 +61,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             service_name=settings.otel_service_name,
             otlp_endpoint=settings.otel_exporter_otlp_endpoint,
         )
-    if settings.ws_alerts_enabled:
+    async def _start_broadcaster() -> None:
         try:
             broadcaster = await services.get_alert_broadcaster()
             app.state.alert_broadcaster = broadcaster
@@ -69,8 +69,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception as e:
             logger.warning("Failed to start WebSocket alert broadcaster: %s", e)
 
-    # Seed reference data only after migrations have created the table.
-    if settings.sources_enabled:
+    async def _seed_sources() -> None:
+        # Seed reference data only after migrations have created the table.
         try:
             from src.sources.service import SourcesService
 
@@ -79,6 +79,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             logger.info("Sources reference data seeded")
         except Exception as e:
             logger.warning("Failed to initialize sources: %s", e)
+
+    startup_tasks = []
+    if settings.ws_alerts_enabled:
+        startup_tasks.append(_start_broadcaster())
+    if settings.sources_enabled:
+        startup_tasks.append(_seed_sources())
+    if startup_tasks:
+        await asyncio.gather(*startup_tasks, return_exceptions=True)
 
     yield
 
