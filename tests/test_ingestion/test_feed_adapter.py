@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
 import time
 from datetime import UTC, datetime
@@ -11,6 +13,7 @@ import pytest
 import respx
 
 from src.config.feeds import Feed
+from src.ingestion.base_adapter import RateLimiter
 from src.ingestion.feed_adapter import FeedAdapter
 from src.ingestion.schemas import NormalizedDocument, Platform
 
@@ -403,3 +406,121 @@ async def test_health_check_requires_enabled_feeds() -> None:
 
     assert await adapter.health_check() is True
     assert await disabled_adapter.health_check() is False
+
+
+@pytest.mark.asyncio
+async def test_rate_limiter_concurrent_acquire_enforces_rate_without_overburst() -> None:
+    """10 concurrent acquires on an empty 10 req/s bucket take ~1.0s, not the old ~0.5s."""
+    limiter = RateLimiter(rate=600)  # 10 req/s -> 100ms per token
+    limiter._tokens = 0.0
+    limiter._last_update = time.monotonic()
+
+    t0 = time.perf_counter()
+    await asyncio.gather(*(limiter.acquire() for _ in range(10)))
+    elapsed = time.perf_counter() - t0
+
+    # Expected 1.0s for 10 tokens at 10 req/s (never ~0.5s double-rate bug)
+    assert elapsed >= 0.90
+    assert elapsed < 1.5
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_per_host_rate_limiting_keeps_raw_entry() -> None:
+    feeds = [
+        _feed(f"feed-{i}", url=f"https://host{i}.example.com/rss.xml", full_text=False)
+        for i in range(4)
+    ]
+    for i in range(4):
+        rss = RSS_FEED.replace(
+            "https://example.com/rss/nvda-hbm", f"https://host{i}.example.com/a/{i}"
+        )
+        respx.get(f"https://host{i}.example.com/rss.xml").mock(
+            return_value=httpx.Response(200, text=rss)
+        )
+
+    # One token per host: a shared bucket would sleep 60s before the 2nd feed.
+    adapter = FeedAdapter(feeds=feeds, rate_limit=1, now=_now, recency_days=7)
+    t0 = time.perf_counter()
+    docs = await _collect_docs(adapter)
+    elapsed = time.perf_counter() - t0
+
+    assert [doc.author_id for doc in docs] == ["feed-0", "feed-1", "feed-2", "feed-3"]
+    assert sorted(adapter._host_limiters) == [f"host{i}.example.com" for i in range(4)]
+    assert elapsed < 1.0
+    for doc in docs:
+        assert set(doc.raw_data) == {"feed", "feed_health", "content_mode", "entry"}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_stalled_feed_does_not_delay_healthy_feeds() -> None:
+    feeds = [
+        _feed(f"feed-{i}", url=f"https://host{i}.example.com/rss.xml", full_text=True)
+        for i in range(6)
+    ]
+    articles_started = asyncio.Event()
+    started = 0
+    stall_released_by_articles: list[bool] = []
+
+    async def stalled(request: httpx.Request) -> httpx.Response:
+        # Stalls until every healthy article download has begun (2 s cap).
+        # Article fetches that wait for this feed would hold it the full 2 s.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(articles_started.wait(), 2.0)
+        stall_released_by_articles.append(articles_started.is_set())
+        raise httpx.ReadTimeout("stalled", request=request)
+
+    def healthy(idx: int):
+        async def handler(request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.1)
+            rss = RSS_FEED.replace(
+                "https://example.com/rss/nvda-hbm", f"https://host{idx}.example.com/a/{idx}"
+            )
+            return httpx.Response(200, text=rss)
+
+        return handler
+
+    async def article(request: httpx.Request) -> httpx.Response:
+        nonlocal started
+        started += 1
+        if started == 5:
+            articles_started.set()
+        await asyncio.sleep(0.1)
+        return httpx.Response(200, text="<html><body><article>Full body.</article></body></html>")
+
+    respx.get("https://host0.example.com/rss.xml").mock(side_effect=stalled)
+    for i in range(1, 6):
+        respx.get(f"https://host{i}.example.com/rss.xml").mock(side_effect=healthy(i))
+        respx.get(f"https://host{i}.example.com/a/{i}").mock(side_effect=article)
+
+    adapter = FeedAdapter(feeds=feeds, now=_now, recency_days=7)
+    t0 = time.perf_counter()
+    docs = await _collect_docs(adapter)
+    elapsed = time.perf_counter() - t0
+    health = {item["slug"]: item for item in adapter.feed_health_snapshots()}
+
+    assert [doc.author_id for doc in docs] == [f"feed-{i}" for i in range(1, 6)]
+    assert all(doc.raw_data["content_mode"] == "article_full_text" for doc in docs)
+    assert health["feed-0"]["status"] == "error"
+    assert stall_released_by_articles == [True]
+    # Sequential: 2.0 stall + 5 x (0.1 feed + 0.1 article) = 3.0s.
+    assert elapsed < 1.0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_cross_feed_duplicate_goes_to_first_feed_even_if_it_finishes_last() -> None:
+    first = _feed("first", url="https://slow.example.com/rss.xml")
+    second = _feed("second", url="https://fast.example.com/rss.xml")
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.1)
+        return httpx.Response(200, text=RSS_FEED)
+
+    respx.get(first.url).mock(side_effect=slow)
+    respx.get(second.url).mock(return_value=httpx.Response(200, text=RSS_FEED))
+
+    docs = await _collect_docs(FeedAdapter(feeds=[first, second], now=_now, recency_days=7))
+
+    assert [doc.author_id for doc in docs] == ["first"]

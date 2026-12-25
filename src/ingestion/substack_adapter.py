@@ -11,6 +11,7 @@ CRITICAL: Substack is LOW VOLUME but HIGH SIGNAL. A single SemiAnalysis
 post about HBM constraints is worth 10,000 tweets. Weight accordingly.
 """
 
+import asyncio
 import html
 import logging
 import re
@@ -95,29 +96,13 @@ class SubstackAdapter(BaseAdapter):
         Yields raw article data from configured publications.
         """
         async with httpx.AsyncClient(timeout=30.0) as client:
-            for slug, name, _description in self._publications:
-                feed_url = self._get_feed_url(slug)
-
-                try:
-                    # Rate limit before each RSS feed fetch
-                    await self._rate_limiter.acquire()
-
-                    response = await client.get(
-                        feed_url,
-                        headers={
-                            "User-Agent": "NewsTracker/1.0 (RSS Reader)",
-                        },
-                    )
-                    response.raise_for_status()
-
-                    # Parse RSS feed
-                    feed = feedparser.parse(response.text)
-
-                except httpx.HTTPStatusError as e:
-                    logger.error(f"Substack feed error for {name}: {e.response.status_code}")
-                    continue
-                except Exception as e:
-                    logger.error(f"Substack request failed for {name}: {e}")
+            # Feeds download concurrently (the rate limiter still spaces the
+            # requests); entries are yielded in configured publication order.
+            feeds = await asyncio.gather(
+                *(self._fetch_feed(client, name, slug) for slug, name, _ in self._publications)
+            )
+            for (slug, name, _description), feed in zip(self._publications, feeds, strict=True):
+                if feed is None:
                     continue
 
                 # Yield entries
@@ -131,6 +116,29 @@ class SubstackAdapter(BaseAdapter):
                     }
 
                 logger.debug(f"Fetched {len(entries)} articles from {name}")
+
+    async def _fetch_feed(self, client: httpx.AsyncClient, name: str, slug: str) -> Any:
+        """Download and parse one publication's RSS feed; ``None`` on failure."""
+        try:
+            # Rate limit before each RSS feed fetch
+            await self._rate_limiter.acquire()
+
+            response = await client.get(
+                self._get_feed_url(slug),
+                headers={
+                    "User-Agent": "NewsTracker/1.0 (RSS Reader)",
+                },
+            )
+            response.raise_for_status()
+
+            # Parse RSS feed off the event loop
+            return await asyncio.to_thread(feedparser.parse, response.text)
+
+        except httpx.HTTPStatusError as e:
+            logger.error(f"Substack feed error for {name}: {e.response.status_code}")
+        except Exception as e:
+            logger.error(f"Substack request failed for {name}: {e}")
+        return None
 
     def _transform(self, raw: dict[str, Any]) -> NormalizedDocument | None:
         """Transform RSS entry to NormalizedDocument."""

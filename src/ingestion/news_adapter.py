@@ -19,10 +19,11 @@ CRITICAL: News often LAGS social media by 24-72 hours for emerging themes.
 Its value is CONFIRMATION, not discovery.
 """
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -310,33 +311,34 @@ class NewsAdapter(BaseAdapter):
             HTTPClient(retry_config=self._retry_config) as http_client,
             httpx.AsyncClient(timeout=30.0) as legacy_client,
         ):
-            # Prioritize Finnhub (most focused on financial news)
+            # Providers in priority order: Finnhub (most focused on financial
+            # news), NewsAPI, Alpha Vantage, then the HTTPClient sources (retry +
+            # key rotation). At most ~15 requests, so they all run at once.
+            sources: list[AsyncIterator[dict[str, Any]]] = []
             if self._finnhub_key:
-                async for article in self._fetch_finnhub(legacy_client):
-                    yield article
-
-            # NewsAPI as fallback/supplement
+                sources.append(self._fetch_finnhub(legacy_client))
             if self._newsapi_key:
-                async for article in self._fetch_newsapi(legacy_client):
-                    yield article
-
-            # Alpha Vantage as tertiary source
+                sources.append(self._fetch_newsapi(legacy_client))
             if self._alpha_vantage_key:
-                async for article in self._fetch_alpha_vantage(legacy_client):
-                    yield article
-
-            # New sources with HTTPClient (retry + key rotation)
+                sources.append(self._fetch_alpha_vantage(legacy_client))
             if self._newsfilter_rotator:
-                async for article in self._fetch_newsfilter(http_client):
-                    yield article
-
+                sources.append(self._fetch_newsfilter(http_client))
             if self._marketaux_rotator:
-                async for article in self._fetch_marketaux(http_client):
-                    yield article
-
+                sources.append(self._fetch_marketaux(http_client))
             if self._finlight_rotator:
-                async for article in self._fetch_finlight(http_client):
-                    yield article
+                sources.append(self._fetch_finlight(http_client))
+
+            batches = await asyncio.gather(*(_drain(source) for source in sources))
+
+        # Dedup in priority order, so a URL two providers return is still
+        # attributed to the higher-priority one.
+        for batch in batches:
+            for item in batch:
+                url = item["article"].get("url", "")
+                if url in self._seen_urls:
+                    continue
+                self._seen_urls.add(url)
+                yield item
 
     async def _fetch_finnhub(
         self,
@@ -347,16 +349,15 @@ class NewsAdapter(BaseAdapter):
         # Limit to top 10 tickers to manage rate limits
         top_tickers = list(self._tickers)[:10]
 
-        for ticker in top_tickers:
+        # Get news from last 7 days
+        to_date = datetime.now()
+        from_date = to_date - timedelta(days=7)
+
+        async def fetch_ticker(ticker: str) -> list[dict[str, Any]] | None:
+            """Articles for one ticker; ``None`` when Finnhub rate-limits us."""
             try:
                 # Rate limit before each API call
                 await self._rate_limiter.acquire()
-
-                # Get news from last 7 days
-                from datetime import timedelta
-
-                to_date = datetime.now()
-                from_date = to_date - timedelta(days=7)
 
                 response = await client.get(
                     FINNHUB_NEWS_URL,
@@ -369,23 +370,25 @@ class NewsAdapter(BaseAdapter):
                 )
 
                 if response.status_code == 429:
-                    logger.warning("Finnhub rate limit hit")
-                    break
+                    return None
 
                 response.raise_for_status()
-                articles = response.json()
+                return response.json()
 
             except Exception as e:
                 logger.error(f"Finnhub error for {ticker}: {e}")
-                continue
+                return []
+
+        results = await asyncio.gather(*(fetch_ticker(ticker) for ticker in top_tickers))
+
+        for ticker, articles in zip(top_tickers, results, strict=True):
+            if articles is None:
+                # Same cut-off as the sequential loop: drop tickers after the 429.
+                logger.warning("Finnhub rate limit hit")
+                break
 
             # Yield articles
             for article in articles[: self._articles_per_ticker]:
-                url = article.get("url", "")
-                if url in self._seen_urls:
-                    continue
-                self._seen_urls.add(url)
-
                 yield {
                     "source": "finnhub",
                     "ticker": ticker,
@@ -429,11 +432,6 @@ class NewsAdapter(BaseAdapter):
         # Yield articles
         articles = data.get("articles", [])
         for article in articles:
-            url = article.get("url", "")
-            if url in self._seen_urls:
-                continue
-            self._seen_urls.add(url)
-
             yield {
                 "source": "newsapi",
                 "article": article,
@@ -474,11 +472,6 @@ class NewsAdapter(BaseAdapter):
         # Yield articles
         articles = data.get("feed", [])
         for article in articles[:50]:
-            url = article.get("url", "")
-            if url in self._seen_urls:
-                continue
-            self._seen_urls.add(url)
-
             yield {
                 "source": "alpha_vantage",
                 "article": article,
@@ -531,11 +524,6 @@ class NewsAdapter(BaseAdapter):
         # Yield articles from hits
         articles = data.get("articles", [])
         for article in articles[:50]:
-            url = article.get("url", "")
-            if url in self._seen_urls:
-                continue
-            self._seen_urls.add(url)
-
             yield {
                 "source": "newsfilter",
                 "article": article,
@@ -588,11 +576,6 @@ class NewsAdapter(BaseAdapter):
         # Yield articles from data array
         articles = data.get("data", [])
         for article in articles:
-            url = article.get("url", "")
-            if url in self._seen_urls:
-                continue
-            self._seen_urls.add(url)
-
             yield {
                 "source": "marketaux",
                 "article": article,
@@ -644,11 +627,6 @@ class NewsAdapter(BaseAdapter):
         # Yield articles
         articles = data.get("articles", [])
         for article in articles:
-            url = article.get("url", "")
-            if url in self._seen_urls:
-                continue
-            self._seen_urls.add(url)
-
             yield {
                 "source": "finlight",
                 "article": article,
@@ -778,3 +756,7 @@ class NewsAdapter(BaseAdapter):
     async def health_check(self) -> bool:
         """Check if at least one news API is accessible."""
         return self._has_any_api_configured()
+
+
+async def _drain(source: AsyncIterator[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [item async for item in source]

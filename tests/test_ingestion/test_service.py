@@ -25,6 +25,10 @@ class RecordingQueue:
     async def publish(self, doc: NormalizedDocument) -> None:
         self.published.append(doc)
 
+    async def publish_batch(self, docs: list[NormalizedDocument]) -> list[str]:
+        self.published.extend(docs)
+        return [doc.id for doc in docs]
+
     async def close(self) -> None:
         self.closed = True
 
@@ -249,3 +253,52 @@ class TestIngestionServiceConfiguration:
         )
 
         assert await service.run_once() == {Platform.RSS: 0}
+
+    @pytest.mark.asyncio
+    async def test_run_once_publishes_in_pipelined_batches_and_flushes_on_adapter_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from datetime import UTC, datetime
+
+        monkeypatch.setattr("src.services.ingestion_service._PUBLISH_BATCH_SIZE", 2)
+
+        class BatchRecordingQueue(RecordingQueue):
+            def __init__(self) -> None:
+                super().__init__()
+                self.batches: list[list[str]] = []
+
+            async def publish(self, doc: NormalizedDocument) -> None:
+                raise AssertionError("expected pipelined publish_batch")
+
+            async def publish_batch(self, docs: list[NormalizedDocument]) -> list[str]:
+                self.batches.append([doc.id for doc in docs])
+                return await super().publish_batch(docs)
+
+        class FailingAfterFiveAdapter:
+            async def fetch(self) -> AsyncIterator[NormalizedDocument]:
+                for i in range(5):
+                    yield NormalizedDocument(
+                        id=f"rss_{i}",
+                        platform=Platform.RSS,
+                        url=f"https://example.com/{i}",
+                        timestamp=datetime.now(UTC),
+                        author_id="semi",
+                        author_name="Semi",
+                        content=f"Content {i}",
+                    )
+                raise RuntimeError("feed broke mid-cycle")
+
+            async def health_check(self) -> bool:
+                return True
+
+        queue = BatchRecordingQueue()
+        service = IngestionService(
+            adapters={Platform.RSS: cast(BaseAdapter, FailingAfterFiveAdapter())},
+            queue=cast(Any, queue),
+        )
+
+        results = await service.run_once()
+
+        # Same count and documents as per-doc publishing, in 3 round trips instead of 5.
+        assert results == {Platform.RSS: 5}
+        assert queue.batches == [["rss_0", "rss_1"], ["rss_2", "rss_3"], ["rss_4"]]
