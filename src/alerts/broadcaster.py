@@ -232,25 +232,30 @@ class AlertBroadcaster:
             await self._fan_out(targets, json.dumps(payload))
 
     async def _fan_out(self, targets: list[WebSocket], message: str) -> None:
-        """Send one frame to all targets at once and evict clients that fail or stall.
+        """Send one frame to all targets at once.
 
         Each send gets ``send_timeout`` seconds, so a client that stops reading
         delays healthy clients (and the pub/sub listener) by at most that long.
+        A client whose send times out is evicted and its socket closed; one
+        whose send fails is disconnected, as before.
         """
-        delivered = await asyncio.gather(*(self._send(ws, message) for ws in targets))
-        for ws, ok in zip(targets, delivered, strict=True):
-            if not ok:
+        outcomes = await asyncio.gather(*(self._send(ws, message) for ws in targets))
+        for ws, outcome in zip(targets, outcomes, strict=True):
+            if isinstance(outcome, TimeoutError):
                 self._evict(ws)
+            elif outcome is not None:
+                self.disconnect(ws)
 
-    async def _send(self, ws: WebSocket, message: str) -> bool:
+    async def _send(self, ws: WebSocket, message: str) -> Exception | None:
+        """Send one frame; the error, if any, instead of raising it."""
         try:
             await asyncio.wait_for(ws.send_text(message), timeout=self._send_timeout)
-        except TimeoutError:
+        except TimeoutError as e:
             logger.warning("WebSocket send exceeded %.1fs; evicting client", self._send_timeout)
-            return False
-        except Exception:
-            return False
-        return True
+            return e
+        except Exception as e:
+            return e
+        return None
 
     def _evict(self, ws: WebSocket) -> None:
         """Drop a client and close its socket in the background.

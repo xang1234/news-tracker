@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import random
 import time
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
@@ -339,3 +340,42 @@ class TestDispatchMessage:
         fast.send_text.assert_awaited_once()
         assert broadcaster.active_connections == 1
         assert stalled not in broadcaster._clients
+
+    @pytest.mark.asyncio
+    async def test_slow_client_under_timeout_keeps_every_message_in_order(self):
+        broadcaster = AlertBroadcaster(max_connections=10, send_timeout=0.2)
+        received: dict[str, list[str]] = {"slow": [], "fast": []}
+
+        class WS:
+            def __init__(self, name: str, max_delay: float) -> None:
+                self.name, self.max_delay = name, max_delay
+
+            async def send_text(self, text: str) -> None:
+                await asyncio.sleep(random.uniform(0, self.max_delay))
+                received[self.name].append(json.loads(text)["data"]["alert_id"])
+
+        for ws in (WS("slow", 0.1), WS("fast", 0.0)):
+            broadcaster.connect(ws)  # type: ignore[arg-type]
+
+        ids = [f"a{i}" for i in range(20)]
+        for alert_id in ids:
+            message = {"type": "alert", "data": {"alert_id": alert_id, "severity": "critical"}}
+            await broadcaster._dispatch_message(json.dumps(message))
+
+        assert received == {"slow": ids, "fast": ids}
+        assert broadcaster.active_connections == 2
+
+    @pytest.mark.asyncio
+    async def test_failing_client_is_disconnected_but_not_closed(self):
+        broadcaster = AlertBroadcaster(max_connections=10)
+        failing, healthy = _mock_ws(), _mock_ws()
+        failing.send_text.side_effect = RuntimeError("connection reset")
+        broadcaster.connect(failing)
+        broadcaster.connect(healthy)
+
+        await broadcaster._dispatch_message(json.dumps({"type": "alert", "data": {}}))
+        await asyncio.sleep(0)
+
+        assert broadcaster.active_connections == 1
+        healthy.send_text.assert_awaited_once()
+        failing.close.assert_not_called()
