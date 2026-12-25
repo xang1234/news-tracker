@@ -959,9 +959,7 @@ class TestSlimProjectionsAndBatching:
         assert "ORDER BY theme_id, date DESC" in sql
 
     @pytest.mark.asyncio
-    async def test_get_latest_metrics_batch_empty_skips_db(
-        self, mock_database: AsyncMock
-    ) -> None:
+    async def test_get_latest_metrics_batch_empty_skips_db(self, mock_database: AsyncMock) -> None:
         repo = ThemeRepository(mock_database)
         result = await repo.get_latest_metrics_batch([], date(2025, 6, 1), date(2025, 6, 2))
         assert result == {}

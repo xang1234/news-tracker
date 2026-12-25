@@ -311,9 +311,7 @@ class ThemeRankingService:
         today = date.today()
         yesterday = today - timedelta(days=1)
         theme_ids = [theme.theme_id for theme in themes]
-        metrics_map = await self._theme_repo.get_latest_metrics_batch(
-            theme_ids, yesterday, today
-        )
+        metrics_map = await self._theme_repo.get_latest_metrics_batch(theme_ids, yesterday, today)
 
         ranked = self.rank_themes(
             themes,

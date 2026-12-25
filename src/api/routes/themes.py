@@ -876,13 +876,11 @@ async def get_market_catalysts(
         )
     )
 
-    themes_by_id, latest_metrics_by_theme, run_docs_by_run, adjacency_result = (
-        await asyncio.gather(
-            theme_repo.get_by_ids(theme_ids, include_centroid=False),
-            theme_repo.get_latest_metrics_batch(theme_ids, start=metrics_start, end=today),
-            narrative_repo.get_run_documents_batch(run_ids, limit_per_run=8),
-            _fetch_downstream_adjacency_batch(propagation, all_primary_tickers),
-        )
+    themes_by_id, latest_metrics_by_theme, run_docs_by_run, adjacency_result = await asyncio.gather(
+        theme_repo.get_by_ids(theme_ids, include_centroid=False),
+        theme_repo.get_latest_metrics_batch(theme_ids, start=metrics_start, end=today),
+        narrative_repo.get_run_documents_batch(run_ids, limit_per_run=8),
+        _fetch_downstream_adjacency_batch(propagation, all_primary_tickers),
     )
 
     downstream_adjacency: dict[str, list[tuple[str, str, float]]] | None = None
@@ -891,9 +889,7 @@ async def get_market_catalysts(
         downstream_adjacency, propagation_max_depth = adjacency_result
 
     ticker_groups = {
-        tid: theme.top_tickers
-        for tid, theme in themes_by_id.items()
-        if theme.top_tickers
+        tid: theme.top_tickers for tid, theme in themes_by_id.items() if theme.top_tickers
     }
     if downstream_adjacency is not None:
         reachable_targets = {

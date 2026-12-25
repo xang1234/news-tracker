@@ -687,9 +687,7 @@ def _row_to_theme(row: Any) -> Theme:
     """
     raw_centroid = row.get("centroid")
     centroid = (
-        _parse_centroid(raw_centroid)
-        if raw_centroid is not None
-        else np.empty(0, dtype=np.float32)
+        _parse_centroid(raw_centroid) if raw_centroid is not None else np.empty(0, dtype=np.float32)
     )
 
     # JSONB fields may come back as strings or already-parsed

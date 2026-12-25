@@ -370,9 +370,7 @@ def _row_to_alert(row: Any) -> dict[str, Any]:
 def _row_to_run(row: Any) -> NarrativeRun:
     raw_centroid = row.get("centroid")
     centroid = (
-        _parse_vector(raw_centroid)
-        if raw_centroid is not None
-        else np.empty(0, dtype=np.float32)
+        _parse_vector(raw_centroid) if raw_centroid is not None else np.empty(0, dtype=np.float32)
     )
     return NarrativeRun(
         run_id=row["run_id"],
