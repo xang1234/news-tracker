@@ -4,7 +4,7 @@ Clustering worker - assigns documents to themes via pgvector similarity.
 Runs as a standalone service that:
 1. Consumes document IDs from the clustering queue (Redis Stream)
 2. Fetches document embeddings from PostgreSQL
-3. Finds the most similar theme centroid (cosine, per batch in memory)
+3. Finds the most similar theme centroid (pgvector HNSW candidates, cosine re-rank)
 4. Assigns documents to matching themes
 5. Updates theme centroids via EMA (exponential moving average)
 6. Increments theme document_count atomically
@@ -36,6 +36,10 @@ logger = structlog.get_logger(__name__)
 # Idempotency key prefix and TTL (7 days)
 _IDEMPOTENCY_PREFIX = "idempotent:cluster"
 _IDEMPOTENCY_TTL = 7 * 24 * 3600
+# ponytail: fixed top-k per doc. A theme outside a doc's pre-batch top 8 can't be
+# picked even if earlier EMA steps in the same batch made it the best match (each
+# step moves a centroid by learning_rate); raise k if that ever shows up.
+_CANDIDATES_PER_DOC = 8
 
 
 def _unit_rows(vectors: np.ndarray) -> np.ndarray:
@@ -300,13 +304,21 @@ class ClusteringWorker:
             if retry_keys:
                 await self._redis.delete(*retry_keys)
 
-            # --- Match against theme centroids (cosine, like pgvector <=>) ---
+            # --- Match against candidate centroids (cosine, like pgvector <=>) ---
+            # Candidates: each doc's nearest themes via the HNSW index, so the
+            # work per batch is bounded by its size, not by the theme count.
             theme_ids, centroids = (
-                await self._theme_repo.list_centroids() if to_match else ([], None)
+                await self._theme_repo.nearest_centroids(
+                    [embedding for _, _, embedding in to_match], _CANDIDATES_PER_DOC
+                )
+                if to_match
+                else ([], None)
             )
             if theme_ids:
                 unit = _unit_rows(centroids)
-            touched: dict[int, int] = {}
+            # Per touched theme: [documents, decay, delta] with this batch's EMA
+            # steps equal to decay * centroid + delta (see apply_assignments).
+            touched: dict[int, list[Any]] = {}
             for job, doc, embedding in to_match:
                 similarity = -np.inf
                 if theme_ids:
@@ -327,7 +339,10 @@ class ClusteringWorker:
                 # --- EMA centroid update, visible to the next job ---
                 centroids[best] = self._ema_centroid_update(centroids[best], embedding, lr)
                 unit[best] = _unit_rows(centroids[best])[0]
-                touched[best] = touched.get(best, 0) + 1
+                step = touched.setdefault(best, [0, 1.0, np.zeros(len(embedding))])
+                step[0] += 1
+                step[1] *= 1.0 - lr
+                step[2] = (1.0 - lr) * step[2] + lr * embedding.astype(np.float64)
 
                 assigned.append((job, theme_ids[best], similarity))
                 metrics.record_clustering_assigned(platform=doc.platform)
@@ -343,7 +358,10 @@ class ClusteringWorker:
                 [(job.document_id, theme_id) for job, theme_id, _ in assigned]
             )
             await self._theme_repo.apply_assignments(
-                [(theme_ids[i], centroids[i], count) for i, count in touched.items()]
+                [
+                    (theme_ids[i], decay, delta, count)
+                    for i, (count, decay, delta) in touched.items()
+                ]
             )
             handled.extend(job.message_id for job, _, _ in assigned)
 

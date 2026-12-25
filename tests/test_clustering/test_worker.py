@@ -196,7 +196,7 @@ class TestProcessBatch:
     @staticmethod
     def _themes(mock_theme_repo, *centroids, ids=None):
         ids = ids or [f"theme_{i}" for i in range(len(centroids))]
-        mock_theme_repo.list_centroids.return_value = (
+        mock_theme_repo.nearest_centroids.return_value = (
             list(ids),
             np.array(centroids, dtype=np.float32).reshape(len(centroids), -1),
         )
@@ -223,8 +223,9 @@ class TestProcessBatch:
         mock_doc_repo.add_theme_batch.assert_awaited_once_with([("doc_001", "theme_abc")])
         # Centroid EMA updated and document_count incremented, in one statement
         mock_theme_repo.apply_assignments.assert_awaited_once()
-        ((theme_id, new_centroid, added),) = mock_theme_repo.apply_assignments.await_args.args[0]
+        ((theme_id, decay, delta, added),) = mock_theme_repo.apply_assignments.await_args.args[0]
         assert (theme_id, added) == ("theme_abc", 1)
+        new_centroid = decay * centroid + delta
         expected = ClusteringWorker._ema_centroid_update(
             centroid, embedding, config.centroid_learning_rate
         )
@@ -251,7 +252,7 @@ class TestProcessBatch:
     async def test_no_themes_at_all(self, worker, mock_doc_repo, mock_theme_repo, mock_queue):
         doc = _make_doc(embedding=[1.0] * 768)
         mock_doc_repo.get_by_ids.return_value = [doc]
-        mock_theme_repo.list_centroids.return_value = ([], np.empty((0, 0), dtype=np.float32))
+        mock_theme_repo.nearest_centroids.return_value = ([], np.empty((0, 0), dtype=np.float32))
 
         await worker._process_batch([_make_job()])
 
@@ -298,7 +299,7 @@ class TestProcessBatch:
 
         await worker._process_batch([_make_job(model="minilm")])
 
-        mock_theme_repo.list_centroids.assert_not_called()
+        mock_theme_repo.nearest_centroids.assert_not_called()
         assert self._acked(mock_queue) == ["msg-1"]
 
     @pytest.mark.asyncio
@@ -306,7 +307,7 @@ class TestProcessBatch:
         """Exception during processing — nack the job."""
         doc = _make_doc(embedding=np.random.randn(768).astype(np.float32).tolist())
         mock_doc_repo.get_by_ids.return_value = [doc]
-        mock_theme_repo.list_centroids.side_effect = RuntimeError("DB down")
+        mock_theme_repo.nearest_centroids.side_effect = RuntimeError("DB down")
 
         await worker._process_batch([_make_job()])
 
@@ -321,7 +322,7 @@ class TestProcessBatch:
         mock_redis.set.side_effect = [False, True, True]  # job a already processed
         doc = _make_doc(doc_id="doc_c", embedding=[1.0] * 768)
         mock_doc_repo.get_by_ids.return_value = [doc]  # doc_b is missing
-        mock_theme_repo.list_centroids.side_effect = RuntimeError("DB down")
+        mock_theme_repo.nearest_centroids.side_effect = RuntimeError("DB down")
         jobs = [
             _make_job("doc_a", msg_id="m-a"),
             _make_job("doc_b", msg_id="m-b"),
@@ -354,7 +355,7 @@ class TestProcessBatch:
             docs.append(_make_doc(doc_id=f"d{i}", embedding=emb.tolist()))
             jobs.append(_make_job(f"d{i}", msg_id=f"m{i}"))
         mock_doc_repo.get_by_ids.return_value = docs
-        mock_theme_repo.list_centroids.return_value = (theme_ids, centroids.copy())
+        mock_theme_repo.nearest_centroids.return_value = (theme_ids, centroids.copy())
 
         # Reference: main's loop — best cosine match against the *current* centroids.
         ref = centroids.astype(np.float32).copy()
@@ -374,9 +375,11 @@ class TestProcessBatch:
         assert 20 < len(ref_assign) < 60  # the fixture exercises both outcomes
         assert mock_doc_repo.add_theme_batch.await_args.args[0] == ref_assign
         updates = mock_theme_repo.apply_assignments.await_args.args[0]
-        assert {tid: added for tid, _, added in updates} == ref_counts
-        for tid, centroid, _ in updates:
-            np.testing.assert_allclose(centroid, ref[theme_ids.index(tid)], rtol=1e-5, atol=1e-6)
+        assert {tid: added for tid, _, _, added in updates} == ref_counts
+        for tid, decay, delta, _ in updates:
+            # What apply_assignments writes: decay * (row's centroid) + delta.
+            written = decay * centroids[theme_ids.index(tid)] + delta
+            np.testing.assert_allclose(written, ref[theme_ids.index(tid)], rtol=1e-5, atol=1e-6)
         assert sorted(self._acked(mock_queue)) == sorted(job.message_id for job in jobs)
 
     @pytest.mark.asyncio
@@ -397,7 +400,7 @@ class TestProcessBatch:
             ("d1", "theme_a"),
             ("d2", "theme_a"),
         ]
-        ((_, _, added),) = mock_theme_repo.apply_assignments.await_args.args[0]
+        ((_, _, _, added),) = mock_theme_repo.apply_assignments.await_args.args[0]
         assert added == 2
 
     @pytest.mark.asyncio
@@ -446,3 +449,98 @@ class TestStopSignal:
         assert worker.is_running is False
         worker._running = True
         assert worker.is_running is True
+
+
+# ── Concurrency (live Postgres) ───────────────────────────
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_two_workers_compose_centroid_updates(mock_queue, mock_redis):
+    """Two workers updating one theme at once: neither update is lost.
+
+    Both load the centroid before either writes (the race a "SET centroid =
+    <value computed in Python>" loses). The final centroid must equal the two
+    batches applied one after the other, and document_count must count both.
+    """
+    import asyncio
+    import uuid
+
+    from src.config.settings import get_settings
+    from src.storage.database import Database
+    from src.storage.migrations import apply_migrations
+    from src.themes.repository import ThemeRepository, _centroid_to_pgvector
+
+    db = Database(database_url=str(get_settings().database_url))
+    try:
+        await db.connect()
+    except Exception as e:
+        pytest.skip(f"Database not available: {e}")
+    await apply_migrations(db)
+
+    lr = 0.5
+    rng = np.random.default_rng(3)
+    c0 = rng.standard_normal(768).astype(np.float32)
+    theme_id = f"theme_concurrency_{uuid.uuid4().hex[:8]}"
+    batches = {
+        name: [(c0 + 0.1 * rng.standard_normal(768)).astype(np.float32) for _ in range(3)]
+        for name in ("a", "b")
+    }
+    await db.execute(
+        "INSERT INTO themes (theme_id, name, centroid) VALUES ($1, $1, $2::vector)",
+        theme_id,
+        _centroid_to_pgvector(c0),
+    )
+    try:
+        both_loaded = asyncio.Barrier(2)
+
+        def make_worker(name: str) -> ClusteringWorker:
+            config = ClusteringConfig(similarity_threshold_assign=0.75, centroid_learning_rate=lr)
+            w = ClusteringWorker(queue=mock_queue, database=db, config=config)
+            repo = ThemeRepository(db)
+            load = repo.nearest_centroids
+
+            async def nearest_then_wait(*args, **kwargs):
+                result = await load(*args, **kwargs)
+                await both_loaded.wait()
+                return result
+
+            repo.nearest_centroids = nearest_then_wait
+            w._theme_repo = repo
+            w._doc_repo = AsyncMock()
+            w._doc_repo.get_by_ids.return_value = [
+                _make_doc(doc_id=f"{name}{i}", embedding=e.tolist())
+                for i, e in enumerate(batches[name])
+            ]
+            w._redis = mock_redis
+            return w
+
+        await asyncio.gather(
+            *(
+                make_worker(name)._process_batch(
+                    [_make_job(f"{name}{i}", msg_id=f"{name}{i}") for i in range(3)]
+                )
+                for name in batches
+            )
+        )
+
+        row = await db.fetchrow(
+            "SELECT centroid::real[] AS c, document_count FROM themes WHERE theme_id = $1",
+            theme_id,
+        )
+        assert row["document_count"] == 6
+
+        def serial(*names: str) -> np.ndarray:
+            c = c0.copy()
+            for name in names:
+                for e in batches[name]:
+                    c = ClusteringWorker._ema_centroid_update(c, e, lr)
+            return c
+
+        final = np.array(row["c"], dtype=np.float32)
+        assert any(
+            np.allclose(final, serial(*order), atol=1e-4) for order in (("a", "b"), ("b", "a"))
+        )
+    finally:
+        await db.execute("DELETE FROM themes WHERE theme_id = $1", theme_id)
+        await db.close()
