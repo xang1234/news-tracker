@@ -524,3 +524,100 @@ async def test_cross_feed_duplicate_goes_to_first_feed_even_if_it_finishes_last(
     docs = await _collect_docs(FeedAdapter(feeds=[first, second], now=_now, recency_days=7))
 
     assert [doc.author_id for doc in docs] == ["first"]
+
+
+def _rss(*items: tuple[str, str]) -> str:
+    """An RSS feed with one recent item per ``(guid, link)``."""
+    body = "".join(
+        f"<item><guid>{guid}</guid><title>NVIDIA {guid}</title><link>{link}</link>"
+        "<pubDate>Fri, 31 May 2026 14:30:00 GMT</pubDate>"
+        "<description>NVIDIA says $NVDA secured more HBM.</description></item>"
+        for guid, link in items
+    )
+    return f'<rss version="2.0"><channel><title>T</title>{body}</channel></rss>'
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_content_failure_ends_only_that_feed_and_its_entry_is_retried() -> None:
+    a, b = "https://news.example.com/a", "https://news.example.com/b"
+    first = _feed("first", url="https://one.example.com/rss.xml")
+    second = _feed("second", url="https://two.example.com/rss.xml")
+    respx.get(first.url).mock(
+        return_value=httpx.Response(200, text=_rss(("one-a", a), ("one-b", b)))
+    )
+    respx.get(second.url).mock(return_value=httpx.Response(200, text=_rss(("two-b", b))))
+    adapter = FeedAdapter(feeds=[first, second], now=_now, recency_days=7)
+    feed_content = adapter._entry_feed_content
+    broken = {"one-b"}
+
+    def flaky(entry):
+        if entry.get("id") in broken:
+            raise ValueError("bad entry")
+        return feed_content(entry)
+
+    adapter._entry_feed_content = flaky  # type: ignore[method-assign]
+
+    docs = await _collect_docs(adapter)
+    health = {item["slug"]: item["status"] for item in adapter.feed_health_snapshots()}
+
+    # The failure ends "first" after its 1st entry, leaves b unclaimed for "second",
+    # and does not mark "one-b" seen, so the next cycle picks it up.
+    assert [(doc.author_id, doc.url) for doc in docs] == [("first", a), ("second", b)]
+    assert health == {"first": "error", "second": "ok"}
+
+    broken.clear()
+    docs = await _collect_docs(adapter)
+    assert [(doc.author_id, doc.url) for doc in docs] == [("first", b)]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_one_request_in_flight_per_host() -> None:
+    hosts = ["shared.example.com"] * 3 + ["other.example.com"]
+    feeds = [
+        _feed(f"feed-{i}", url=f"https://{host}/rss{i}.xml", full_text=True)
+        for i, host in enumerate(hosts)
+    ]
+    in_flight: dict[str, int] = {}
+    peak: dict[str, int] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        host, path = request.url.host, request.url.path
+        in_flight[host] = in_flight.get(host, 0) + 1
+        peak[host] = max(peak.get(host, 0), in_flight[host])
+        await asyncio.sleep(0.02)
+        in_flight[host] -= 1
+        if path.startswith("/rss"):
+            return httpx.Response(200, text=_rss((path, f"https://{host}/a{path[4:-4]}")))
+        return httpx.Response(200, text="<html><body><article>Full body.</article></body></html>")
+
+    respx.get(url__regex=r"https://.*\.example\.com/.*").mock(side_effect=handler)
+
+    docs = await _collect_docs(FeedAdapter(feeds=feeds, now=_now, recency_days=7))
+
+    assert [doc.author_id for doc in docs] == [f"feed-{i}" for i in range(4)]
+    assert all(doc.raw_data["content_mode"] == "article_full_text" for doc in docs)
+    assert peak == {"shared.example.com": 1, "other.example.com": 1}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_conditional_headers_saved_only_for_feeds_reached() -> None:
+    first = _feed("first", url="https://one.example.com/rss.xml")
+    second = _feed("second", url="https://two.example.com/rss.xml")
+    for feed in (first, second):
+        respx.get(feed.url).mock(
+            return_value=httpx.Response(
+                200, text=_rss((feed.slug, f"{feed.url}/a")), headers={"ETag": feed.slug}
+            )
+        )
+    adapter = FeedAdapter(feeds=[first, second], now=_now, recency_days=7)
+
+    raw_entries = adapter._fetch_raw()
+    assert (await anext(raw_entries))["feed"].slug == "first"
+    await raw_entries.aclose()  # e.g. the worker shuts down mid-cycle
+
+    # "second" was never yielded: no ETag, so the next cycle does not get a 304
+    # that would hide its entries.
+    assert adapter._conditional_headers == {"first": {"etag": "first"}}

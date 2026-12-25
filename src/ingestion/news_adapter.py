@@ -23,7 +23,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -313,7 +313,7 @@ class NewsAdapter(BaseAdapter):
         ):
             # Providers in priority order: Finnhub (most focused on financial
             # news), NewsAPI, Alpha Vantage, then the HTTPClient sources (retry +
-            # key rotation). At most ~15 requests, so they all run at once.
+            # key rotation). They are independent, so they all run at once.
             sources: list[AsyncIterator[dict[str, Any]]] = []
             if self._finnhub_key:
                 sources.append(self._fetch_finnhub(legacy_client))
@@ -330,15 +330,18 @@ class NewsAdapter(BaseAdapter):
 
             batches = await asyncio.gather(*(_drain(source) for source in sources))
 
-        # Dedup in priority order, so a URL two providers return is still
-        # attributed to the higher-priority one.
-        for batch in batches:
-            for item in batch:
+        # Replay in priority order, as the sequential loop yielded them: a URL two
+        # providers return goes to the higher-priority one, and a provider that
+        # raised mid-way ends the cycle after the items it produced.
+        for items, error in batches:
+            for item in items:
                 url = item["article"].get("url", "")
                 if url in self._seen_urls:
                     continue
                 self._seen_urls.add(url)
                 yield item
+            if error is not None:
+                raise error
 
     async def _fetch_finnhub(
         self,
@@ -349,15 +352,16 @@ class NewsAdapter(BaseAdapter):
         # Limit to top 10 tickers to manage rate limits
         top_tickers = list(self._tickers)[:10]
 
-        # Get news from last 7 days
-        to_date = datetime.now()
-        from_date = to_date - timedelta(days=7)
-
-        async def fetch_ticker(ticker: str) -> list[dict[str, Any]] | None:
-            """Articles for one ticker; ``None`` when Finnhub rate-limits us."""
+        for ticker in top_tickers:
             try:
                 # Rate limit before each API call
                 await self._rate_limiter.acquire()
+
+                # Get news from last 7 days
+                from datetime import timedelta
+
+                to_date = datetime.now()
+                from_date = to_date - timedelta(days=7)
 
                 response = await client.get(
                     FINNHUB_NEWS_URL,
@@ -370,22 +374,15 @@ class NewsAdapter(BaseAdapter):
                 )
 
                 if response.status_code == 429:
-                    return None
+                    logger.warning("Finnhub rate limit hit")
+                    break
 
                 response.raise_for_status()
-                return response.json()
+                articles = response.json()
 
             except Exception as e:
                 logger.error(f"Finnhub error for {ticker}: {e}")
-                return []
-
-        results = await asyncio.gather(*(fetch_ticker(ticker) for ticker in top_tickers))
-
-        for ticker, articles in zip(top_tickers, results, strict=True):
-            if articles is None:
-                # Same cut-off as the sequential loop: drop tickers after the 429.
-                logger.warning("Finnhub rate limit hit")
-                break
+                continue
 
             # Yield articles
             for article in articles[: self._articles_per_ticker]:
@@ -758,5 +755,14 @@ class NewsAdapter(BaseAdapter):
         return self._has_any_api_configured()
 
 
-async def _drain(source: AsyncIterator[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [item async for item in source]
+async def _drain(
+    source: AsyncIterator[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], Exception | None]:
+    """Everything ``source`` yields, and the exception that stopped it, if any."""
+    items: list[dict[str, Any]] = []
+    try:
+        async for item in source:
+            items.append(item)
+    except Exception as exc:
+        return items, exc
+    return items, None

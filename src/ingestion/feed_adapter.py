@@ -9,7 +9,7 @@ import html
 import logging
 import re
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
@@ -34,6 +34,12 @@ logger = logging.getLogger(__name__)
 
 _USER_AGENT = "NewsTracker/1.0 (RSS/Atom Reader)"
 _MAX_SEEN_ENTRY_IDS_PER_FEED = 5_000
+
+
+# Rate-limited GET: ``get(url, headers)``.
+_Get = Callable[[str, dict[str, str]], Awaitable[httpx.Response]]
+# One feed download: (2xx response, entries, health status, error).
+_FeedOutcome = tuple[httpx.Response | None, list[Any] | None, str, str | None]
 
 
 class FeedRateLimiter(Protocol):
@@ -93,26 +99,35 @@ class FeedAdapter(BaseAdapter):
     async def _fetch_raw(self) -> AsyncIterator[dict[str, Any]]:  # type: ignore[override,misc]
         feeds = self._enabled_feeds()
         slots = asyncio.Semaphore(self._max_concurrency)
+        host_locks: dict[str, asyncio.Lock] = {}
         async with httpx.AsyncClient(timeout=self._fetch_timeout) as client:
-            articles: dict[tuple[str, str], asyncio.Task[tuple[str, str]]] = {}
+
+            async def get(url: str, headers: dict[str, str]) -> httpx.Response:
+                # One request in flight per host, paced by that host's limiter, as
+                # in the sequential loop; different hosts proceed in parallel.
+                host = urlsplit(url).netloc.lower()
+                async with host_locks.setdefault(host, asyncio.Lock()):
+                    await self._limiter_for(host).acquire()
+                    async with slots:
+                        return await client.get(url, headers=headers)
+
+            articles: dict[int, asyncio.Task[tuple[str, str]]] = {}
 
             def resolve(feed: Feed, entry: Any, url: str) -> asyncio.Task[tuple[str, str]]:
-                key = (feed.slug, url)
-                if key not in articles:
-                    articles[key] = asyncio.create_task(
-                        self._resolve_content(client, slots, feed, entry, url)
+                if id(entry) not in articles:
+                    articles[id(entry)] = asyncio.create_task(
+                        self._resolve_content(get, feed, entry, url)
                     )
-                return articles[key]
+                return articles[id(entry)]
 
-            async def fetch(feed: Feed) -> tuple[list[Any] | None, str, str | None]:
-                outcome = await self._fetch_feed(client, slots, feed)
-                if outcome[0] is not None:
+            async def fetch(feed: Feed) -> _FeedOutcome:
+                outcome = await self._fetch_feed(get, feed)
+                if outcome[1] is not None:
                     # Start this feed's articles now, not after the slowest feed lands.
-                    # Selection below may still drop one as a cross-feed duplicate:
-                    # that download is wasted, the result is unchanged.
+                    # The in-order pass below may still skip one (another feed claimed
+                    # its URL first): that download is wasted, the result unchanged.
                     with contextlib.suppress(Exception):
-                        preview = self._select_entries(feed, outcome[0], set(), remember=False)
-                        for entry, url in preview:
+                        for entry, url in self._likely_picks(feed, outcome[1]):
                             resolve(feed, entry, url)
                 return outcome
 
@@ -121,93 +136,58 @@ class FeedAdapter(BaseAdapter):
                 # instead of delaying every feed queued behind it.
                 outcomes = await asyncio.gather(*(fetch(f) for f in feeds))
 
-                # Selection runs in feed order, so cross-feed URL dedup and the
-                # per-feed cap pick exactly the entries the sequential loop did.
+                # Then the sequential loop runs unchanged, in feed order, awaiting the
+                # prefetched content: same picks, dedup, seen-entry cache, health
+                # and per-feed error handling as fetching one feed at a time.
                 seen_urls: set[str] = set()
-                selected: list[list[tuple[Any, str]]] = []
-                for i, feed in enumerate(feeds):
-                    entries = outcomes[i][0]
-                    picks: list[tuple[Any, str]] = []
-                    if entries is not None:
-                        try:
-                            picks = self._select_entries(feed, entries, seen_urls)
-                        except Exception as exc:
-                            outcomes[i] = (None, "error", str(exc))
-                    selected.append(picks)
-
-                contents = iter(
-                    await asyncio.gather(
-                        *(
-                            resolve(feed, entry, url)
-                            for feed, picks in zip(feeds, selected, strict=True)
-                            for entry, url in picks
-                        )
-                    )
-                )
+                for feed, (response, entries, status, error) in zip(feeds, outcomes, strict=True):
+                    if response is not None:
+                        self._store_conditional_headers(feed, response)
+                    if entries is None:
+                        self._mark_feed_health(feed, status, error)
+                        if status == "error":
+                            logger.warning("RSS feed fetch failed for %s: %s", feed.slug, error)
+                        continue
+                    try:
+                        async for raw in self._feed_entries(feed, entries, seen_urls, resolve):
+                            yield raw
+                    except Exception as exc:
+                        self._mark_feed_health(feed, "error", str(exc))
+                        logger.warning("RSS feed fetch failed for %s: %s", feed.slug, exc)
+                        continue
             finally:
                 for task in articles.values():
-                    task.cancel()  # unselected prefetches; a no-op on finished ones
+                    task.cancel()  # unused prefetches; a no-op on finished ones
                 await asyncio.gather(*articles.values(), return_exceptions=True)
 
-        # Health is recorded in feed order, as the sequential loop did.
-        for feed, (entries, status, error), picks in zip(feeds, outcomes, selected, strict=True):
-            if entries is None:
-                if status == "error":
-                    logger.warning("RSS feed fetch failed for %s: %s", feed.slug, error)
-                self._mark_feed_health(feed, status, error)
-                continue
-            for entry, url in picks:
-                content, content_mode = next(contents)
-                yield {
-                    "feed": feed,
-                    "entry": entry,
-                    "url": url,
-                    "content": content,
-                    "content_mode": content_mode,
-                    "fetched_at": self._now(),
-                    "feed_health": self._feed_health.get(feed.slug, {"status": "ok"}),
-                }
-            self._mark_feed_health(feed, "ok", document_count=len(picks))
-
-    def _limiter_for(self, url: str) -> FeedRateLimiter:
+    def _limiter_for(self, host: str) -> FeedRateLimiter:
         if self._shared_limiter is not None:
             return self._shared_limiter
-        host = urlsplit(url).netloc.lower()
         limiter = self._host_limiters.get(host)
         if limiter is None:
             limiter = self._host_limiters[host] = RateLimiter(rate=self._rate_limiter.rate)
         return limiter
 
-    async def _get(
-        self,
-        client: httpx.AsyncClient,
-        slots: asyncio.Semaphore,
-        url: str,
-        headers: dict[str, str],
-    ) -> httpx.Response:
-        # Wait on the host's limiter before taking a slot, so a throttled host
-        # never holds a slot another host could use.
-        await self._limiter_for(url).acquire()
-        async with slots:
-            return await client.get(url, headers=headers)
-
     async def _fetch_feed(
         self,
-        client: httpx.AsyncClient,
-        slots: asyncio.Semaphore,
+        get: _Get,
         feed: Feed,
-    ) -> tuple[list[Any] | None, str, str | None]:
-        """Download and parse one feed: ``(entries, status, error)``; no entries on failure."""
-        try:
-            response = await self._get(client, slots, feed.url, self._request_headers(feed))
-            if response.status_code == 304:
-                return None, "not_modified", None
-            response.raise_for_status()
-            self._store_conditional_headers(feed, response)
+    ) -> _FeedOutcome:
+        """Download and parse one feed; no entries on failure.
 
+        Returns the response once it passed ``raise_for_status`` so the caller can
+        store its conditional headers when it gets to this feed, as before.
+        """
+        ok = None
+        try:
+            response = await get(feed.url, self._request_headers(feed))
+            if response.status_code == 304:
+                return None, None, "not_modified", None
+            response.raise_for_status()
+            ok = response
             parsed = await asyncio.to_thread(feedparser.parse, response.text)
         except Exception as exc:
-            return None, "error", str(exc)
+            return ok, None, "error", str(exc)
 
         entries = parsed.get("entries", [])
         if not entries and (parsed.bozo or not parsed.get("feed")):
@@ -216,21 +196,40 @@ class FeedAdapter(BaseAdapter):
                 if parsed.bozo
                 else "Parsed response did not contain feed metadata or entries"
             )
-            return None, "parse_failure", error
-        return entries, "ok", None
+            return ok, None, "parse_failure", error
+        return ok, entries, "ok", None
 
-    def _select_entries(
+    def _likely_picks(self, feed: Feed, entries: list[Any]) -> list[tuple[Any, str]]:
+        """Entries ``_feed_entries`` will most likely take from this feed, read-only.
+
+        Ignores URLs other feeds may claim first; prefetching uses it.
+        """
+        seen_ids = self._seen_entry_ids_by_feed.get(feed.slug, {})
+        picks: list[tuple[Any, str]] = []
+        urls: set[str] = set()
+        for entry in entries:
+            if len(picks) >= self._max_items_per_feed:
+                break
+            url = self._entry_url(entry)
+            if not url or url in urls or not self._entry_is_recent(entry):
+                continue
+            if self._entry_identity(entry, url) in seen_ids:
+                continue
+            urls.add(url)
+            picks.append((entry, url))
+        return picks
+
+    async def _feed_entries(
         self,
         feed: Feed,
         entries: list[Any],
         seen_urls: set[str],
-        *,
-        remember: bool = True,
-    ) -> list[tuple[Any, str]]:
-        """Pick this feed's new entries; ``remember=False`` previews them read-only."""
-        picks: list[tuple[Any, str]] = []
+        resolve: Callable[[Feed, Any, str], Awaitable[tuple[str, str]]],
+    ) -> AsyncIterator[dict[str, Any]]:
+        yielded = 0
+
         for entry in entries:
-            if len(picks) >= self._max_items_per_feed:
+            if yielded >= self._max_items_per_feed:
                 break
             url = self._entry_url(entry)
             if not url or url in seen_urls:
@@ -240,15 +239,23 @@ class FeedAdapter(BaseAdapter):
             entry_id = self._entry_identity(entry, url)
             seen_ids = self._seen_entry_ids_by_feed.setdefault(feed.slug, OrderedDict())
             if entry_id in seen_ids:
-                if remember:
-                    seen_ids.move_to_end(entry_id)
+                seen_ids.move_to_end(entry_id)
                 continue
 
+            content, content_mode = await resolve(feed, entry, url)
             seen_urls.add(url)
-            if remember:
-                self._remember_entry_id(feed.slug, entry_id)
-            picks.append((entry, url))
-        return picks
+            self._remember_entry_id(feed.slug, entry_id)
+            yielded += 1
+            yield {
+                "feed": feed,
+                "entry": entry,
+                "url": url,
+                "content": content,
+                "content_mode": content_mode,
+                "fetched_at": self._now(),
+                "feed_health": self._feed_health.get(feed.slug, {"status": "ok"}),
+            }
+        self._mark_feed_health(feed, "ok", document_count=yielded)
 
     def _transform(self, raw: dict[str, Any]) -> NormalizedDocument | None:
         try:
@@ -292,25 +299,25 @@ class FeedAdapter(BaseAdapter):
 
     async def _resolve_content(
         self,
-        client: httpx.AsyncClient,
-        slots: asyncio.Semaphore,
+        get: _Get,
         feed: Feed,
         entry: Any,
         url: str,
     ) -> tuple[str, str]:
-        if feed.full_text and self._full_text_enabled and url:
-            try:
-                response = await self._get(client, slots, url, {"User-Agent": _USER_AGENT})
-                response.raise_for_status()
-                article_text = await asyncio.to_thread(self._extract_article_text, response.text)
-                if article_text:
-                    return article_text, "article_full_text"
-            except Exception as exc:
-                logger.debug("RSS full-text extraction failed for %s %s: %s", feed.slug, url, exc)
-            mode = "feed_fallback"
-        else:
-            mode = "feed"
-        return await asyncio.to_thread(self._entry_feed_content, entry), mode
+        fallback = await asyncio.to_thread(self._entry_feed_content, entry)
+        if not (feed.full_text and self._full_text_enabled and url):
+            return fallback, "feed"
+
+        try:
+            response = await get(url, {"User-Agent": _USER_AGENT})
+            response.raise_for_status()
+            article_text = await asyncio.to_thread(self._extract_article_text, response.text)
+            if article_text:
+                return article_text, "article_full_text"
+        except Exception as exc:
+            logger.debug("RSS full-text extraction failed for %s %s: %s", feed.slug, url, exc)
+
+        return fallback, "feed_fallback"
 
     def _entry_feed_content(self, entry: Any) -> str:
         for content_item in entry.get("content", []) or []:

@@ -1,0 +1,81 @@
+"""Tests for NewsAdapter provider ordering, dedup and failure handling."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import httpx
+import pytest
+import respx
+
+from src.ingestion.news_adapter import FINNHUB_NEWS_URL, NEWSAPI_EVERYTHING_URL, NewsAdapter
+
+
+def _adapter(**keys: str) -> NewsAdapter:
+    adapter = NewsAdapter(tickers=["AAA", "BBB", "CCC"], **keys)  # type: ignore[arg-type]
+    # Only the providers a test configures, whatever the local environment sets.
+    adapter._finnhub_key = keys.get("finnhub_key")
+    adapter._newsapi_key = keys.get("newsapi_key")
+    adapter._alpha_vantage_key = None
+    adapter._newsfilter_rotator = adapter._marketaux_rotator = adapter._finlight_rotator = None
+    return adapter
+
+
+def _articles(*urls: str) -> list[dict[str, str]]:
+    return [{"url": url, "headline": url} for url in urls]
+
+
+async def _raw(adapter: NewsAdapter) -> list[tuple[str, str]]:
+    return [(item["source"], item["article"]["url"]) async for item in adapter._fetch_raw()]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_providers_yield_in_priority_order_and_finnhub_stops_at_429() -> None:
+    finnhub_calls: list[str] = []
+
+    async def finnhub(request: httpx.Request) -> httpx.Response:
+        symbol = request.url.params["symbol"]
+        finnhub_calls.append(symbol)
+        await asyncio.sleep(0.05)  # NewsAPI answers first; its items still come second
+        if symbol == "BBB":
+            return httpx.Response(429)
+        return httpx.Response(200, json=_articles("u1", "u2"))
+
+    respx.get(FINNHUB_NEWS_URL).mock(side_effect=finnhub)
+    respx.get(NEWSAPI_EVERYTHING_URL).mock(
+        return_value=httpx.Response(200, json={"articles": _articles("u2", "u3")})
+    )
+
+    items = await _raw(_adapter(finnhub_key="f", newsapi_key="n"))
+
+    # u2 goes to Finnhub, the higher-priority provider; no request after the 429.
+    assert items == [("finnhub", "u1"), ("finnhub", "u2"), ("newsapi", "u3")]
+    assert finnhub_calls == ["AAA", "BBB"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_provider_error_ends_cycle_after_items_it_produced() -> None:
+    finnhub_calls: list[str] = []
+
+    def finnhub(request: httpx.Request) -> httpx.Response:
+        symbol = request.url.params["symbol"]
+        finnhub_calls.append(symbol)
+        body: Any = _articles("u1", "u2") if symbol == "AAA" else 5  # 5: malformed payload
+        return httpx.Response(200, json=body)
+
+    respx.get(FINNHUB_NEWS_URL).mock(side_effect=finnhub)
+    respx.get(NEWSAPI_EVERYTHING_URL).mock(
+        return_value=httpx.Response(200, json={"articles": _articles("u3")})
+    )
+
+    items: list[tuple[str, str]] = []
+    with pytest.raises(TypeError):
+        async for item in _adapter(finnhub_key="f", newsapi_key="n")._fetch_raw():
+            items.append((item["source"], item["article"]["url"]))
+
+    # Same output as one provider at a time: Finnhub's items, then its error.
+    assert items == [("finnhub", "u1"), ("finnhub", "u2")]
+    assert finnhub_calls == ["AAA", "BBB"]
