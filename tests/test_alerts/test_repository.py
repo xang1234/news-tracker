@@ -115,6 +115,51 @@ class TestCreateBatch:
         result = await repo.create_batch(alerts)
         assert len(result) == 2  # 1 failed, 2 succeeded
 
+    @pytest.mark.asyncio
+    async def test_batch_uses_single_unnest_query_on_fast_path(self, repo, mock_db):
+        alerts = [
+            Alert(
+                alert_id=f"alert-{i}",
+                theme_id=f"t{i}",
+                trigger_type="new_theme",
+                severity="info",
+                title=f"Alert {i}",
+                message=f"Msg {i}",
+            )
+            for i in range(4)
+        ]
+        # RETURNING order is not guaranteed; results must follow the input order.
+        mock_db.fetch.return_value = [_make_db_row(alert_id=a.alert_id) for a in reversed(alerts)]
+        result = await repo.create_batch(alerts)
+        assert [a.alert_id for a in result] == [f"alert-{i}" for i in range(4)]
+        mock_db.fetch.assert_called_once()
+        assert "unnest" in mock_db.fetch.call_args[0][0].lower()
+        assert mock_db.fetch.call_args[0][1] == [f"alert-{i}" for i in range(4)]
+        mock_db.fetchrow.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_batch_statement_failure_falls_back_to_per_alert(self, repo, mock_db):
+        mock_db.fetch.side_effect = Exception("constraint violated")
+        mock_db.fetchrow.return_value = _make_db_row()
+        alerts = [
+            Alert(
+                theme_id=f"t{i}",
+                trigger_type="new_theme",
+                severity="info",
+                title=f"Alert {i}",
+                message=f"Msg {i}",
+            )
+            for i in range(3)
+        ]
+        result = await repo.create_batch(alerts)
+        assert len(result) == 3
+        assert mock_db.fetchrow.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_empty_batch_issues_no_query(self, repo, mock_db):
+        assert await repo.create_batch([]) == []
+        mock_db.fetch.assert_not_called()
+
 
 class TestGetRecent:
     """Test filtered alert retrieval."""

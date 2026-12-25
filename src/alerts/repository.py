@@ -61,7 +61,10 @@ class AlertRepository:
         return _row_to_alert(row)
 
     async def create_batch(self, alerts: list[Alert]) -> list[Alert]:
-        """Insert multiple alerts with per-alert error handling.
+        """Insert multiple alerts in one statement.
+
+        If that statement fails (e.g. one alert breaks a constraint), retries
+        alert by alert so every valid alert is still persisted.
 
         Args:
             alerts: Alerts to persist.
@@ -69,6 +72,43 @@ class AlertRepository:
         Returns:
             List of successfully created alerts.
         """
+        if not alerts:
+            return []
+        sql = """
+            INSERT INTO alerts (
+                alert_id, theme_id, subject_type, subject_id, trigger_type, severity,
+                conviction_score, title, message, trigger_data, supporting_evidence,
+                acknowledged, created_at
+            )
+            SELECT * FROM unnest(
+                $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+                $7::real[], $8::text[], $9::text[], $10::jsonb[], $11::jsonb[],
+                $12::boolean[], $13::timestamptz[]
+            )
+            RETURNING *
+        """
+        try:
+            rows = await self._db.fetch(
+                sql,
+                [a.alert_id for a in alerts],
+                [a.theme_id for a in alerts],
+                [a.subject_type for a in alerts],
+                [a.subject_id or a.theme_id for a in alerts],
+                [a.trigger_type for a in alerts],
+                [a.severity for a in alerts],
+                [a.conviction_score for a in alerts],
+                [a.title for a in alerts],
+                [a.message for a in alerts],
+                [json.dumps(a.trigger_data) for a in alerts],
+                [json.dumps(a.supporting_evidence) for a in alerts],
+                [a.acknowledged for a in alerts],
+                [a.created_at for a in alerts],
+            )
+            by_id = {row["alert_id"]: row for row in rows}
+            return [_row_to_alert(by_id[a.alert_id]) for a in alerts]
+        except Exception as e:
+            logger.warning("Batch alert insert failed, inserting one by one: %s", e)
+
         created: list[Alert] = []
         for alert in alerts:
             try:
