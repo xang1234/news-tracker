@@ -23,6 +23,7 @@ StructuralSnapshot and a source concept.
 from __future__ import annotations
 
 import math
+import weakref
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -204,7 +205,44 @@ def score_edge(
     )
 
 
-# -- Path scoring --------------------------------------------------------------
+# -- Adjacency & pre-scored edge index -----------------------------------------
+
+
+@dataclass(frozen=True)
+class ScoredPathIndex:
+    """Pre-indexed, pre-scored outgoing adjacency for a StructuralSnapshot.
+
+    Build once via ``build_scored_index(snapshot, now=...)`` and pass to
+    repeated ``score_paths_from(..., scored_index=idx)`` calls to avoid
+    rebuilding adjacency (O(E)) and re-scoring edges on every source query.
+    """
+
+    adjacency: dict[str, tuple[ScoredEdge, ...]]
+    now: datetime
+    half_life_days: float = DEFAULT_FRESHNESS_HALF_LIFE_DAYS
+    diversity_ceiling: int = DEFAULT_DIVERSITY_CEILING
+    volume_ceiling: int = DEFAULT_VOLUME_CEILING
+
+
+# Weak-ref caches keyed by id(StructuralSnapshot) with cleanup callbacks so
+# repeated score_paths_from() calls on the same snapshot reuse adjacency &
+# scored edges automatically without requiring hashability or retaining
+# snapshots past their natural lifetime.
+_ADJACENCY_CACHE: dict[
+    int,
+    tuple[weakref.ref[StructuralSnapshot], int, dict[str, list[StructuralRelation]]],
+] = {}
+
+_SCORED_EDGE_CACHE: dict[
+    int,
+    tuple[
+        weakref.ref[StructuralSnapshot],
+        int,
+        dict[tuple[datetime, float, int, int], dict[int, ScoredEdge]],
+    ],
+] = {}
+
+_MAX_SCORED_PARAM_KEYS_PER_SNAPSHOT = 4
 
 
 def _build_adjacency(
@@ -215,6 +253,117 @@ def _build_adjacency(
     for rel in relations:
         adj.setdefault(rel.source_concept_id, []).append(rel)
     return adj
+
+
+def _get_cached_adjacency(
+    snapshot: StructuralSnapshot,
+) -> dict[str, list[StructuralRelation]]:
+    """Return cached outgoing adjacency for a snapshot, building it once."""
+    snap_id = id(snapshot)
+    current = snapshot.current
+    current_len = len(current)
+    cached = _ADJACENCY_CACHE.get(snap_id)
+    if cached is not None and cached[0]() is snapshot and cached[1] == current_len:
+        return cached[2]
+    adj = _build_adjacency(current)
+
+    def _evict(_ref: weakref.ref[StructuralSnapshot], key: int = snap_id) -> None:
+        _ADJACENCY_CACHE.pop(key, None)
+
+    _ADJACENCY_CACHE[snap_id] = (weakref.ref(snapshot, _evict), current_len, adj)
+    return adj
+
+
+def _get_scored_edge_cache(
+    snapshot: StructuralSnapshot,
+    param_key: tuple[datetime, float, int, int],
+) -> dict[int, ScoredEdge]:
+    """Return per-(snapshot, scoring-params) lazy ScoredEdge cache."""
+    snap_id = id(snapshot)
+    current_len = len(snapshot.current)
+    entry = _SCORED_EDGE_CACHE.get(snap_id)
+    if entry is not None and entry[0]() is snapshot and entry[1] == current_len:
+        per_snapshot_scores = entry[2]
+    else:
+        per_snapshot_scores = {}
+
+        def _evict(_ref: weakref.ref[StructuralSnapshot], key: int = snap_id) -> None:
+            _SCORED_EDGE_CACHE.pop(key, None)
+
+        _SCORED_EDGE_CACHE[snap_id] = (
+            weakref.ref(snapshot, _evict),
+            current_len,
+            per_snapshot_scores,
+        )
+
+    edge_cache = per_snapshot_scores.get(param_key)
+    if edge_cache is None:
+        if len(per_snapshot_scores) >= _MAX_SCORED_PARAM_KEYS_PER_SNAPSHOT:
+            per_snapshot_scores.clear()
+        edge_cache = {}
+        per_snapshot_scores[param_key] = edge_cache
+    return edge_cache
+
+
+def build_scored_index(
+    snapshot: StructuralSnapshot,
+    *,
+    now: datetime | None = None,
+    half_life_days: float = DEFAULT_FRESHNESS_HALF_LIFE_DAYS,
+    diversity_ceiling: int = DEFAULT_DIVERSITY_CEILING,
+    volume_ceiling: int = DEFAULT_VOLUME_CEILING,
+) -> ScoredPathIndex:
+    """Build a pre-indexed, pre-scored adjacency map for repeated path queries."""
+    if now is None:
+        now = datetime.now(UTC)
+
+    grouped: dict[str, list[ScoredEdge]] = {}
+    neg_ln2_over_hl = -_LN2 / half_life_days
+    exp = math.exp
+    _round = round
+    scored_edge_cls = ScoredEdge
+
+    for rel in snapshot.current:
+        valid_from = rel.valid_from
+        if valid_from is None:
+            freshness = DEFAULT_FRESHNESS_UNKNOWN
+        else:
+            days = (now - valid_from).total_seconds() / 86400.0
+            freshness = exp(neg_ln2_over_hl * (days if days > 0.0 else 0.0))
+
+        sup = rel.support_count
+        total = sup + rel.contradiction_count
+        if total == 0:
+            corroboration = 0.0
+        else:
+            div = rel.source_diversity / diversity_ceiling
+            if div > 1.0:
+                div = 1.0
+            vol = sup / volume_ceiling
+            if vol > 1.0:
+                vol = 1.0
+            corroboration = (sup / total) * div * vol
+
+        se = scored_edge_cls(
+            relation=rel,
+            freshness_factor=_round(freshness, 4),
+            corroboration_factor=_round(corroboration, 4),
+            edge_score=_round(rel.confidence * freshness * corroboration, 4),
+        )
+        src = rel.source_concept_id
+        bucket = grouped.get(src)
+        if bucket is None:
+            grouped[src] = [se]
+        else:
+            bucket.append(se)
+
+    return ScoredPathIndex(
+        adjacency={k: tuple(v) for k, v in grouped.items()},
+        now=now,
+        half_life_days=half_life_days,
+        diversity_ceiling=diversity_ceiling,
+        volume_ceiling=volume_ceiling,
+    )
 
 
 def _make_path(
@@ -249,6 +398,53 @@ def _make_path(
     )
 
 
+def _make_one_hop_path(se: ScoredEdge) -> ScoredPath:
+    """Fast-path constructor for 1-hop ScoredPath."""
+    rel = se.relation
+    return ScoredPath(
+        source_concept_id=rel.source_concept_id,
+        target_concept_id=rel.target_concept_id,
+        hops=1,
+        path_score=round(se.edge_score, 4),
+        path_sign=rel.sign,
+        breakdown=PathScoreBreakdown(
+            confidence_product=round(rel.confidence, 4),
+            freshness_product=round(se.freshness_factor, 4),
+            corroboration_product=round(se.corroboration_factor, 4),
+            hop_decay=1.0,
+        ),
+        edges=[se],
+        intermediate_concept_id=None,
+    )
+
+
+def _make_two_hop_path(
+    se1: ScoredEdge,
+    se2: ScoredEdge,
+    hop_decay: float,
+    rounded_decay: float,
+    path_score: float,
+) -> ScoredPath:
+    """Fast-path constructor for 2-hop ScoredPath."""
+    rel1 = se1.relation
+    rel2 = se2.relation
+    return ScoredPath(
+        source_concept_id=rel1.source_concept_id,
+        target_concept_id=rel2.target_concept_id,
+        hops=2,
+        path_score=path_score,
+        path_sign=rel1.sign * rel2.sign,
+        breakdown=PathScoreBreakdown(
+            confidence_product=round(rel1.confidence * rel2.confidence, 4),
+            freshness_product=round(se1.freshness_factor * se2.freshness_factor, 4),
+            corroboration_product=round(se1.corroboration_factor * se2.corroboration_factor, 4),
+            hop_decay=rounded_decay,
+        ),
+        edges=[se1, se2],
+        intermediate_concept_id=rel1.target_concept_id,
+    )
+
+
 def score_paths_from(
     snapshot: StructuralSnapshot,
     source_concept_id: str,
@@ -260,11 +456,12 @@ def score_paths_from(
     volume_ceiling: int = DEFAULT_VOLUME_CEILING,
     min_path_score: float = DEFAULT_MIN_PATH_SCORE,
     now: datetime | None = None,
+    scored_index: ScoredPathIndex | None = None,
 ) -> list[ScoredPath]:
     """Find and score all 1-hop and 2-hop paths from a source concept.
 
-    Uses the snapshot's current relations to build adjacency, scores
-    each edge, and constructs paths with composite scores. Paths
+    Uses the snapshot's current relations to build (or reuse cached) adjacency,
+    scores each edge, and constructs paths with composite scores. Paths
     below min_path_score are excluded.
 
     Args:
@@ -277,44 +474,136 @@ def score_paths_from(
         volume_ceiling: Max support_count for full credit.
         min_path_score: Minimum composite score to include a path.
         now: Current time for freshness computation.
+        scored_index: Optional pre-built ScoredPathIndex from ``build_scored_index()``.
 
     Returns:
         List of ScoredPath sorted by path_score descending.
     """
+    paths: list[ScoredPath] = []
+    _round = round
+    rounded_decay = _round(hop_decay, 4)
+    scored_path_cls = ScoredPath
+    breakdown_cls = PathScoreBreakdown
+
+    if scored_index is not None:
+        scored_adj = scored_index.adjacency
+        first_hop_scored = scored_adj.get(source_concept_id, ())
+        for se1 in first_hop_scored:
+            es1 = se1.edge_score
+            if es1 >= min_path_score:
+                rel1 = se1.relation
+                paths.append(
+                    scored_path_cls(
+                        source_concept_id=rel1.source_concept_id,
+                        target_concept_id=rel1.target_concept_id,
+                        hops=1,
+                        path_score=es1,
+                        path_sign=rel1.sign,
+                        breakdown=breakdown_cls(
+                            confidence_product=_round(rel1.confidence, 4),
+                            freshness_product=se1.freshness_factor,
+                            corroboration_product=se1.corroboration_factor,
+                            hop_decay=1.0,
+                        ),
+                        edges=[se1],
+                        intermediate_concept_id=None,
+                    )
+                )
+
+        if max_hops >= 2:
+            for se1 in first_hop_scored:
+                rel1 = se1.relation
+                mid = rel1.target_concept_id
+                if mid == source_concept_id:
+                    continue
+                mid_edges = scored_adj.get(mid)
+                if not mid_edges:
+                    continue
+                se1_score_decay = se1.edge_score * hop_decay
+                c1 = rel1.confidence
+                f1 = se1.freshness_factor
+                cr1 = se1.corroboration_factor
+                s1 = rel1.sign
+                for se2 in mid_edges:
+                    rel2 = se2.relation
+                    tgt = rel2.target_concept_id
+                    if tgt in (source_concept_id, mid):
+                        continue
+                    path_score = _round(se1_score_decay * se2.edge_score, 4)
+                    if path_score >= min_path_score:
+                        paths.append(
+                            scored_path_cls(
+                                source_concept_id=source_concept_id,
+                                target_concept_id=tgt,
+                                hops=2,
+                                path_score=path_score,
+                                path_sign=s1 * rel2.sign,
+                                breakdown=breakdown_cls(
+                                    confidence_product=_round(c1 * rel2.confidence, 4),
+                                    freshness_product=_round(f1 * se2.freshness_factor, 4),
+                                    corroboration_product=_round(
+                                        cr1 * se2.corroboration_factor, 4
+                                    ),
+                                    hop_decay=rounded_decay,
+                                ),
+                                edges=[se1, se2],
+                                intermediate_concept_id=mid,
+                            )
+                        )
+
+        paths.sort(key=lambda p: -p.path_score)
+        return paths
+
     if now is None:
         now = datetime.now(UTC)
 
-    adj = _build_adjacency(snapshot.current)
-    score_kwargs = {
-        "half_life_days": half_life_days,
-        "diversity_ceiling": diversity_ceiling,
-        "volume_ceiling": volume_ceiling,
-    }
+    adj = _get_cached_adjacency(snapshot)
+    outgoing = adj.get(source_concept_id)
+    if not outgoing:
+        return []
 
-    paths: list[ScoredPath] = []
+    param_key = (now, half_life_days, diversity_ceiling, volume_ceiling)
+    edge_cache = _get_scored_edge_cache(snapshot, param_key)
 
-    # Score first-hop edges once, reuse in both 1-hop and 2-hop paths
+    def _get_scored(rel: StructuralRelation) -> ScoredEdge:
+        rid = id(rel)
+        se = edge_cache.get(rid)
+        if se is None:
+            se = score_edge(
+                rel,
+                now,
+                half_life_days=half_life_days,
+                diversity_ceiling=diversity_ceiling,
+                volume_ceiling=volume_ceiling,
+            )
+            edge_cache[rid] = se
+        return se
+
     first_hop: list[tuple[StructuralRelation, ScoredEdge]] = [
-        (rel, score_edge(rel, now, **score_kwargs)) for rel in adj.get(source_concept_id, [])
+        (rel, _get_scored(rel)) for rel in outgoing
     ]
 
     for _rel, se in first_hop:
-        path = _make_path([se], hop_decay)
-        if path.path_score >= min_path_score:
-            paths.append(path)
+        if round(se.edge_score, 4) >= min_path_score:
+            paths.append(_make_one_hop_path(se))
 
     if max_hops >= 2:
         for rel1, se1 in first_hop:
             mid = rel1.target_concept_id
             if mid == source_concept_id:
                 continue
-            for rel2 in adj.get(mid, []):
-                if rel2.target_concept_id in (source_concept_id, mid):
+            mid_edges = adj.get(mid)
+            if not mid_edges:
+                continue
+            se1_score_decay = se1.edge_score * hop_decay
+            for rel2 in mid_edges:
+                tgt = rel2.target_concept_id
+                if tgt in (source_concept_id, mid):
                     continue
-                se2 = score_edge(rel2, now, **score_kwargs)
-                path = _make_path([se1, se2], hop_decay)
-                if path.path_score >= min_path_score:
-                    paths.append(path)
+                se2 = _get_scored(rel2)
+                path_score = round(se1_score_decay * se2.edge_score, 4)
+                if path_score >= min_path_score:
+                    paths.append(_make_two_hop_path(se1, se2, hop_decay, rounded_decay, path_score))
 
     paths.sort(key=lambda p: -p.path_score)
     return paths

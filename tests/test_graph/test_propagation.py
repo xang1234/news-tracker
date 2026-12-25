@@ -435,3 +435,87 @@ class TestPropagationPath:
 
         assert [h.to_node for h in impacts["D"].path] == ["C", "D"]
         assert [h.to_node for h in impacts["B"].path] == ["B"]
+
+
+class TestFrontierBFSAndAdjacencyPropagation:
+    """Verify non-exponential frontier BFS query and reusable adjacency propagation."""
+
+    @pytest.mark.asyncio
+    async def test_frontier_bfs_sql_uses_visited_frontier_cte(self, mock_database):
+        """get_downstream_edges uses level-frontier BFS (no path-explosion array)."""
+        mock_database.fetch.return_value = []
+        repo = GraphRepository(mock_database)
+        await repo.get_downstream_edges("A", max_depth=5)
+
+        sql = mock_database.fetch.call_args[0][0]
+        assert "WITH RECURSIVE bfs" in sql
+        assert "CROSS JOIN LATERAL" in sql
+        assert "NOT (e.target = ANY(b.visited))" in sql
+
+    @pytest.mark.asyncio
+    async def test_max_depth_zero_returns_empty_without_db_call(self, mock_database):
+        repo = GraphRepository(mock_database)
+        assert await repo.get_downstream_edges("A", max_depth=0) == []
+        mock_database.fetch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_adjacency_propagation_matches_sql_bfs_on_cyclic_diamond(self, config):
+        """propagate(..., adjacency=...) handles cycles, diamonds, and first-arrival-wins."""
+        db = AsyncMock()
+        # Dense cyclic diamond: A->B, A->C, B->D, C->D, D->A, D->E, B->C
+        edge_rows = [
+            {"source": "A", "target": "B", "relation": "depends_on", "confidence": 0.9},
+            {"source": "A", "target": "C", "relation": "supplies_to", "confidence": 0.8},
+            {"source": "B", "target": "C", "relation": "drives", "confidence": 0.9},
+            {"source": "B", "target": "D", "relation": "depends_on", "confidence": 0.95},
+            {"source": "C", "target": "D", "relation": "competes_with", "confidence": 0.7},
+            {"source": "D", "target": "A", "relation": "depends_on", "confidence": 1.0},
+            {"source": "D", "target": "E", "relation": "supplies_to", "confidence": 0.85},
+        ]
+        db.fetch = AsyncMock(return_value=edge_rows)
+        cg = CausalGraph(db, config=config)
+        prop = SentimentPropagation(cg, config=config)
+
+        adj = await prop.load_adjacency()
+        # Second propagation call reuses adj with zero additional DB queries
+        impacts = await prop.propagate("A", -0.5, max_depth=5, adjacency=adj)
+        impacts_2 = await prop.propagate("B", 0.4, max_depth=3, adjacency=adj)
+
+        assert db.fetch.call_count == 1
+        assert set(impacts.keys()) == {"B", "C", "D", "E"}
+        assert impacts["B"].depth == 1
+        assert impacts["C"].depth == 1  # Shallowest path A->C wins over A->B->C
+        assert impacts["D"].depth == 2
+        assert impacts["D"].path[0].to_node == "B"  # Deterministic B before C
+        assert impacts["E"].depth == 3
+        assert "A" not in impacts  # Cycle back to source ignored
+        assert "D" in impacts_2 and "E" in impacts_2
+
+    @pytest.mark.asyncio
+    async def test_sql_frontier_matches_adjacency_when_weak_depth1_edge_pruned(self, config):
+        """A below-threshold depth-1 edge must not block a stronger depth-2 path."""
+        edges = [
+            {"source": "A", "target": "X", "relation": "competes_with", "confidence": 0.05},
+            {"source": "A", "target": "B", "relation": "depends_on", "confidence": 1.0},
+            {"source": "B", "target": "X", "relation": "depends_on", "confidence": 1.0},
+        ]
+
+        async def mock_fetch(sql: str, *args):
+            if "WHERE source = ANY" in sql:
+                srcs = set(args[0])
+                return [e for e in edges if e["source"] in srcs]
+            return edges
+
+        db = AsyncMock()
+        db.fetch = AsyncMock(side_effect=mock_fetch)
+        cg = CausalGraph(db, config=config)
+        prop = SentimentPropagation(cg, config=config)
+
+        sql_impacts = await prop.propagate("A", -0.5, max_depth=3)
+        adj = await prop.load_adjacency()
+        adj_impacts = await prop.propagate("A", -0.5, max_depth=3, adjacency=adj)
+
+        assert sql_impacts == adj_impacts
+        assert "X" in sql_impacts
+        assert sql_impacts["X"].depth == 2
+        assert [h.to_node for h in sql_impacts["X"].path] == ["B", "X"]

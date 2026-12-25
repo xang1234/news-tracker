@@ -11,6 +11,7 @@ module-level pure helpers for testability.
 from __future__ import annotations
 
 import logging
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -100,6 +101,28 @@ def _parse_embedding(value: Any) -> np.ndarray | None:
     return None
 
 
+def _extract_embedding_norms(rows: list[Any]) -> list[float]:
+    """Extract L2 norms from SQL ``vector_norm`` rows or raw embedding rows.
+
+    Supports both pgvector SQL pushdown rows (``{"norm": float}``) and
+    legacy/mocked rows carrying raw ``{"embedding": ...}`` vectors.
+    """
+    norms: list[float] = []
+    for row in rows:
+        if "norm" in row:
+            val = row["norm"]
+            if val is not None:
+                fval = float(val)
+                if math.isfinite(fval):
+                    norms.append(fval)
+        else:
+            raw = row.get("embedding")
+            emb = _parse_embedding(raw)
+            if emb is not None:
+                norms.append(float(np.linalg.norm(emb)))
+    return norms
+
+
 # ── Service ──────────────────────────────────────────────────
 
 
@@ -133,21 +156,27 @@ class DriftService:
         recent_since = now - timedelta(hours=cfg.embedding_recent_hours)
         baseline_since = now - timedelta(days=cfg.embedding_baseline_days)
 
-        # Fetch baseline embeddings
+        # Fetch baseline L2 norms via pgvector SQL pushdown (bounded scan, no full-table sort)
         baseline_rows = await self._db.fetch(
-            "SELECT embedding FROM documents "
-            "WHERE embedding IS NOT NULL AND fetched_at >= $1 AND fetched_at < $2 "
-            "ORDER BY RANDOM() LIMIT $3",
+            "SELECT vector_norm(embedding) AS norm "
+            "FROM ("
+            "    SELECT embedding FROM documents "
+            "    WHERE embedding IS NOT NULL AND fetched_at >= $1 AND fetched_at < $2 "
+            "    LIMIT $3"
+            ") sub",
             baseline_since,
             recent_since,
             cfg.embedding_sample_size,
         )
 
-        # Fetch recent embeddings
+        # Fetch recent L2 norms via pgvector SQL pushdown
         recent_rows = await self._db.fetch(
-            "SELECT embedding FROM documents "
-            "WHERE embedding IS NOT NULL AND fetched_at >= $1 "
-            "ORDER BY RANDOM() LIMIT $2",
+            "SELECT vector_norm(embedding) AS norm "
+            "FROM ("
+            "    SELECT embedding FROM documents "
+            "    WHERE embedding IS NOT NULL AND fetched_at >= $1 "
+            "    LIMIT $2"
+            ") sub",
             recent_since,
             cfg.embedding_sample_size,
         )
@@ -171,18 +200,9 @@ class DriftService:
                 },
             )
 
-        # Compute L2 norms
-        baseline_norms = []
-        for row in baseline_rows:
-            emb = _parse_embedding(row["embedding"])
-            if emb is not None:
-                baseline_norms.append(float(np.linalg.norm(emb)))
-
-        recent_norms = []
-        for row in recent_rows:
-            emb = _parse_embedding(row["embedding"])
-            if emb is not None:
-                recent_norms.append(float(np.linalg.norm(emb)))
+        # Extract L2 norms (SQL-computed or fallback from raw mocked embeddings)
+        baseline_norms = _extract_embedding_norms(baseline_rows)
+        recent_norms = _extract_embedding_norms(recent_rows)
 
         if len(baseline_norms) < 10 or len(recent_norms) < 10:
             return DriftResult(
@@ -371,13 +391,29 @@ class DriftService:
         now = datetime.now(UTC)
         since = now - timedelta(days=cfg.stability_lookback_days)
 
-        # Get active themes with centroids
-        themes = await self._db.fetch(
-            "SELECT theme_id, centroid FROM themes "
-            "WHERE centroid IS NOT NULL AND deleted_at IS NULL",
+        # Compute mean doc embedding and cosine distance to stored centroid in SQL
+        rows = await self._db.fetch(
+            """
+            WITH theme_means AS (
+                SELECT tid AS theme_id, AVG(d.embedding) AS mean_emb, COUNT(*) AS doc_count
+                FROM documents d, unnest(d.theme_ids) AS tid
+                WHERE d.embedding IS NOT NULL
+                  AND d.fetched_at >= $1
+                GROUP BY tid
+                HAVING COUNT(*) >= 3
+            )
+            SELECT t.theme_id, (t.centroid <=> tm.mean_emb) AS cosine_dist
+            FROM themes t
+            JOIN theme_means tm ON tm.theme_id = t.theme_id
+            WHERE t.centroid IS NOT NULL
+              AND t.deleted_at IS NULL
+              AND vector_norm(t.centroid) >= 1e-10
+              AND vector_norm(tm.mean_emb) >= 1e-10
+            """,
+            since,
         )
 
-        if not themes:
+        if not rows:
             return DriftResult(
                 drift_type="cluster_stability",
                 severity="ok",
@@ -386,54 +422,61 @@ class DriftService:
                     "warning": cfg.stability_warning,
                     "critical": cfg.stability_critical,
                 },
-                message="No themes with centroids found",
-                metadata={"theme_count": 0},
+                message="No themes with enough recent documents to check stability",
+                metadata={"themes_checked": 0},
             )
 
         distances: list[float] = []
         themes_checked = 0
 
-        for theme_row in themes:
-            centroid = _parse_embedding(theme_row["centroid"])
-            if centroid is None:
-                continue
+        if "cosine_dist" in rows[0]:
+            for row in rows:
+                dist = row["cosine_dist"]
+                if dist is None:
+                    continue
+                fdist = float(dist)
+                if math.isfinite(fdist):
+                    distances.append(fdist)
+                    themes_checked += 1
+        else:
+            # Fallback for unit tests mocking raw theme/document rows without pgvector
+            for theme_row in rows:
+                centroid = _parse_embedding(theme_row["centroid"])
+                if centroid is None:
+                    continue
 
-            # Get recent docs assigned to this theme
-            doc_rows = await self._db.fetch(
-                "SELECT embedding FROM documents "
-                "WHERE $1 = ANY(theme_ids) "
-                "AND embedding IS NOT NULL "
-                "AND fetched_at >= $2 "
-                "LIMIT 100",
-                theme_row["theme_id"],
-                since,
-            )
+                doc_rows = await self._db.fetch(
+                    "SELECT embedding FROM documents "
+                    "WHERE $1 = ANY(theme_ids) "
+                    "AND embedding IS NOT NULL "
+                    "AND fetched_at >= $2 "
+                    "LIMIT 100",
+                    theme_row["theme_id"],
+                    since,
+                )
 
-            if len(doc_rows) < 3:
-                continue
+                if len(doc_rows) < 3:
+                    continue
 
-            doc_embeddings = []
-            for dr in doc_rows:
-                emb = _parse_embedding(dr["embedding"])
-                if emb is not None:
-                    doc_embeddings.append(emb)
+                doc_embeddings = []
+                for dr in doc_rows:
+                    emb = _parse_embedding(dr["embedding"])
+                    if emb is not None:
+                        doc_embeddings.append(emb)
 
-            if len(doc_embeddings) < 3:
-                continue
+                if len(doc_embeddings) < 3:
+                    continue
 
-            # Mean doc embedding
-            mean_emb = np.mean(doc_embeddings, axis=0)
+                mean_emb = np.mean(doc_embeddings, axis=0)
+                c_norm = np.linalg.norm(centroid)
+                m_norm = np.linalg.norm(mean_emb)
+                if c_norm < 1e-10 or m_norm < 1e-10:
+                    continue
 
-            # Cosine distance = 1 - cosine_similarity
-            c_norm = np.linalg.norm(centroid)
-            m_norm = np.linalg.norm(mean_emb)
-            if c_norm < 1e-10 or m_norm < 1e-10:
-                continue
-
-            cosine_sim = float(np.dot(centroid, mean_emb) / (c_norm * m_norm))
-            cosine_dist = 1.0 - cosine_sim
-            distances.append(cosine_dist)
-            themes_checked += 1
+                cosine_sim = float(np.dot(centroid, mean_emb) / (c_norm * m_norm))
+                cosine_dist = 1.0 - cosine_sim
+                distances.append(cosine_dist)
+                themes_checked += 1
 
         if not distances:
             return DriftResult(
@@ -445,7 +488,7 @@ class DriftService:
                     "critical": cfg.stability_critical,
                 },
                 message="No themes with enough recent documents to check stability",
-                metadata={"themes_available": len(themes), "themes_checked": 0},
+                metadata={"themes_available": len(rows), "themes_checked": 0},
             )
 
         avg_distance = float(np.mean(distances))

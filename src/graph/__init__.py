@@ -22,6 +22,8 @@ from src.graph.config import GraphConfig
 from src.graph.path_scoring import (
     ScoredEdge,
     ScoredPath,
+    ScoredPathIndex,
+    build_scored_index,
     score_edge,
     score_paths_from,
 )
@@ -64,6 +66,7 @@ __all__ = [
     "SEED_VERSION",
     "ScoredEdge",
     "ScoredPath",
+    "ScoredPathIndex",
     "SentimentPropagation",
     "StructuralPublicationResult",
     "StructuralRelation",
@@ -73,6 +76,7 @@ __all__ = [
     "VALID_RELATION_TYPES",
     "build_basket_payload",
     "build_path_explanation",
+    "build_scored_index",
     "build_structural_snapshot",
     "build_thematic_basket",
     "get_predicate_sign",

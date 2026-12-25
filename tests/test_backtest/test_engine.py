@@ -375,3 +375,123 @@ class TestSerialization:
         s = results.summary_dict()
         assert "daily_results" not in s
         assert s["hit_rate"] == 0.6
+
+
+class TestPreloadedBacktestParity:
+    """Verify bulk preloaded replay matches per-day PIT replay with zero look-ahead."""
+
+    @pytest.mark.asyncio
+    async def test_preloaded_replay_respects_pit_boundaries_and_null_description(
+        self,
+        mock_database,
+    ):
+        """Themes created mid-window or soft-deleted before a day are properly filtered."""
+        from src.backtest.config import BacktestConfig
+
+        theme_rows = [
+            {
+                "theme_id": "t_early",
+                "name": "GPU Demand",
+                "description": None,  # Null description must not break factor relevance
+                "top_keywords": ["gpu", "hbm"],
+                "top_tickers": ["NVDA"],
+                "top_entities": [],
+                "document_count": 40,
+                "lifecycle_stage": "accelerating",
+                "created_at": datetime(2025, 1, 1, tzinfo=UTC),
+                "updated_at": datetime(2025, 6, 1, tzinfo=UTC),
+                "metadata": '{"compellingness": 7.0}',
+                "deleted_at": datetime(2025, 6, 4, 0, 0, 0, tzinfo=UTC),  # Deleted before Jun 4
+            },
+            {
+                "theme_id": "t_late",
+                "name": "Memory Cycle",
+                "description": "DRAM supply",
+                "top_keywords": ["dram"],
+                "top_tickers": ["MU"],
+                "top_entities": [],
+                "document_count": 20,
+                "lifecycle_stage": "emerging",
+                "created_at": datetime(2025, 6, 4, 12, 0, 0, tzinfo=UTC),  # Born on Jun 4
+                "updated_at": datetime(2025, 6, 4, 12, 0, 0, tzinfo=UTC),
+                "metadata": '{"compellingness": 6.0}',
+                "deleted_at": None,
+            },
+        ]
+        metric_rows = [
+            {
+                "theme_id": "t_early",
+                "date": date(2025, 6, 2),
+                "document_count": 25,
+                "weighted_volume": 100.0,
+                "sentiment_score": 0.4,
+                "volume_zscore": 2.0,
+                "velocity": 0.2,
+                "acceleration": 0.1,
+                "avg_authority": 0.8,
+                "bullish_ratio": 0.7,
+            },
+            {
+                "theme_id": "t_late",
+                "date": date(2025, 6, 4),
+                "document_count": 15,
+                "weighted_volume": 80.0,
+                "sentiment_score": 0.3,
+                "volume_zscore": 1.5,
+                "velocity": 0.1,
+                "acceleration": 0.05,
+                "avg_authority": 0.7,
+                "bullish_ratio": 0.6,
+            },
+        ]
+        price_rows = [
+            {"ticker": "NVDA", "date": date(2025, 6, 2), "close": 100.0},
+            {"ticker": "NVDA", "date": date(2025, 6, 3), "close": 105.0},
+            {"ticker": "NVDA", "date": date(2025, 6, 4), "close": 110.0},
+            {"ticker": "MU", "date": date(2025, 6, 4), "close": 50.0},
+            {"ticker": "MU", "date": date(2025, 6, 5), "close": 55.0},
+        ]
+        # 4 preload fetches: themes, metrics, prices, active factor_series
+        mock_database.fetch = AsyncMock(side_effect=[theme_rows, metric_rows, price_rows, []])
+        mock_database.fetchrow = AsyncMock(
+            return_value={
+                "version_id": "mv_test123",
+                "embedding_model": "ProsusAI/finbert",
+                "clustering_config": "{}",
+                "config_snapshot": "{}",
+                "created_at": datetime(2025, 6, 1, tzinfo=UTC),
+                "description": "test",
+                "run_id": "run_test",
+                "model_version_id": "mv_test123",
+                "date_range_start": date(2025, 6, 2),
+                "date_range_end": date(2025, 6, 4),
+                "parameters": "{}",
+                "results": None,
+                "status": "running",
+                "completed_at": None,
+                "error_message": None,
+            }
+        )
+
+        engine = BacktestEngine(mock_database, config=BacktestConfig(price_cache_enabled=False))
+        res = await engine.run_backtest(
+            start_date=date(2025, 6, 2),
+            end_date=date(2025, 6, 4),
+            strategy="swing",
+            top_n=5,
+            horizon=1,
+        )
+
+        # Only 4 bulk fetch calls for the entire multi-day replay!
+        assert mock_database.fetch.call_count == 4
+        assert res.trading_days == 3
+
+        # Day 1 (Jun 2): only t_early active -> NVDA 1d return = (105-100)/100 = 0.05
+        assert res.daily_results[0].theme_count == 1
+        assert res.daily_results[0].top_n_tickers == ["NVDA"]
+        assert res.daily_results[0].top_n_avg_return == pytest.approx(0.05, abs=1e-6)
+
+        # Day 3 (Jun 4): t_early soft-deleted, t_late active -> MU 1d return = (55-50)/50 = 0.10
+        assert res.daily_results[2].theme_count == 1
+        assert res.daily_results[2].top_n_tickers == ["MU"]
+        assert res.daily_results[2].top_n_avg_return == pytest.approx(0.10, abs=1e-6)

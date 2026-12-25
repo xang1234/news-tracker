@@ -5,9 +5,12 @@ temporal queries that respect ingestion time (fetched_at) rather than
 publication time (timestamp), preventing look-ahead bias.
 """
 
+import json
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Protocol
+
+import numpy as np
 
 from src.filing.sec_delta_models import SECFilingDeltaEvent
 from src.filing.sec_delta_repository import SECFilingDeltaRepository
@@ -18,6 +21,10 @@ from src.themes.repository import ThemeRepository
 from src.themes.schemas import Theme, ThemeMetrics
 
 logger = logging.getLogger(__name__)
+
+# Shared placeholder centroid for bulk-loaded backtest themes that never
+# access the 768-dim embedding vector.
+_EMPTY_CENTROID = np.zeros(0, dtype=np.float32)
 
 
 class SecDeltaEventReader(Protocol):
@@ -109,6 +116,118 @@ class PointInTimeService:
             lifecycle_stages=lifecycle_stages,
             limit=limit,
         )
+
+    async def preload_themes_window(
+        self,
+        max_as_of: datetime,
+        lifecycle_stages: list[str] | None = None,
+    ) -> list[Theme]:
+        """Bulk-load all themes created on or before ``max_as_of`` without centroids.
+
+        Omits the 768-dim ``centroid`` column (unused by ranking/backtesting),
+        preserving ``ORDER BY updated_at DESC`` and temporal metadata
+        (``created_at``, ``deleted_at``) so callers can filter point-in-time
+        active themes in memory with zero look-ahead bias.
+        """
+        if lifecycle_stages:
+            sql = """
+                SELECT theme_id, name, description, top_keywords, top_tickers,
+                       top_entities, document_count, lifecycle_stage,
+                       created_at, updated_at, metadata, deleted_at
+                FROM themes
+                WHERE created_at <= $1
+                  AND lifecycle_stage = ANY($2)
+                ORDER BY updated_at DESC
+            """
+            rows = await self._db.fetch(sql, max_as_of, lifecycle_stages)
+        else:
+            sql = """
+                SELECT theme_id, name, description, top_keywords, top_tickers,
+                       top_entities, document_count, lifecycle_stage,
+                       created_at, updated_at, metadata, deleted_at
+                FROM themes
+                WHERE created_at <= $1
+                ORDER BY updated_at DESC
+            """
+            rows = await self._db.fetch(sql, max_as_of)
+
+        themes: list[Theme] = []
+        for row in rows:
+            top_entities = row["top_entities"]
+            if isinstance(top_entities, str):
+                top_entities = json.loads(top_entities)
+            elif top_entities is None:
+                top_entities = []
+
+            metadata = row["metadata"]
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            elif metadata is None:
+                metadata = {}
+            elif not isinstance(metadata, dict):
+                metadata = dict(metadata)
+
+            themes.append(
+                Theme(
+                    theme_id=row["theme_id"],
+                    name=row["name"],
+                    centroid=_EMPTY_CENTROID,
+                    top_keywords=list(row["top_keywords"] or []),
+                    top_tickers=list(row["top_tickers"] or []),
+                    lifecycle_stage=row["lifecycle_stage"],
+                    document_count=row["document_count"],
+                    created_at=row["created_at"],
+                    updated_at=row["updated_at"],
+                    description=row["description"],
+                    top_entities=top_entities,
+                    metadata=metadata,
+                    deleted_at=row["deleted_at"],
+                )
+            )
+        return themes
+
+    async def preload_metrics_window(
+        self,
+        start: date,
+        end: date,
+    ) -> dict[str, tuple[list[date], list[ThemeMetrics]]]:
+        """Bulk-load daily theme_metrics for [start, end] indexed for bisect lookups.
+
+        Returns:
+            Dict mapping theme_id -> (sorted_dates, aligned_metrics) ordered ASC.
+        """
+        sql = """
+            SELECT theme_id, date, document_count, weighted_volume,
+                   sentiment_score, volume_zscore, velocity,
+                   acceleration, avg_authority, bullish_ratio
+            FROM theme_metrics
+            WHERE date >= $1 AND date <= $2
+            ORDER BY theme_id, date ASC
+        """
+        rows = await self._db.fetch(sql, start, end)
+        dates_by_theme: dict[str, list[date]] = {}
+        objs_by_theme: dict[str, list[ThemeMetrics]] = {}
+        for row in rows:
+            tid = row["theme_id"]
+            dates_by_theme.setdefault(tid, []).append(row["date"])
+            objs_by_theme.setdefault(tid, []).append(
+                ThemeMetrics(
+                    theme_id=tid,
+                    date=row["date"],
+                    document_count=row["document_count"],
+                    weighted_volume=row["weighted_volume"],
+                    sentiment_score=row["sentiment_score"],
+                    volume_zscore=row["volume_zscore"],
+                    velocity=row["velocity"],
+                    acceleration=row["acceleration"],
+                    avg_authority=row["avg_authority"],
+                    bullish_ratio=row["bullish_ratio"],
+                )
+            )
+        return {
+            tid: (dates_by_theme[tid], objs_by_theme[tid])
+            for tid in dates_by_theme
+        }
 
     async def get_documents_as_of(
         self,

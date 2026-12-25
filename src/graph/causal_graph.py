@@ -90,6 +90,16 @@ class CausalGraph:
         """Remove an edge. Returns True if an edge was actually deleted."""
         return await self._repo.remove_edge(source, target, relation)
 
+    async def load_adjacency(
+        self,
+    ) -> dict[str, list[tuple[str, str, float]]]:
+        """Load the full causal graph adjacency list for batch traversals.
+
+        Returns:
+            Dict mapping source node_id to list of (target, relation, confidence).
+        """
+        return await self._repo.get_all_edges_adjacency()
+
     async def get_downstream_edges(
         self, node_id: str, max_depth: int = 3
     ) -> list[tuple[str, str, str, float, int]]:

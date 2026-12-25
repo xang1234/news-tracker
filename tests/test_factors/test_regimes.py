@@ -373,3 +373,26 @@ async def test_build_ranked_context_map_serializes_without_mutation() -> None:
 
     assert context_map["theme_rates"][0]["factor_id"] == "fred:DGS10"
     assert not hasattr(ranked, "factor_context")
+
+
+def test_extract_theme_factor_tags_handles_none_description_and_name() -> None:
+    """Theme with description=None or name=None must not raise TypeError."""
+    from src.factors.relevance import extract_theme_factor_tags
+
+    theme = type(
+        "ThemeWithNulls",
+        (),
+        {
+            "theme_id": "theme_null_desc",
+            "name": None,
+            "description": None,
+            "top_keywords": ["hbm", "gpu"],
+            "top_tickers": ["NVDA"],
+            "top_entities": [],
+            "metadata": {},
+        },
+    )()
+
+    tags = extract_theme_factor_tags(theme)
+    assert "semiconductors" in tags
+    assert "memory" in tags

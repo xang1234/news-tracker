@@ -101,6 +101,26 @@ class GraphRepository:
         )
         return _row_to_node(row)
 
+    async def ensure_nodes_batch(
+        self,
+        node_ids: list[str],
+        node_type: str = "ticker",
+    ) -> None:
+        """Ensure a batch of nodes exist without overwriting existing records."""
+        if not node_ids:
+            return
+        unique_ids = sorted(set(node_ids))
+        await self._db.execute(
+            """
+            INSERT INTO causal_nodes (node_id, node_type, name, metadata)
+            SELECT n, $2, n, '{}'::jsonb
+            FROM unnest($1::text[]) AS n
+            ON CONFLICT (node_id) DO NOTHING
+            """,
+            unique_ids,
+            node_type,
+        )
+
     async def get_node(self, node_id: str) -> CausalNode | None:
         """Get a node by ID, or None if not found."""
         row = await self._db.fetchrow(
@@ -301,6 +321,278 @@ class GraphRepository:
         )
         return True
 
+    async def list_legacy_edge_triples_batch(
+        self,
+        triples: list[tuple[str, str, str]],
+    ) -> set[tuple[str, str, str]]:
+        """Return the subset of (source, target, relation) triples with active legacy support."""
+        if not triples:
+            return set()
+        unique_triples = sorted(set(triples))
+        sources = [t[0] for t in unique_triples]
+        targets = [t[1] for t in unique_triples]
+        relations = [t[2] for t in unique_triples]
+        rows = await self._db.fetch(
+            """
+            SELECT DISTINCT ces.source, ces.target, ces.relation
+            FROM causal_edge_supports ces
+            JOIN unnest($1::text[], $2::text[], $3::text[]) AS v(source, target, relation)
+              ON ces.source = v.source
+             AND ces.target = v.target
+             AND ces.relation = v.relation
+            WHERE ces.active = TRUE
+              AND ces.origin_kind = 'legacy'
+            """,
+            sources,
+            targets,
+            relations,
+        )
+        return {(row["source"], row["target"], row["relation"]) for row in rows}
+
+    async def upsert_edge_supports_batch(
+        self,
+        supports: list[dict[str, Any]],
+    ) -> None:
+        """Bulk upsert edge support rows in a single unnest statement.
+
+        Deduplicates by (source, target, relation, support_key) keeping the
+        last occurrence so PostgreSQL ON CONFLICT DO UPDATE never hits a
+        cardinality violation within the same batch.
+        """
+        if not supports:
+            return
+
+        deduped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for item in supports:
+            key = (
+                item["source"],
+                item["target"],
+                item["relation"],
+                item["support_key"],
+            )
+            deduped[key] = item
+
+        ordered = list(deduped.values())
+        sources = [s["source"] for s in ordered]
+        targets = [s["target"] for s in ordered]
+        relations = [s["relation"] for s in ordered]
+        support_keys = [s["support_key"] for s in ordered]
+        origin_kinds = [s["origin_kind"] for s in ordered]
+        confidences = [float(s["confidence"]) for s in ordered]
+        doc_ids_json = [json.dumps(list(s.get("source_doc_ids") or [])) for s in ordered]
+        actives = [bool(s.get("active", True)) for s in ordered]
+        metadatas = [json.dumps(s.get("metadata") or {}) for s in ordered]
+
+        await self._db.execute(
+            """
+            INSERT INTO causal_edge_supports (
+                source, target, relation, support_key, origin_kind,
+                confidence, source_doc_ids, active, metadata
+            )
+            SELECT
+                v.source,
+                v.target,
+                v.relation,
+                v.support_key,
+                v.origin_kind,
+                v.confidence,
+                ARRAY(SELECT jsonb_array_elements_text(v.doc_ids)),
+                v.active,
+                v.metadata
+            FROM unnest(
+                $1::text[],
+                $2::text[],
+                $3::text[],
+                $4::text[],
+                $5::text[],
+                $6::real[],
+                $7::jsonb[],
+                $8::boolean[],
+                $9::jsonb[]
+            ) AS v(
+                source, target, relation, support_key, origin_kind,
+                confidence, doc_ids, active, metadata
+            )
+            ON CONFLICT (source, target, relation, support_key) DO UPDATE
+                SET origin_kind = EXCLUDED.origin_kind,
+                    confidence = EXCLUDED.confidence,
+                    source_doc_ids = EXCLUDED.source_doc_ids,
+                    active = EXCLUDED.active,
+                    metadata = EXCLUDED.metadata,
+                    updated_at = NOW()
+            """,
+            sources,
+            targets,
+            relations,
+            support_keys,
+            origin_kinds,
+            confidences,
+            doc_ids_json,
+            actives,
+            metadatas,
+        )
+
+    async def deactivate_edge_supports_batch(
+        self,
+        items: list[tuple[str, str, str, str]],
+    ) -> int:
+        """Bulk deactivate active support rows and return number updated."""
+        if not items:
+            return 0
+        unique_items = sorted(set(items))
+        sources = [i[0] for i in unique_items]
+        targets = [i[1] for i in unique_items]
+        relations = [i[2] for i in unique_items]
+        support_keys = [i[3] for i in unique_items]
+
+        count = await self._db.fetchval(
+            """
+            WITH targets(source, target, relation, support_key) AS (
+                SELECT DISTINCT s, t, r, k
+                FROM unnest($1::text[], $2::text[], $3::text[], $4::text[]) AS v(s, t, r, k)
+            ),
+            updated AS (
+                UPDATE causal_edge_supports ces
+                SET active = FALSE,
+                    updated_at = NOW()
+                FROM targets t
+                WHERE ces.source = t.source
+                  AND ces.target = t.target
+                  AND ces.relation = t.relation
+                  AND ces.support_key = t.support_key
+                  AND ces.active = TRUE
+                RETURNING 1
+            )
+            SELECT COUNT(*)::int FROM updated
+            """,
+            sources,
+            targets,
+            relations,
+            support_keys,
+        )
+        return int(count or 0)
+
+    async def refresh_edges_batch(
+        self,
+        triples: list[tuple[str, str, str]],
+    ) -> None:
+        """Set-based recomputation of causal_edges for all affected triples.
+
+        Matches ``refresh_edge()`` semantics exactly: aggregates active
+        supports into ``causal_edges`` (max confidence, sorted deduplicated
+        source_doc_ids, and structured metadata JSONB) and deletes edges
+        that have no remaining active supports.
+        """
+        if not triples:
+            return
+        unique_triples = sorted(set(triples))
+        sources = [t[0] for t in unique_triples]
+        targets = [t[1] for t in unique_triples]
+        relations = [t[2] for t in unique_triples]
+
+        await self._db.execute(
+            """
+            WITH affected(source, target, relation) AS (
+                SELECT DISTINCT s, t, r
+                FROM unnest($1::text[], $2::text[], $3::text[]) AS v(s, t, r)
+            ),
+            active_supports AS MATERIALIZED (
+                SELECT
+                    ces.source,
+                    ces.target,
+                    ces.relation,
+                    ces.support_key,
+                    ces.origin_kind,
+                    ces.active,
+                    ces.confidence,
+                    ces.source_doc_ids,
+                    ces.metadata
+                FROM causal_edge_supports ces
+                JOIN affected a
+                  ON a.source = ces.source
+                 AND a.target = ces.target
+                 AND a.relation = ces.relation
+                WHERE ces.active = TRUE
+            ),
+            agg_base AS (
+                SELECT
+                    source,
+                    target,
+                    relation,
+                    MAX(confidence) AS confidence,
+                    COUNT(*)::int AS support_count,
+                    array_agg(support_key ORDER BY support_key) AS support_keys,
+                    array_agg(DISTINCT origin_kind ORDER BY origin_kind) AS origin_kinds,
+                    jsonb_agg(
+                        jsonb_build_object(
+                            'support_key', support_key,
+                            'origin_kind', origin_kind,
+                            'active', active,
+                            'confidence', confidence,
+                            'source_doc_ids', to_jsonb(source_doc_ids),
+                            'metadata', metadata
+                        )
+                        ORDER BY support_key
+                    ) AS supports_json
+                FROM active_supports
+                GROUP BY source, target, relation
+            ),
+            agg_docs AS (
+                SELECT
+                    s.source,
+                    s.target,
+                    s.relation,
+                    array_agg(DISTINCT doc_id ORDER BY doc_id) AS source_doc_ids
+                FROM active_supports s,
+                     unnest(s.source_doc_ids) AS doc_id
+                WHERE doc_id IS NOT NULL AND doc_id <> ''
+                GROUP BY s.source, s.target, s.relation
+            ),
+            upserted AS (
+                INSERT INTO causal_edges (
+                    source, target, relation, confidence, source_doc_ids, metadata
+                )
+                SELECT
+                    b.source,
+                    b.target,
+                    b.relation,
+                    b.confidence,
+                    COALESCE(d.source_doc_ids, '{}'::text[]),
+                    jsonb_build_object(
+                        'support_count', b.support_count,
+                        'support_keys', to_jsonb(b.support_keys),
+                        'origin_kinds', to_jsonb(b.origin_kinds),
+                        'supports', b.supports_json
+                    )
+                FROM agg_base b
+                LEFT JOIN agg_docs d
+                  ON d.source = b.source
+                 AND d.target = b.target
+                 AND d.relation = b.relation
+                ON CONFLICT (source, target, relation) DO UPDATE
+                    SET confidence = EXCLUDED.confidence,
+                        source_doc_ids = EXCLUDED.source_doc_ids,
+                        metadata = EXCLUDED.metadata
+                RETURNING source, target, relation
+            )
+            DELETE FROM causal_edges ce
+            USING affected a
+            WHERE ce.source = a.source
+              AND ce.target = a.target
+              AND ce.relation = a.relation
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM agg_base b
+                  WHERE b.source = a.source
+                    AND b.target = a.target
+                    AND b.relation = a.relation
+              )
+            """,
+            sources,
+            targets,
+            relations,
+        )
+
     async def get_edge(self, source: str, target: str, relation: str) -> CausalEdge | None:
         """Get a specific edge, or None if not found."""
         row = await self._db.fetchrow(
@@ -318,38 +610,107 @@ class GraphRepository:
     # Graph traversal
     # ------------------------------------------------------------------
 
+    async def get_outgoing_edges_rows(
+        self,
+        sources: list[str],
+    ) -> list[Any]:
+        """Fetch outgoing edges for a frontier of source nodes in deterministic order.
+
+        Uses the ``idx_causal_edges_source`` index via ``source = ANY($1::text[])``
+        so callers can perform O(1) visited-set frontier BFS in Python without
+        O(|visited|) SQL array scans or exponential path enumeration.
+        """
+        if not sources:
+            return []
+        return await self._db.fetch(
+            """
+            SELECT source, target, relation, confidence
+            FROM causal_edges
+            WHERE source = ANY($1::text[])
+            ORDER BY source, target, relation
+            """,
+            sources,
+        )
+
+    async def get_all_edges_adjacency(
+        self,
+    ) -> dict[str, list[tuple[str, str, float]]]:
+        """Load the full causal graph adjacency list in deterministic order.
+
+        Useful for batch callers running multiple traversals or sentiment
+        propagations against the same graph snapshot without repeated DB queries.
+
+        Returns:
+            Dict mapping source node_id to list of (target, relation, confidence).
+        """
+        rows = await self._db.fetch(
+            """
+            SELECT source, target, relation, confidence
+            FROM causal_edges
+            ORDER BY source, target, relation
+            """
+        )
+        adjacency: dict[str, list[tuple[str, str, float]]] = {}
+        for row in rows:
+            adjacency.setdefault(row["source"], []).append(
+                (row["target"], row["relation"], float(row["confidence"]))
+            )
+        return adjacency
+
     async def get_downstream_edges(
         self, node_id: str, max_depth: int = 2
     ) -> list[tuple[str, str, str, float, int]]:
         """Get all edges reachable by following outgoing edges with full edge info.
 
-        Returns edges grouped by depth for level-by-level propagation.
-        Uses a recursive CTE with cycle detection via path tracking.
+        Uses level-by-level frontier BFS inside a recursive CTE so each
+        reachable node is expanded at most once (O(V + E) instead of
+        exponential O(d^depth) path enumeration).
 
         Returns:
             List of (source, target, relation, confidence, depth) tuples,
-            ordered by depth.
+            ordered deterministically by depth, source, target, relation.
         """
+        if max_depth <= 0:
+            return []
+
         rows = await self._db.fetch(
             """
-            WITH RECURSIVE downstream AS (
-                SELECT source, target, relation, confidence, 1 AS depth,
-                       ARRAY[source, target] AS path
-                FROM causal_edges
-                WHERE source = $1
+            WITH RECURSIVE bfs(depth, frontier, visited) AS (
+                SELECT
+                    0 AS depth,
+                    ARRAY[$1::text] AS frontier,
+                    ARRAY[$1::text] AS visited
 
                 UNION ALL
 
-                SELECT e.source, e.target, e.relation, e.confidence, d.depth + 1,
-                       d.path || e.target
-                FROM causal_edges e
-                JOIN downstream d ON e.source = d.target
-                WHERE d.depth < $2
-                  AND NOT e.target = ANY(d.path)
+                SELECT
+                    b.depth + 1,
+                    nl.next_frontier,
+                    b.visited || nl.next_frontier
+                FROM bfs b
+                CROSS JOIN LATERAL (
+                    SELECT COALESCE(ARRAY_AGG(DISTINCT e.target), ARRAY[]::text[]) AS next_frontier
+                    FROM causal_edges e
+                    WHERE e.source = ANY(b.frontier)
+                      AND NOT (e.target = ANY(b.visited))
+                ) AS nl
+                WHERE b.depth < $2 - 1
+                  AND cardinality(b.frontier) > 0
+                  AND cardinality(nl.next_frontier) > 0
             )
-            SELECT source, target, relation, confidence, depth
-            FROM downstream
-            ORDER BY depth
+            SELECT
+                e.source,
+                e.target,
+                e.relation,
+                e.confidence,
+                (b.depth + 1) AS depth
+            FROM bfs b
+            JOIN causal_edges e
+              ON e.source = ANY(b.frontier)
+            WHERE b.depth < $2
+              AND cardinality(b.frontier) > 0
+              AND NOT (e.target = ANY(b.visited))
+            ORDER BY depth, e.source, e.target, e.relation
             """,
             node_id,
             max_depth,
@@ -362,28 +723,43 @@ class GraphRepository:
     async def get_downstream(self, node_id: str, max_depth: int = 2) -> list[tuple[str, int]]:
         """Get all nodes reachable by following outgoing edges.
 
-        Uses a recursive CTE with cycle detection via path tracking.
+        Uses level-by-level frontier BFS to avoid exponential path blowup.
 
         Returns:
-            List of (node_id, depth) tuples, ordered by depth then ID.
+            List of (node_id, depth) tuples, ordered by node_id then depth.
         """
+        if max_depth <= 0:
+            return []
+
         rows = await self._db.fetch(
             """
-            WITH RECURSIVE downstream AS (
-                SELECT target AS node_id, 1 AS depth, ARRAY[source, target] AS path
-                FROM causal_edges
-                WHERE source = $1
+            WITH RECURSIVE bfs(depth, frontier, visited) AS (
+                SELECT
+                    0 AS depth,
+                    ARRAY[$1::text] AS frontier,
+                    ARRAY[$1::text] AS visited
 
                 UNION ALL
 
-                SELECT e.target, d.depth + 1, d.path || e.target
-                FROM causal_edges e
-                JOIN downstream d ON e.source = d.node_id
-                WHERE d.depth < $2
-                  AND NOT e.target = ANY(d.path)
+                SELECT
+                    b.depth + 1,
+                    nl.next_frontier,
+                    b.visited || nl.next_frontier
+                FROM bfs b
+                CROSS JOIN LATERAL (
+                    SELECT COALESCE(ARRAY_AGG(DISTINCT e.target), ARRAY[]::text[]) AS next_frontier
+                    FROM causal_edges e
+                    WHERE e.source = ANY(b.frontier)
+                      AND NOT (e.target = ANY(b.visited))
+                ) AS nl
+                WHERE b.depth < $2
+                  AND cardinality(b.frontier) > 0
+                  AND cardinality(nl.next_frontier) > 0
             )
-            SELECT DISTINCT ON (node_id) node_id, depth
-            FROM downstream
+            SELECT node_id, depth
+            FROM bfs,
+                 unnest(bfs.frontier) AS node_id
+            WHERE bfs.depth > 0
             ORDER BY node_id, depth
             """,
             node_id,
@@ -394,28 +770,44 @@ class GraphRepository:
     async def get_upstream(self, node_id: str, max_depth: int = 2) -> list[tuple[str, int]]:
         """Get all nodes that can reach this node via outgoing edges.
 
-        Follows edges in reverse direction (target→source).
+        Follows edges in reverse direction (target→source) using
+        level-by-level frontier BFS to avoid exponential path blowup.
 
         Returns:
-            List of (node_id, depth) tuples, ordered by depth then ID.
+            List of (node_id, depth) tuples, ordered by node_id then depth.
         """
+        if max_depth <= 0:
+            return []
+
         rows = await self._db.fetch(
             """
-            WITH RECURSIVE upstream AS (
-                SELECT source AS node_id, 1 AS depth, ARRAY[target, source] AS path
-                FROM causal_edges
-                WHERE target = $1
+            WITH RECURSIVE bfs(depth, frontier, visited) AS (
+                SELECT
+                    0 AS depth,
+                    ARRAY[$1::text] AS frontier,
+                    ARRAY[$1::text] AS visited
 
                 UNION ALL
 
-                SELECT e.source, u.depth + 1, u.path || e.source
-                FROM causal_edges e
-                JOIN upstream u ON e.target = u.node_id
-                WHERE u.depth < $2
-                  AND NOT e.source = ANY(u.path)
+                SELECT
+                    b.depth + 1,
+                    nl.next_frontier,
+                    b.visited || nl.next_frontier
+                FROM bfs b
+                CROSS JOIN LATERAL (
+                    SELECT COALESCE(ARRAY_AGG(DISTINCT e.source), ARRAY[]::text[]) AS next_frontier
+                    FROM causal_edges e
+                    WHERE e.target = ANY(b.frontier)
+                      AND NOT (e.source = ANY(b.visited))
+                ) AS nl
+                WHERE b.depth < $2
+                  AND cardinality(b.frontier) > 0
+                  AND cardinality(nl.next_frontier) > 0
             )
-            SELECT DISTINCT ON (node_id) node_id, depth
-            FROM upstream
+            SELECT node_id, depth
+            FROM bfs,
+                 unnest(bfs.frontier) AS node_id
+            WHERE bfs.depth > 0
             ORDER BY node_id, depth
             """,
             node_id,

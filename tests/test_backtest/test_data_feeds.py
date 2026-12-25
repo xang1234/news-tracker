@@ -245,3 +245,116 @@ class TestYfinanceDownload:
             )
 
         assert result == []
+
+
+class TestWeekendHolidayCacheAndPreload:
+    """Verify weekend/holiday cache-hit fix, bulk unnest upsert, and preload parity."""
+
+    @pytest.mark.asyncio
+    async def test_weekends_and_interior_holidays_do_not_trigger_yfinance(
+        self,
+        mock_database: AsyncMock,
+    ) -> None:
+        """Full weekday cache minus a 1-day holiday (July 4) hits cache 100%."""
+        # Mon 2025-06-30 through Fri 2025-07-11 (2 weekends + July 4 Fri holiday)
+        holiday = date(2025, 7, 4)
+        rows = []
+        cur = date(2025, 6, 30)
+        while cur <= date(2025, 7, 11):
+            if cur.weekday() < 5 and cur != holiday:
+                rows.append(_make_ohlcv("NVDA", cur, close=120.0))
+            cur += timedelta(days=1)
+
+        mock_database.fetch.return_value = rows
+        feed = PriceDataFeed(mock_database, config=BacktestConfig(price_cache_enabled=True))
+
+        with patch.object(PriceDataFeed, "_yfinance_download") as mock_yf:
+            result = await feed.get_ohlcv("NVDA", date(2025, 6, 30), date(2025, 7, 11))
+
+        mock_yf.assert_not_called()
+        assert len(result) == len(rows)
+
+    @pytest.mark.asyncio
+    async def test_consecutive_missing_weekdays_still_fetch_and_unnest_upsert(
+        self,
+        mock_database: AsyncMock,
+    ) -> None:
+        """Missing trailing weekdays still trigger yfinance and bulk unnest upsert."""
+        # Mon-Tue cached, Wed-Fri missing
+        cached = [
+            _make_ohlcv("NVDA", date(2025, 6, 2), close=100.0),
+            _make_ohlcv("NVDA", date(2025, 6, 3), close=101.0),
+        ]
+        fetched = [
+            _make_ohlcv("NVDA", date(2025, 6, 4), close=102.0),
+            _make_ohlcv("NVDA", date(2025, 6, 5), close=103.0),
+            _make_ohlcv("NVDA", date(2025, 6, 6), close=104.0),
+        ]
+        mock_database.fetch.return_value = cached
+        feed = PriceDataFeed(mock_database, config=BacktestConfig(price_cache_enabled=True))
+
+        with patch.object(PriceDataFeed, "_yfinance_download", return_value=fetched) as mock_yf:
+            result = await feed.get_ohlcv("NVDA", date(2025, 6, 2), date(2025, 6, 6))
+
+        mock_yf.assert_called_once_with("NVDA", date(2025, 6, 4), date(2025, 6, 6))
+        # Single bulk unnest upsert for all 3 fetched rows
+        assert mock_database.execute.call_count == 1
+        sql = mock_database.execute.call_args[0][0]
+        assert "FROM unnest(" in sql
+        assert len(result) == 5
+
+    @pytest.mark.asyncio
+    async def test_preloaded_forward_returns_exact_parity(
+        self,
+        mock_database: AsyncMock,
+    ) -> None:
+        """get_forward_returns_from_preloaded matches get_forward_returns exactly."""
+        rows = []
+        cur = date(2025, 6, 2)
+        price = 100.0
+        for _ in range(30):
+            if cur.weekday() < 5:
+                rows.append(_make_ohlcv("NVDA", cur, close=price))
+                price *= 1.01
+            cur += timedelta(days=1)
+
+        mock_database.fetch.return_value = rows
+        cfg = BacktestConfig(price_cache_enabled=False)
+        feed = PriceDataFeed(mock_database, config=cfg)
+
+        direct = await feed.get_forward_returns(["NVDA"], date(2025, 6, 2), horizons=[1, 5, 10])
+        preloaded = await feed.preload_prices_window(date(2025, 6, 2), date(2025, 7, 15))
+        fast = await feed.get_forward_returns_from_preloaded(
+            preloaded, ["NVDA"], date(2025, 6, 2), horizons=[1, 5, 10]
+        )
+
+        for h in (1, 5, 10):
+            assert fast["NVDA"][h] == pytest.approx(direct["NVDA"][h], abs=1e-12)
+
+    @pytest.mark.asyncio
+    async def test_preloaded_forward_returns_zero_yfinance_on_boundary_holidays(
+        self,
+        mock_database: AsyncMock,
+    ) -> None:
+        """Querying as_of on a holiday (e.g. July 4) inside a preloaded window hits cache 100%."""
+        holiday = date(2025, 7, 4)
+        rows = []
+        cur = date(2025, 6, 20)
+        price = 100.0
+        while cur <= date(2025, 8, 25):
+            if cur.weekday() < 5 and cur != holiday:
+                rows.append(_make_ohlcv("NVDA", cur, close=price))
+                price += 1.0
+            cur += timedelta(days=1)
+
+        mock_database.fetch.return_value = rows
+        feed = PriceDataFeed(mock_database, config=BacktestConfig(price_cache_enabled=True))
+        preloaded = await feed.preload_prices_window(date(2025, 6, 20), date(2025, 8, 25))
+
+        with patch.object(PriceDataFeed, "_yfinance_download") as mock_yf:
+            rets = await feed.get_forward_returns_from_preloaded(
+                preloaded, ["NVDA"], holiday, horizons=[1, 5, 10, 20]
+            )
+
+        mock_yf.assert_not_called()
+        assert rets["NVDA"][5] is not None

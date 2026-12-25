@@ -402,3 +402,66 @@ class TestDriftReport:
         assert "theme_fragmentation" in VALID_DRIFT_TYPES
         assert "sentiment_calibration" in VALID_DRIFT_TYPES
         assert "cluster_stability" in VALID_DRIFT_TYPES
+
+
+class TestPgvectorSQLPushdown:
+    """Verify native pgvector SQL pushdown paths match Python computation exactly."""
+
+    @pytest.mark.asyncio
+    async def test_embedding_drift_sql_norm_pushdown_parity(self, service, mock_db, config):
+        """SQL vector_norm rows produce identical KL divergence to raw embedding rows."""
+        config.embedding_num_bins = 20
+        rng = np.random.default_rng(7)
+        base_embs = rng.normal(0.0, 1.0, size=(100, 32)).astype(np.float32)
+        rec_embs = rng.normal(0.0, 1.0, size=(100, 32)).astype(np.float32)
+
+        # Path 1: raw embeddings (Python fallback)
+        mock_db.fetch = AsyncMock(
+            side_effect=[
+                [{"embedding": e.tolist()} for e in base_embs],
+                [{"embedding": e.tolist()} for e in rec_embs],
+            ]
+        )
+        res_py = await service.check_embedding_drift()
+
+        # Path 2: SQL vector_norm rows
+        mock_db.fetch = AsyncMock(
+            side_effect=[
+                [{"norm": float(np.linalg.norm(e))} for e in base_embs],
+                [{"norm": float(np.linalg.norm(e))} for e in rec_embs],
+            ]
+        )
+        res_sql = await service.check_embedding_drift()
+
+        assert res_sql.value == pytest.approx(res_py.value, abs=1e-6)
+        assert res_sql.severity == res_py.severity
+        assert res_sql.metadata == res_py.metadata
+        # Confirm SQL uses vector_norm and avoids ORDER BY RANDOM()
+        sql_sent = mock_db.fetch.call_args_list[0].args[0]
+        assert "vector_norm(embedding)" in sql_sent
+        assert "ORDER BY RANDOM()" not in sql_sent
+
+    @pytest.mark.asyncio
+    async def test_cluster_stability_sql_cosine_dist_pushdown_and_nan_filter(
+        self, service, mock_db
+    ):
+        """SQL cosine_dist rows execute in a single query and ignore NaN/None."""
+        mock_db.fetch = AsyncMock(
+            return_value=[
+                {"theme_id": "t1", "cosine_dist": 0.02},
+                {"theme_id": "t2", "cosine_dist": 0.06},
+                {"theme_id": "t3", "cosine_dist": float("nan")},
+                {"theme_id": "t4", "cosine_dist": None},
+            ]
+        )
+
+        result = await service.check_cluster_stability()
+
+        assert mock_db.fetch.call_count == 1
+        sql_sent = mock_db.fetch.call_args.args[0]
+        assert "AVG(d.embedding)" in sql_sent
+        assert "<=>" in sql_sent
+        assert result.value == pytest.approx(0.04, abs=1e-6)
+        assert result.metadata["themes_checked"] == 2
+        assert result.metadata["min_distance"] == pytest.approx(0.02, abs=1e-6)
+        assert result.metadata["max_distance"] == pytest.approx(0.06, abs=1e-6)
