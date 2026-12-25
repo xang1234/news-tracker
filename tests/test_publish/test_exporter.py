@@ -457,3 +457,51 @@ class TestContractParity:
         bundle_ids = [o["object_id"] for o in bundle_objects]
         assert bundle_ids == sorted(bundle_ids)
         assert len(bundle_objects) == 5
+
+    async def test_export_checksum_and_size_match_joined_bytes(
+        self, service: PublishService, exporter: BundleExporter
+    ) -> None:
+        """Line-by-line hashing gives main's sha256/size of the joined UTF-8 bundle."""
+        import hashlib
+
+        run_id, m = await _make_manifest(service)
+        for i in range(25):
+            obj = await service.add_object(
+                m.manifest_id,
+                object_type="claim",
+                lane=LANE_NARRATIVE,
+                run_id=run_id,
+                payload={"index": i, "unicode": "TSMC CoWoS-L \u2014 HBM3E \u2713"},
+            )
+            await service.transition_object(obj.object_id, "published")
+        await service.seal_manifest(m.manifest_id)
+
+        bundle, lines = await exporter.export_manifest(m.manifest_id)
+
+        expected = "\n".join(lines).encode("utf-8")
+        assert bundle.checksum == f"sha256:{hashlib.sha256(expected).hexdigest()}"
+        assert bundle.size_bytes == len(expected)
+        assert verify_bundle_checksum(lines, bundle.checksum)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        [],
+        [""],
+        ["only"],
+        ["a", "", "b"],
+        ["caf\u00e9 \u2211", "\u53f0\u7063 fab", "\U0001f680 emoji"],  # 2-, 3- and 4-byte UTF-8
+    ],
+)
+def test_checksum_and_size_match_joined_bytes(lines: list[str]) -> None:
+    import hashlib
+
+    from src.publish.exporter import _checksum_and_size
+
+    expected = "\n".join(lines).encode("utf-8")
+    assert _checksum_and_size(lines) == (
+        f"sha256:{hashlib.sha256(expected).hexdigest()}",
+        len(expected),
+    )
+    assert compute_bundle_checksum(lines) == f"sha256:{hashlib.sha256(expected).hexdigest()}"
