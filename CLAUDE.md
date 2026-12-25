@@ -170,7 +170,7 @@ class Config: ...  # ❌ Never use this
 - **EMA Centroid Update**: `(1 - lr) * old + lr * new` adapts themes with O(1) cost
 - **Three-Tier Assignment**: Strong (centroid update) / Weak (assign only) / New candidate
 - **Batch Cosine Similarity**: `emb_norm @ centroid_norm.T` — numpy matrix multiply, no Python loops
-- **Dual-Path Clustering**: Real-time (pgvector HNSW per-doc) vs Batch (numpy per-day)
+- **Dual-Path Clustering**: Real-time (per batch: one query for each doc's HNSW top-8 themes, exact cosine re-rank with in-batch EMA folded in, then one `UPDATE themes SET centroid = centroid * decay + delta` relative to the row's current value so concurrent workers compose) vs Batch (numpy per-day)
 - **Stateless Services**: LifecycleClassifier, VolumeMetricsService, trigger functions — no instance state, trivially testable
 - **Phase-Resilient Errors**: Each daily clustering phase has independent try/except
 - **Content-Hash Caching**: `emb:{model}:{sha256}` keys for embedding and sentiment cache
