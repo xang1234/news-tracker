@@ -13,8 +13,7 @@ Features:
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, cast
 
 import structlog
@@ -27,15 +26,12 @@ from src.ingestion.mock_adapter import create_mock_adapters
 from src.ingestion.news_adapter import NewsAdapter
 from src.ingestion.queue import DocumentQueue
 from src.ingestion.reddit_adapter import RedditAdapter
-from src.ingestion.schemas import NormalizedDocument, Platform
+from src.ingestion.schemas import Platform
 from src.ingestion.substack_adapter import SubstackAdapter
 from src.ingestion.twitter_adapter import TwitterAdapter
 from src.observability.metrics import get_metrics
 
 logger = structlog.get_logger(__name__)
-
-# Documents per Redis pipeline round trip when publishing to the queue.
-_PUBLISH_BATCH_SIZE = 100
 
 
 class IngestionConfigurationError(RuntimeError):
@@ -290,10 +286,9 @@ class IngestionService:
 
                 # Fetch documents
                 doc_count = 0
-                async with self._batched_publish() as publish:
-                    async for doc in adapter.fetch():
-                        await publish(doc)
-                        doc_count += 1
+                async for doc in adapter.fetch():
+                    await self._queue.publish(doc)
+                    doc_count += 1
 
                 # Record metrics
                 elapsed = time.monotonic() - start_time
@@ -325,30 +320,6 @@ class IngestionService:
             await asyncio.sleep(self._resolve_adapter_poll_interval(adapter))
 
         logger.info("Adapter stopped", platform=platform.value)
-
-    @asynccontextmanager
-    async def _batched_publish(
-        self,
-    ) -> AsyncIterator[Callable[[NormalizedDocument], Awaitable[None]]]:
-        """Publish documents in pipelined batches instead of one round trip each.
-
-        Flushes on exit, including when the adapter raises, so every document
-        handed over is published, as with per-document publishing.
-        """
-        batch: list[NormalizedDocument] = []
-
-        async def publish(doc: NormalizedDocument) -> None:
-            batch.append(doc)
-            if len(batch) >= _PUBLISH_BATCH_SIZE:
-                full = batch[:]
-                batch.clear()
-                await self._queue.publish_batch(full)
-
-        try:
-            yield publish
-        finally:
-            if batch:
-                await self._queue.publish_batch(batch)
 
     def _resolve_adapter_poll_interval(self, adapter: BaseAdapter) -> float:
         """
@@ -393,10 +364,9 @@ class IngestionService:
             for platform, adapter in self._adapters.items():
                 count = 0
                 try:
-                    async with self._batched_publish() as publish:
-                        async for doc in adapter.fetch():
-                            await publish(doc)
-                            count += 1
+                    async for doc in adapter.fetch():
+                        await self._queue.publish(doc)
+                        count += 1
                 except Exception as e:
                     logger.error(
                         "Adapter error in run_once",
