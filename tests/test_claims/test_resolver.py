@@ -297,6 +297,23 @@ class TestEntityResolverCache:
         await resolver.resolve("NVDA")
         assert len(calls) == 2 * queries
 
+    async def test_alias_edit_is_seen_within_the_default_ttl(
+        self, repo: _MockConceptRepo, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Staleness bound: an alias added after a cached miss resolves within 5s."""
+        import src.claims.resolver as resolver_module
+
+        now = [1000.0]
+        monkeypatch.setattr(resolver_module.time, "monotonic", lambda: now[0])
+        resolver = EntityResolver(repo)
+        assert not (await resolver.resolve("Team Green")).resolved
+
+        repo.aliases["team green"] = repo.aliases["nvidia"]
+        now[0] += 4.9
+        assert not (await resolver.resolve("Team Green")).resolved  # still cached
+        now[0] += 0.2
+        assert (await resolver.resolve("Team Green")).concept_id == "concept_issuer_nvda"
+
     async def test_cache_is_bounded(self, repo: _MockConceptRepo) -> None:
         resolver = EntityResolver(repo, cache_max_size=2)
         for mention in ("NVDA", "TSMC", "HBM"):

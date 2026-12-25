@@ -90,7 +90,7 @@ class EntityResolver:
         fuzzy_threshold: float = 0.4,
         fuzzy_limit: int = 5,
         fallback_gate: FallbackGate | None = None,
-        cache_ttl_seconds: float = 300.0,
+        cache_ttl_seconds: float = 5.0,
         cache_max_size: int = 4096,
     ) -> None:
         self._repo = concept_repo
@@ -98,8 +98,10 @@ class EntityResolver:
         self._fuzzy_limit = fuzzy_limit
         self._fallback_gate = fallback_gate
         # Tiers 1-3 outcome per (mention, concept_type): a hot entity is
-        # resolved once per TTL, not once per claim. Concept or alias edits
-        # show up after at most cache_ttl_seconds.
+        # resolved once per TTL, not once per claim. Concept and alias edits
+        # come from other processes (API, CLI), so they can't invalidate this
+        # cache; they show up after at most cache_ttl_seconds. 5s keeps the
+        # whole hot-entity win (a batch's claims share one resolve).
         self._cache_ttl_seconds = cache_ttl_seconds
         self._cache_max_size = cache_max_size
         self._cache: dict[tuple[str, str | None], tuple[float, ResolverResult]] = {}
