@@ -3,7 +3,7 @@ import { Layers, TrendingUp, FileText, ChevronLeft, ChevronRight } from 'lucide-
 import { Header } from '@/components/layout/Header';
 import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
 import { ThemeCard, ThemeCardSkeleton } from '@/components/domain/ThemeCard';
-import { VirtualList } from '@/components/ui/VirtualList';
+import { OffscreenList } from '@/components/ui/OffscreenList';
 import {
   ThemeFilters,
   DEFAULT_THEME_FILTERS,
@@ -199,7 +199,7 @@ export default function Themes() {
 
           {activeQuery.data && items.length > 0 && (
             viewMode === 'all' ? (
-              <VirtualList
+              <OffscreenList
                 items={allThemes.data!.themes}
                 estimateSize={152}
                 gap={12}
@@ -207,7 +207,7 @@ export default function Themes() {
                 renderItem={renderThemeCard}
               />
             ) : (
-              <VirtualList
+              <OffscreenList
                 items={rankedThemes.data!.themes}
                 estimateSize={152}
                 gap={12}

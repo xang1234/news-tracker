@@ -1,9 +1,9 @@
-import { useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import { Bell, AlertTriangle, CheckCircle, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
 import { AlertCard, AlertCardSkeleton } from '@/components/domain/AlertCard';
-import { VirtualList } from '@/components/ui/VirtualList';
+import { OffscreenList } from '@/components/ui/OffscreenList';
 import {
   AlertFilters,
 } from '@/components/domain/AlertFilters';
@@ -23,6 +23,34 @@ function getAlertKey(alert: AlertItem) {
   return alert.alert_id;
 }
 
+type AcknowledgeAlert = (alertId: string) => Promise<unknown>;
+
+/**
+ * Owns its own in-flight flag, so acknowledging one alert re-renders one row,
+ * and every request clears its own flag (a per-call `mutate` callback only
+ * fires for the latest call).
+ */
+const AlertRow = memo(function AlertRow({
+  alert,
+  acknowledge,
+}: {
+  alert: AlertItem;
+  acknowledge: AcknowledgeAlert;
+}) {
+  const [isAcknowledging, setIsAcknowledging] = useState(false);
+  const handleAcknowledge = useCallback(
+    (alertId: string) => {
+      setIsAcknowledging(true);
+      const done = () => setIsAcknowledging(false);
+      acknowledge(alertId).then(done, done);
+    },
+    [acknowledge],
+  );
+  return (
+    <AlertCard alert={alert} onAcknowledge={handleAcknowledge} isAcknowledging={isAcknowledging} />
+  );
+});
+
 function buildApiFilters(f: AlertFilterValues, offset: number): ApiAlertFilters {
   return {
     severity: f.severity || undefined,
@@ -41,30 +69,7 @@ export default function Alerts() {
 
   const apiFilters = useMemo(() => buildApiFilters(filters, offset), [filters, offset]);
   const { data, isLoading, isError, error } = useAlerts(apiFilters);
-  const { mutate: acknowledgeAlert } = useAcknowledgeAlert();
-  const [acknowledgingIds, setAcknowledgingIds] = useState<ReadonlySet<string>>(() => new Set());
-
-  const handleAcknowledge = useCallback(
-    (alertId: string) => {
-      setAcknowledgingIds((prev) => {
-        if (prev.has(alertId)) return prev;
-        const next = new Set(prev);
-        next.add(alertId);
-        return next;
-      });
-      acknowledgeAlert(alertId, {
-        onSettled: () => {
-          setAcknowledgingIds((prev) => {
-            if (!prev.has(alertId)) return prev;
-            const next = new Set(prev);
-            next.delete(alertId);
-            return next;
-          });
-        },
-      });
-    },
-    [acknowledgeAlert],
-  );
+  const { mutateAsync: acknowledgeAlert } = useAcknowledgeAlert();
 
   function handleFilterChange(next: AlertFilterValues) {
     setFilters(next);
@@ -93,14 +98,8 @@ export default function Alerts() {
   }, [data?.alerts]);
 
   const renderAlert = useCallback(
-    (alert: AlertItem) => (
-      <AlertCard
-        alert={alert}
-        onAcknowledge={handleAcknowledge}
-        isAcknowledging={acknowledgingIds.has(alert.alert_id)}
-      />
-    ),
-    [handleAcknowledge, acknowledgingIds],
+    (alert: AlertItem) => <AlertRow alert={alert} acknowledge={acknowledgeAlert} />,
+    [acknowledgeAlert],
   );
 
   const activeFilterCount = [
@@ -194,7 +193,7 @@ export default function Alerts() {
           )}
 
           {data && data.alerts.length > 0 && (
-            <VirtualList
+            <OffscreenList
               items={data.alerts}
               estimateSize={180}
               gap={12}

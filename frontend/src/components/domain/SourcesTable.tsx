@@ -3,7 +3,6 @@ import { Pencil, Trash2 } from 'lucide-react';
 import { humanize, timeAgo } from '@/lib/formatters';
 import { cn } from '@/lib/utils';
 import { SOURCE_PLATFORMS } from '@/lib/constants';
-import { VirtualTable } from '@/components/ui/VirtualList';
 
 interface RssHealthRow {
   status: string;
@@ -200,17 +199,12 @@ export const SourcesTable = memo(function SourcesTable({
   );
 
   return (
-    <VirtualTable
-      items={sources}
-      colSpan={COLUMNS.length}
-      estimateRowHeight={56}
-      getItemKey={getSourceKey}
-      renderRow={renderRow}
-      header={TABLE_HEADER}
-      emptyRow={EMPTY_ROW}
-      tableClassName="w-full text-sm"
-      wrapperClassName="overflow-x-auto rounded-lg border border-border"
-    />
+    <div className="overflow-x-auto rounded-lg border border-border">
+      <table className="w-full text-sm">
+        {TABLE_HEADER}
+        <tbody>{sources.length === 0 ? EMPTY_ROW : sources.map(renderRow)}</tbody>
+      </table>
+    </div>
   );
 });
 

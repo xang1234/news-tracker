@@ -3,7 +3,7 @@ import { FileText, Database, Cpu, BarChart3, Clock, ChevronLeft, ChevronRight } 
 import { Header } from '@/components/layout/Header';
 import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
 import { DocumentCard, DocumentCardSkeleton } from '@/components/domain/DocumentCard';
-import { VirtualList } from '@/components/ui/VirtualList';
+import { OffscreenList } from '@/components/ui/OffscreenList';
 import {
   DocumentFilters,
   DEFAULT_DOCUMENT_FILTERS,
@@ -215,7 +215,7 @@ export default function Documents() {
 
           {/* Document list */}
           {data && data.documents.length > 0 && (
-            <VirtualList
+            <OffscreenList
               items={data.documents}
               estimateSize={132}
               gap={12}

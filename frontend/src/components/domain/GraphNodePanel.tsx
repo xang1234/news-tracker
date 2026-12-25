@@ -2,7 +2,7 @@ import { memo, useCallback, useMemo } from 'react';
 import { Network, Tag } from 'lucide-react';
 import { NODE_TYPE_COLORS, RELATION_COLORS } from '@/lib/constants';
 import type { GraphNodeItem, GraphEdgeItem } from '@/api/hooks/useGraph';
-import { VirtualList } from '@/components/ui/VirtualList';
+import { OffscreenList } from '@/components/ui/OffscreenList';
 
 interface GraphNodePanelProps {
   node: GraphNodeItem;
@@ -135,11 +135,10 @@ export const GraphNodePanel = memo(function GraphNodePanel({
           <div className="mb-2 text-xs font-medium text-muted-foreground">
             Outgoing ({outgoing.length})
           </div>
-          <VirtualList
+          <OffscreenList
             items={outgoing}
             estimateSize={38}
             gap={4}
-            maxHeight={320}
             getItemKey={getOutgoingEdgeKey}
             renderItem={renderOutgoingEdge}
           />
@@ -152,11 +151,10 @@ export const GraphNodePanel = memo(function GraphNodePanel({
           <div className="mb-2 text-xs font-medium text-muted-foreground">
             Incoming ({incoming.length})
           </div>
-          <VirtualList
+          <OffscreenList
             items={incoming}
             estimateSize={38}
             gap={4}
-            maxHeight={320}
             getItemKey={getIncomingEdgeKey}
             renderItem={renderIncomingEdge}
           />

@@ -72,4 +72,43 @@ describe('Alerts per-card acknowledge isolation', () => {
       expect(buttons[0]).not.toBeDisabled();
     });
   });
+
+  it('clears each card when its own request settles, even with overlapping requests', async () => {
+    const pending: Array<{ resolve: (val: unknown) => void; reject: (err: unknown) => void }> = [];
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { alerts: [makeAlert('a1'), makeAlert('a2')], total: 2, latency_ms: 4 },
+    });
+    vi.spyOn(api, 'patch').mockImplementation(
+      () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <Alerts />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const buttons = await screen.findAllByRole('button', { name: /Acknowledge/i });
+    fireEvent.click(buttons[0]);
+    fireEvent.click(buttons[1]);
+    await waitFor(() => {
+      expect(buttons[0]).toBeDisabled();
+      expect(buttons[1]).toBeDisabled();
+    });
+
+    // The older request fails after a newer one started: its card must not stay stuck.
+    pending[0].reject(new Error('boom'));
+    await waitFor(() => {
+      expect(buttons[0]).not.toBeDisabled();
+    });
+    expect(buttons[1]).toBeDisabled();
+
+    pending[1].resolve({ data: { alert_id: 'a2', acknowledged: true, latency_ms: 2 } });
+    await waitFor(() => {
+      expect(buttons[1]).not.toBeDisabled();
+    });
+  });
 });

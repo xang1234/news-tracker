@@ -1,7 +1,7 @@
 import { memo, useCallback, useMemo } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { VirtualList } from '@/components/ui/VirtualList';
+import { OffscreenList } from '@/components/ui/OffscreenList';
 
 interface BasketMember {
   concept_id: string;
@@ -115,7 +115,7 @@ export const BasketColumns = memo(function BasketColumns({
           Beneficiaries
         </div>
         {beneficiaries.length > 0 ? (
-          <VirtualList
+          <OffscreenList
             items={beneficiaries}
             estimateSize={92}
             gap={8}
@@ -136,7 +136,7 @@ export const BasketColumns = memo(function BasketColumns({
           At Risk
         </div>
         {atRisk.length > 0 ? (
-          <VirtualList
+          <OffscreenList
             items={atRisk}
             estimateSize={92}
             gap={8}

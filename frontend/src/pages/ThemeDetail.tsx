@@ -1,8 +1,8 @@
-import { lazy, memo, Suspense, useCallback, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useState } from 'react';
 import { useParams, Link, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, FileText, Tag, Activity, Radar, Building2, GitBranch } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
-import { VirtualList } from '@/components/ui/VirtualList';
+import { OffscreenList } from '@/components/ui/OffscreenList';
 import { cn } from '@/lib/utils';
 import { LIFECYCLE_COLORS, SENTIMENT_COLORS } from '@/lib/constants';
 import { timeAgo, pct, truncate, latency as fmtLatency } from '@/lib/formatters';
@@ -24,7 +24,10 @@ import {
 import { useDivergences } from '@/api/hooks/useDivergence';
 import { useThemeBasket, useBasketPaths } from '@/api/hooks/useThemeIntelligence';
 
-const ThemeMetricsChart = lazy(() => import('@/components/domain/ThemeMetricsChart'));
+// recharts lives in its own chunk so other tabs never download it. The Metrics
+// tab starts the download on mount, in parallel with its query, not after it.
+const loadThemeMetricsChart = () => import('@/components/domain/ThemeMetricsChart');
+const ThemeMetricsChart = lazy(loadThemeMetricsChart);
 
 function getThemeEventKey(evt: ThemeEventItem) {
   return evt.event_id;
@@ -121,6 +124,10 @@ export default function ThemeDetail() {
   const handleMemberClick = useCallback((conceptId: string) => {
     setSelectedConceptId((prev) => (conceptId === prev ? null : conceptId));
   }, []);
+
+  useEffect(() => {
+    if (activeTab === 'metrics') void loadThemeMetricsChart();
+  }, [activeTab]);
 
   const theme = detail?.theme;
 
@@ -814,7 +821,7 @@ export default function ThemeDetail() {
                           Investment Signal: <strong>{events.data.investment_signal.replaceAll('_', ' ')}</strong>
                         </div>
                       )}
-                      <VirtualList
+                      <OffscreenList
                         items={events.data.events}
                         estimateSize={106}
                         gap={8}

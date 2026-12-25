@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { AlertTriangle, ChevronLeft, ChevronRight, Info, ShieldAlert, Split } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
-import { VirtualList } from '@/components/ui/VirtualList';
+import { OffscreenList } from '@/components/ui/OffscreenList';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn } from '@/lib/utils';
 import { timeAgo, latency } from '@/lib/formatters';
@@ -214,7 +214,7 @@ export default function DivergencePage() {
           )}
 
           {data && data.divergences.length > 0 && (
-            <VirtualList
+            <OffscreenList
               items={data.divergences}
               estimateSize={180}
               gap={12}

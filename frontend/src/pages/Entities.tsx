@@ -5,7 +5,7 @@ import { Header } from '@/components/layout/Header';
 import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
 import { EntityCard, EntityCardSkeleton } from '@/components/domain/EntityCard';
 import { TrendingEntityCard, TrendingEntityCardSkeleton } from '@/components/domain/TrendingEntityCard';
-import { VirtualList } from '@/components/ui/VirtualList';
+import { OffscreenList } from '@/components/ui/OffscreenList';
 import {
   EntityFilters,
   DEFAULT_ENTITY_FILTERS,
@@ -219,7 +219,7 @@ export default function Entities() {
               )}
 
               {data && data.entities.length > 0 && (
-                <VirtualList
+                <OffscreenList
                   items={data.entities}
                   estimateSize={100}
                   gap={12}
@@ -288,7 +288,7 @@ export default function Entities() {
             )}
 
             {trending.data && trending.data.trending.length > 0 && (
-              <VirtualList
+              <OffscreenList
                 items={trending.data.trending}
                 estimateSize={100}
                 gap={12}

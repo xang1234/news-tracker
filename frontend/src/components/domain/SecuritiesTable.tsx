@@ -2,7 +2,6 @@ import { memo, useCallback } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { SecurityItem } from '@/api/hooks/useSecurities';
-import { VirtualTable } from '@/components/ui/VirtualList';
 
 interface SecuritiesTableProps {
   securities: SecurityItem[];
@@ -120,17 +119,12 @@ export const SecuritiesTable = memo(function SecuritiesTable({
   );
 
   return (
-    <VirtualTable
-      items={securities}
-      colSpan={COLUMNS.length}
-      estimateRowHeight={52}
-      getItemKey={getSecurityKey}
-      renderRow={renderRow}
-      header={SEC_TABLE_HEADER}
-      emptyRow={SEC_EMPTY_ROW}
-      tableClassName="w-full text-sm"
-      wrapperClassName="overflow-x-auto rounded-lg border border-border"
-    />
+    <div className="overflow-x-auto rounded-lg border border-border">
+      <table className="w-full text-sm">
+        {SEC_TABLE_HEADER}
+        <tbody>{securities.length === 0 ? SEC_EMPTY_ROW : securities.map(renderRow)}</tbody>
+      </table>
+    </div>
   );
 });
 

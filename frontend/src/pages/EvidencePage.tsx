@@ -2,7 +2,7 @@ import { memo, useCallback, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ChevronLeft, ChevronRight, FileSearch, Scale } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
-import { VirtualList, VirtualTable } from '@/components/ui/VirtualList';
+import { OffscreenList } from '@/components/ui/OffscreenList';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn } from '@/lib/utils';
 import { timeAgo, pct, latency, formatDate, assertionVerdict } from '@/lib/formatters';
@@ -20,10 +20,6 @@ const PAGE_SIZE = 20;
 
 function getAssertionKey(a: AssertionItem) {
   return a.assertion_id;
-}
-
-function getClaimLinkKey(link: ClaimLinkItem) {
-  return link.claim_id;
 }
 
 export default function EvidencePage() {
@@ -230,7 +226,7 @@ export default function EvidencePage() {
             )}
 
             {data && data.assertions.length > 0 && (
-              <VirtualList
+              <OffscreenList
                 items={data.assertions}
                 estimateSize={148}
                 gap={12}
@@ -528,17 +524,12 @@ const AssertionDetail = memo(function AssertionDetail({
         )}
 
         {data.claim_links.length > 0 && (
-          <VirtualTable
-            items={validLinks}
-            colSpan={7}
-            estimateRowHeight={37}
-            maxHeight={480}
-            getItemKey={getClaimLinkKey}
-            renderRow={renderClaimLinkRow}
-            header={CLAIM_TABLE_HEADER}
-            tableClassName="w-full text-left text-xs"
-            wrapperClassName="mt-3 overflow-x-auto overflow-y-auto"
-          />
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              {CLAIM_TABLE_HEADER}
+              <tbody>{validLinks.map(renderClaimLinkRow)}</tbody>
+            </table>
+          </div>
         )}
       </div>
     </div>

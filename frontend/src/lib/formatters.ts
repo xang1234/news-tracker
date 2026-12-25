@@ -1,64 +1,118 @@
-const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+import { format, formatDistanceToNow, parseISO } from 'date-fns';
 
-function parseTimestampMs(isoDate: string): number {
-  const dateOnly = DATE_ONLY_RE.exec(isoDate);
-  if (dateOnly) {
-    return new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3])).getTime();
-  }
-  return Date.parse(isoDate);
+// The ISO 8601 shapes the API emits. Anything else, and anything outside the
+// two-month window below, goes through date-fns exactly as before.
+const ISO_RE = /^[1-9]\d{3}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?)?$/;
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const MINUTES_IN_DAY = 1440;
+const MINUTES_IN_MONTH = 43200;
+
+/** Two ASCII digits at `i`, already validated by ISO_RE. */
+function digits2(s: string, i: number): number {
+  return (s.charCodeAt(i) - 48) * 10 + s.charCodeAt(i + 1) - 48;
 }
 
-/** Fast relative time matching date-fns phrasing: "3 minutes ago", "about 1 hour ago" */
+/** Same result as `+parseISO(s)` for strings matching ISO_RE; `null` means "ask date-fns". */
+function parseIsoMs(s: string): number | null {
+  if (!ISO_RE.test(s)) return null;
+  const year = digits2(s, 0) * 100 + digits2(s, 2);
+  const month = digits2(s, 5) - 1;
+  const day = digits2(s, 8);
+  let end = s.length;
+  let offsetMs: number | null = null;
+  if (s[end - 1] === 'Z') {
+    offsetMs = 0;
+    end -= 1;
+  } else if (end - 6 > 10 && (s[end - 6] === '+' || s[end - 6] === '-')) {
+    const offsetMinutes = digits2(s, end - 2);
+    if (offsetMinutes > 59) return null;
+    offsetMs = (s[end - 6] === '+' ? -1 : 1) * (digits2(s, end - 5) * 3_600_000 + offsetMinutes * 60_000);
+    end -= 6;
+  }
+  const hours = end > 10 ? digits2(s, 11) : 0;
+  const minutes = end > 10 ? digits2(s, 14) : 0;
+  const seconds = end > 16 ? parseFloat(s.slice(17, end)) : 0;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const maxDay = month === 1 && leap ? 29 : DAYS_IN_MONTH[month];
+  if (month > 11 || day < 1 || day > maxDay || hours > 23 || minutes > 59 || seconds >= 60) {
+    return null;
+  }
+  // Mirrors parseISO's float arithmetic so fractional seconds truncate identically.
+  const time = hours * 3_600_000 + minutes * 60_000 + seconds * 1000;
+  const utc = Date.UTC(year, month, day) + time;
+  if (offsetMs != null) return Math.trunc(utc + offsetMs);
+  const wall = new Date(utc);
+  const local = new Date(0);
+  local.setFullYear(wall.getUTCFullYear(), wall.getUTCMonth(), wall.getUTCDate());
+  local.setHours(wall.getUTCHours(), wall.getUTCMinutes(), wall.getUTCSeconds(), wall.getUTCMilliseconds());
+  return local.getTime();
+}
+
+function plural(count: number, one: string, other: string): string {
+  return count === 1 ? one : other.replace('{{count}}', String(count));
+}
+
+/**
+ * date-fns `formatDistance` (en-US, no includeSeconds) for distances under two
+ * months; `null` beyond that, where date-fns needs calendar-month math.
+ */
+function shortDistance(ms: number, now: number): string | null {
+  const later = Math.max(ms, now);
+  const earlier = Math.min(ms, now);
+  const seconds = Math.trunc((later - earlier) / 1000);
+  const offsetSeconds =
+    (new Date(later).getTimezoneOffset() - new Date(earlier).getTimezoneOffset()) * 60;
+  const minutes = Math.round((seconds - offsetSeconds) / 60);
+  if (minutes < 45) {
+    return minutes === 0 ? 'less than a minute' : plural(minutes, '1 minute', '{{count}} minutes');
+  }
+  if (minutes < 90) return 'about 1 hour';
+  if (minutes < MINUTES_IN_DAY) {
+    return plural(Math.round(minutes / 60), 'about 1 hour', 'about {{count}} hours');
+  }
+  if (minutes < 2520) return '1 day';
+  if (minutes < MINUTES_IN_MONTH) {
+    return plural(Math.round(minutes / MINUTES_IN_DAY), '1 day', '{{count}} days');
+  }
+  if (minutes < MINUTES_IN_MONTH * 2) {
+    return plural(Math.round(minutes / MINUTES_IN_MONTH), 'about 1 month', 'about {{count}} months');
+  }
+  return null;
+}
+
+/** Relative time: "3 minutes ago". Output is identical to date-fns `formatDistanceToNow`. */
 export function timeAgo(isoDate: string | null | undefined): string {
   if (!isoDate) return '—';
-  const ms = parseTimestampMs(isoDate);
-  if (Number.isNaN(ms)) return isoDate;
-
-  const diffSec = Math.round((Date.now() - ms) / 1000);
-  const isFuture = diffSec < 0;
-  const absSec = Math.abs(diffSec);
-
-  let label: string;
-  if (absSec < 30) {
-    label = 'less than a minute';
-  } else if (absSec < 90) {
-    label = '1 minute';
-  } else if (absSec < 2700) {
-    label = `${Math.round(absSec / 60)} minutes`;
-  } else if (absSec < 5400) {
-    label = 'about 1 hour';
-  } else if (absSec < 86400) {
-    label = `about ${Math.round(absSec / 3600)} hours`;
-  } else if (absSec < 151200) {
-    label = '1 day';
-  } else if (absSec < 2592000) {
-    label = `${Math.round(absSec / 86400)} days`;
-  } else if (absSec < 3888000) {
-    label = 'about 1 month';
-  } else if (absSec < 5184000) {
-    label = 'about 2 months';
-  } else if (absSec < 31536000) {
-    label = `${Math.max(1, Math.round(absSec / 2592000))} months`;
-  } else if (absSec < 47088000) {
-    label = 'about 1 year';
-  } else {
-    label = `about ${Math.round(absSec / 31536000)} years`;
+  const ms = parseIsoMs(isoDate);
+  if (ms != null) {
+    const now = Date.now();
+    const label = shortDistance(ms, now);
+    if (label != null) return ms > now ? `in ${label}` : `${label} ago`;
   }
-
-  return isFuture ? `in ${label}` : `${label} ago`;
+  try {
+    return formatDistanceToNow(parseISO(isoDate), { addSuffix: true });
+  } catch {
+    return isoDate;
+  }
 }
 
 function pad2(n: number): string {
   return n < 10 ? `0${n}` : `${n}`;
 }
 
-/** Absolute date: "2026-02-10 14:30" */
+/** Absolute date: "2026-02-10 14:30". Output is identical to date-fns `format`. */
 export function formatDate(isoDate: string | null | undefined): string {
   if (!isoDate) return '—';
-  const ms = parseTimestampMs(isoDate);
-  if (Number.isNaN(ms)) return isoDate;
-  const d = new Date(ms);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const ms = parseIsoMs(isoDate);
+  if (ms != null) {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+  try {
+    return format(parseISO(isoDate), 'yyyy-MM-dd HH:mm');
+  } catch {
+    return isoDate;
+  }
 }
 
 /** Format a float as percentage: 0.873 → "87.3%" */
