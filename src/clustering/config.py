@@ -136,6 +136,11 @@ class ClusteringConfig(BaseSettings):
         le=1.0,
         description="EMA update rate for theme centroids. Lower = more stable themes.",
     )
+    max_new_theme_candidates: int = Field(
+        default=2_000,
+        ge=1,
+        description="Maximum number of unassigned candidate embeddings buffered in memory.",
+    )
 
     # Redis stream configuration (clustering queue)
     stream_name: str = Field(

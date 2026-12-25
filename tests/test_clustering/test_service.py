@@ -1,5 +1,6 @@
 """Tests for BERTopicService."""
 
+import copy
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -1053,3 +1054,75 @@ class TestCheckNewThemes:
 
         assert len(new_themes) >= 1
         assert new_themes[0].metadata.get("lifecycle_stage") == "emerging"
+
+
+class TestCentroidCacheAndBoundedCandidates:
+    """Cached normalized centroids must never change transform() results."""
+
+    @staticmethod
+    def _near(theme, seed: int) -> np.ndarray:
+        rng = np.random.RandomState(seed)
+        emb = theme.centroid + rng.randn(768) * 0.01
+        return (emb / np.linalg.norm(emb)).reshape(1, -1).astype(theme.centroid.dtype)
+
+    @staticmethod
+    def _uncached_transform(service, emb, doc_id):
+        clone = copy.deepcopy(service)
+        clone._centroid_cache = None
+        return clone.transform([doc_id], emb, [doc_id])
+
+    def test_cache_is_reused_across_transforms_and_tracks_ema_updates(self, fitted_service):
+        theme_0 = _get_theme_by_topic_id(fitted_service, 0)
+        fitted_service.transform(["d1"], self._near(theme_0, 1), ["d1"])
+        rows = fitted_service._centroid_cache[2]
+
+        emb = self._near(theme_0, 2)
+        expected = self._uncached_transform(fitted_service, emb, "d2")
+        assert fitted_service.transform(["d2"], emb, ["d2"]) == expected
+        assert fitted_service._centroid_cache[2] is rows  # no rebuild
+        idx = list(fitted_service._themes).index(theme_0.theme_id)
+        np.testing.assert_allclose(
+            rows[idx], theme_0.centroid / np.linalg.norm(theme_0.centroid), atol=1e-6
+        )
+
+    def test_cache_rebuilds_after_merge_and_external_theme_edits(self, service_with_similar_themes):
+        svc = service_with_similar_themes
+        theme = next(iter(svc._themes.values()))
+        svc.transform(["warm"], self._near(theme, 3), ["warm"])
+
+        assert len(svc.merge_similar_themes()) == 1
+        emb = self._near(next(iter(svc._themes.values())), 4)
+        expected = self._uncached_transform(svc, emb, "m")
+        assert svc.transform(["m"], emb, ["m"]) == expected
+
+        # Daily-job style edits: a replaced centroid array and a newly inserted theme.
+        theme = next(iter(svc._themes.values()))
+        theme.centroid = -theme.centroid
+        svc._themes["t_new"] = copy.deepcopy(theme)
+        svc._themes["t_new"].theme_id = "t_new"
+        emb = self._near(theme, 5)
+        expected = self._uncached_transform(svc, emb, "e")
+        assert expected[0][1] and svc.transform(["e"], emb, ["e"]) == expected
+
+    def test_new_theme_candidates_are_a_bounded_fifo(self):
+        svc = BERTopicService(
+            config=ClusteringConfig(
+                similarity_threshold_new=0.99,
+                similarity_threshold_assign=0.999,
+                max_new_theme_candidates=5,
+            )
+        )
+        svc._initialized = True
+        rng = np.random.RandomState(7)
+        svc._themes["t0"] = ThemeCluster(
+            theme_id="t0",
+            name="t0",
+            topic_words=[("chip", 1.0)],
+            centroid=rng.randn(768),
+            document_count=1,
+        )
+        embs = rng.randn(12, 768)
+
+        svc.transform([""] * 12, embs, [f"cand_{i}" for i in range(12)])
+
+        assert [did for did, _ in svc.new_theme_candidates] == [f"cand_{i}" for i in range(7, 12)]
