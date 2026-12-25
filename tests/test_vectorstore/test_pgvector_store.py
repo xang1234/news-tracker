@@ -183,6 +183,73 @@ class TestPgVectorStoreSearch:
         call_args = mock_database.fetch.call_args
         sql = call_args[0][0]
         assert "tickers &&" in sql  # Array overlap operator
+        # HNSW drops filtered-out candidates, so its short (here empty) answer
+        # is re-ranked exactly over the GIN-filtered set.
+        hnsw_sql, exact_sql = (c[0][0] for c in mock_database.fetch.await_args_list)
+        assert "ORDER BY embedding <=> $1" in hnsw_sql
+        assert "AS MATERIALIZED" in exact_sql and "ORDER BY distance" in exact_sql
+
+    @pytest.mark.asyncio
+    async def test_search_without_array_filters_keeps_hnsw_ordering(
+        self,
+        mock_database,
+        sample_embedding,
+    ):
+        mock_database.fetch = AsyncMock(return_value=[])
+        store = PgVectorStore(database=mock_database)
+
+        await store.search(
+            query_embedding=sample_embedding,
+            limit=10,
+            threshold=0.7,
+            filters=VectorSearchFilter(platforms=["news"]),
+        )
+
+        assert mock_database.fetch.await_count == 1
+        sql = mock_database.fetch.call_args[0][0]
+        assert "ORDER BY embedding <=> $1" in sql
+
+    @pytest.mark.asyncio
+    async def test_threshold_cut_does_not_trigger_exact_pass(
+        self,
+        mock_database,
+        sample_embedding,
+    ):
+        # A full page of filter-matching HNSW rows means the filter did not
+        # starve the scan; rows under the threshold are just dropped.
+        def row(doc_id: str, similarity: float) -> dict:
+            return {
+                "id": doc_id,
+                "platform": "news",
+                "url": None,
+                "title": None,
+                "content": "x",
+                "author_name": None,
+                "author_verified": False,
+                "author_followers": 0,
+                "tickers": ["NVDA"],
+                "theme_ids": [],
+                "spam_score": 0.0,
+                "authority_score": 0.5,
+                "engagement": json.dumps({}),
+                "timestamp": datetime.now(UTC),
+                "similarity": similarity,
+            }
+
+        mock_database.fetch = AsyncMock(
+            return_value=[row("doc_1", 0.75), row("doc_2", 0.70), row("doc_3", 0.69)]
+        )
+        store = PgVectorStore(database=mock_database)
+
+        results = await store.search(
+            query_embedding=sample_embedding,
+            limit=3,
+            threshold=0.7,
+            filters=VectorSearchFilter(tickers=["NVDA"]),
+        )
+
+        assert mock_database.fetch.await_count == 1
+        assert [r.document_id for r in results] == ["doc_1", "doc_2"]
 
     @pytest.mark.asyncio
     async def test_search_with_authority_filter(

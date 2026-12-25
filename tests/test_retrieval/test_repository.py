@@ -9,7 +9,7 @@ documents embedding-store pattern.
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from src.retrieval.repository import ClaimRetrievalRepository
 from src.retrieval.schemas import ClaimRetrievalFilter
@@ -110,20 +110,26 @@ class TestSearch:
 
     async def test_sql_uses_cosine_distance_and_threshold(self) -> None:
         db = AsyncMock()
-        db.fetch = AsyncMock(return_value=[])
+        db.fetch = AsyncMock(
+            return_value=[
+                _full_row(similarity=0.41),
+                _full_row(claim_id="claim_y", similarity=0.39),
+            ]
+        )
         repo = ClaimRetrievalRepository(db)
 
-        await repo.search([0.1, 0.2], limit=7, threshold=0.4, filters=None)
+        results = await repo.search([0.1, 0.2], limit=7, threshold=0.4, filters=None)
 
         sql = db.fetch.call_args.args[0]
         assert "embedding <=> $1" in sql  # cosine distance ranking
-        assert "1 - (embedding <=> $1)" in sql  # similarity projection + threshold
+        assert "1 - (embedding <=> $1)" in sql  # similarity projection
         assert "ORDER BY embedding <=> $1" in sql
         assert "embedding IS NOT NULL" in sql
         passed = db.fetch.call_args.args
         assert "[0.1,0.2]" in passed
-        assert 0.4 in passed
         assert 7 in passed
+        # The threshold applies to the distance-ranked rows.
+        assert [(c.claim_id, s) for c, s in results] == [("claim_x", 0.41)]
 
     async def test_applies_structured_filters(self) -> None:
         db = AsyncMock()
@@ -163,12 +169,40 @@ class TestSearch:
             [0.1], limit=10, threshold=0.3, filters=ClaimRetrievalFilter(theme_id="theme_ai")
         )
 
-        sql = db.fetch.call_args.args[0]
-        # Theme membership is resolved through the source document's theme_ids.
-        assert "EXISTS" in sql
-        assert "documents" in sql
-        assert "theme_ids" in sql
+        # Theme membership is resolved through the source documents' theme_ids
+        # GIN index. HNSW drops filtered-out candidates, so a short HNSW answer
+        # is re-ranked exactly over the theme's claims.
+        hnsw_sql, exact_sql = (call.args[0] for call in db.fetch.await_args_list)
+        for sql in (hnsw_sql, exact_sql):
+            assert "source_id IN (SELECT id FROM documents" in sql
+            assert "theme_ids @> ARRAY[$" in sql
+        assert "ORDER BY embedding <=> $1" in hnsw_sql
+        assert "AS MATERIALIZED" in exact_sql and "ORDER BY distance" in exact_sql
         assert "theme_ai" in db.fetch.call_args.args
+
+    async def test_theme_filter_skips_exact_pass_when_hnsw_fills_the_limit(self) -> None:
+        row = {"similarity": 0.9}
+        db = AsyncMock()
+        db.fetch = AsyncMock(return_value=[row, row])
+        repo = ClaimRetrievalRepository(db)
+
+        with patch("src.retrieval.repository.claim_from_row", return_value="claim"):
+            out = await repo.search(
+                [0.1], limit=2, threshold=0.3, filters=ClaimRetrievalFilter(theme_id="theme_ai")
+            )
+
+        assert out == [("claim", 0.9), ("claim", 0.9)]
+        assert db.fetch.await_count == 1
+
+    async def test_unthemed_search_keeps_hnsw_ordering(self) -> None:
+        db = AsyncMock()
+        db.fetch = AsyncMock(return_value=[])
+        repo = ClaimRetrievalRepository(db)
+
+        await repo.search([0.1], limit=10, threshold=0.3, filters=ClaimRetrievalFilter())
+
+        assert db.fetch.await_count == 1
+        assert "ORDER BY embedding <=> $1" in db.fetch.call_args.args[0]
 
     async def test_none_status_filter_searches_all_states(self) -> None:
         db = AsyncMock()

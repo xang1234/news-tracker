@@ -152,36 +152,51 @@ class PgVectorStore(VectorStore):
                 param_idx += 1
 
         where_clause = " AND ".join(conditions)
+        columns = """
+            id, platform, url, title, content, author_name, author_verified,
+            author_followers, tickers, theme_ids, spam_score, authority_score,
+            engagement, timestamp
+        """
+        params.append(limit)
+        limit_idx = param_idx
 
-        # Build query with similarity calculation
-        sql = f"""
-            SELECT
-                id,
-                platform,
-                url,
-                title,
-                content,
-                author_name,
-                author_verified,
-                author_followers,
-                tickers,
-                theme_ids,
-                spam_score,
-                authority_score,
-                engagement,
-                timestamp,
-                1 - (embedding <=> $1) AS similarity
+        # The threshold is applied after the LIMIT, not in WHERE: HNSW returns
+        # rows in distance order, so the same rows pass, and a short result
+        # then means the filters (not the threshold) starved the candidates.
+        rows = await self._db.fetch(
+            f"""
+            SELECT {columns}, 1 - (embedding <=> $1) AS similarity
             FROM documents
             WHERE {where_clause}
-              AND 1 - (embedding <=> $1) >= ${param_idx}
             ORDER BY embedding <=> $1
-            LIMIT ${param_idx + 1}
-        """
-        params.extend([threshold, limit])
+            LIMIT ${limit_idx}
+            """,
+            *params,
+        )
 
-        rows = await self._db.fetch(sql, *params)
+        if len(rows) < limit and filters and (filters.tickers or filters.theme_ids):
+            # HNSW yields only its ef_search nearest candidates before filters
+            # apply, so a ticker/theme filter can come back short or empty. Rank
+            # the GIN-filtered set exactly instead; MATERIALIZED keeps the
+            # planner from routing the ORDER BY back through the HNSW index.
+            # ponytail: cost grows with the filtered set (~12 us/doc); move to
+            # hnsw.iterative_scan once its bounded scan returns rows reliably.
+            rows = await self._db.fetch(
+                f"""
+                WITH candidates AS MATERIALIZED (
+                    SELECT {columns}, embedding <=> $1 AS distance
+                    FROM documents
+                    WHERE {where_clause}
+                )
+                SELECT *, 1 - distance AS similarity
+                FROM candidates
+                ORDER BY distance
+                LIMIT ${limit_idx}
+                """,
+                *params,
+            )
 
-        return [self._row_to_result(row) for row in rows]
+        return [self._row_to_result(row) for row in rows if row["similarity"] >= threshold]
 
     async def search_by_centroid(
         self,
