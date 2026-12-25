@@ -19,6 +19,7 @@ from src.inference.runtime import (
     ONNX_AVAILABLE,
     TORCH_AVAILABLE,
     RuntimeSelection,
+    onnx_session_options,
     ort,
     resolve_runtime,
     torch,
@@ -188,6 +189,7 @@ class SentimentService:
 
         return ort.InferenceSession(
             str(model_file),
+            sess_options=onnx_session_options(),
             providers=[runtime.onnx_provider or "CPUExecutionProvider"],
         )
 

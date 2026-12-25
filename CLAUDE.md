@@ -33,6 +33,8 @@ uv run news-tracker drift report          # Weekly verbose report
 
 Test markers: `@pytest.mark.performance` (benchmarks), `@pytest.mark.integration` (requires running services).
 
+**Apple Silicon: the venv must be native arm64.** `.python-version` pins 3.11 (torch 2.2.2 ships only cp311/cp312 wheels), and uv then picks its native arm64 build. A venv made from Intel Homebrew Python (`/usr/local/...`) runs under Rosetta 2, which has no AVX. Measured on an M2: torch CPU inference is 2.8–4.3x slower, NER 4.3x, pytest 1.4x. MPS inference, which `device=auto` already picks, is the same either way. `news-tracker health` warns when this happens. To rebuild: `rm -rf .venv && uv sync --extra dev`. Check with `file .venv/bin/python`.
+
 ## Frontend (Node.js)
 
 ### Node.js Setup
@@ -271,6 +273,7 @@ Settings in `src/config/settings.py` (Pydantic BaseSettings, env var overrides).
 - Twitter via xui: `TWITTER_XUI_ENABLED` (false), `TWITTER_XUI_COMMAND` (xui), `TWITTER_XUI_PROFILE` (default), `TWITTER_XUI_USERNAMES` (comma-separated source specs: bare names = `user:<handle>`; explicit `user:`/`list:<id>`/`search:<query_or_url>`/`bookmarks` pass through; defaults to `twitter_accounts.py`), `TWITTER_XUI_LIMIT_PER_SOURCE` (50) + guardrails (`TWITTER_XUI_*`: poll windows, scroll budgets, block backoff/circuit). Official API primary when `TWITTER_BEARER_TOKEN` set; xui-only otherwise. Requires authenticated xui session (`xui auth status --json`). ⚠️ X currently 403-blocks profile reads (`user:`) and returns empty for `from:` searches on automated sessions — use `search:`/`list:`/`bookmarks` sources (verified working 2026-07).
 - News API keys: `NEWSFILTER_API_KEYS`, `MARKETAUX_API_KEYS`, `FINLIGHT_API_KEYS` (comma-separated for rotation)
 - Processing: `spam_threshold` (0.7), `duplicate_threshold` (0.85)
+- Inference threads: `OMP_NUM_THREADS` caps torch and, through `onnx_session_options()`, ONNX Runtime. Neither one sees a container's CPU quota on its own. Compose sets it to the `cpus` limit on embedding-worker and sentiment-worker.
 - Embedding: `embedding_model_name` (ProsusAI/finbert), `minilm_model_name` (all-MiniLM-L6-v2), cache TTL 168h
 - Sentiment: `sentiment_model_name` (ProsusAI/finbert), entity context window 100 chars
 

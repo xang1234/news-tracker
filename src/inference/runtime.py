@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 InferenceBackend = Literal["auto", "torch", "onnx"]
 ExecutionProvider = Literal["auto", "cpu", "cuda", "coreml"]
@@ -46,6 +47,20 @@ def torch_mps_available() -> bool:
 def gpu_available() -> bool:
     """Expose GPU availability for health/status endpoints."""
     return torch_cuda_available()
+
+
+def onnx_session_options() -> Any:
+    """ORT session options whose intra-op pool honours OMP_NUM_THREADS.
+
+    ORT sizes its pool from the visible CPUs and ignores both OMP_NUM_THREADS and a
+    container's CPU quota, so under docker-compose's `cpus: 2` it runs one thread per
+    VM CPU and gets throttled. Unset, ORT keeps its own default.
+    """
+    options = ort.SessionOptions()
+    threads = os.environ.get("OMP_NUM_THREADS", "").split(",")[0].strip()
+    if threads.isdigit():
+        options.intra_op_num_threads = int(threads)
+    return options
 
 
 def _ensure_torch_available() -> None:

@@ -186,6 +186,8 @@ services:
     environment:
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/news_tracker
       REDIS_URL: redis://redis:6379/0
+      # Match the cpus limit: torch and ORT otherwise start one thread per VM CPU.
+      OMP_NUM_THREADS: "2"
     command: ["embedding-worker"]
     healthcheck:
       disable: true
@@ -207,6 +209,8 @@ services:
     environment:
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/news_tracker
       REDIS_URL: redis://redis:6379/0
+      # Match the cpus limit: torch and ORT otherwise start one thread per VM CPU.
+      OMP_NUM_THREADS: "2"
     command: ["sentiment-worker"]
     healthcheck:
       disable: true
