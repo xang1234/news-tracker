@@ -138,10 +138,10 @@ class ReviewRepository:
             conditions.append(f"trigger_reason = ${len(params)}")
         if concept_id is not None:
             params.append(concept_id)
-            conditions.append(f"${len(params)} = ANY(concept_ids)")
+            conditions.append(f"concept_ids @> ARRAY[${len(params)}]::text[]")
         if claim_id is not None:
             params.append(claim_id)
-            conditions.append(f"${len(params)} = ANY(claim_ids)")
+            conditions.append(f"claim_ids @> ARRAY[${len(params)}]::text[]")
         if assigned_to is not None:
             params.append(assigned_to)
             conditions.append(f"assigned_to = ${len(params)}")
@@ -231,7 +231,7 @@ class ReviewRepository:
         rows = await self._db.fetch(
             """
             SELECT * FROM news_intel.review_tasks
-            WHERE $1 = ANY(claim_ids)
+            WHERE claim_ids @> ARRAY[$1]::text[]
             ORDER BY priority ASC, created_at ASC
             """,
             claim_id,
@@ -243,7 +243,7 @@ class ReviewRepository:
         rows = await self._db.fetch(
             """
             SELECT * FROM news_intel.review_tasks
-            WHERE $1 = ANY(concept_ids)
+            WHERE concept_ids @> ARRAY[$1]::text[]
             ORDER BY priority ASC, created_at ASC
             """,
             concept_id,
