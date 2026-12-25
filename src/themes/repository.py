@@ -304,6 +304,50 @@ class ThemeRepository:
 
     # ── Vector Search ─────────────────────────────────────────
 
+    async def list_centroids(self) -> tuple[list[str], np.ndarray]:
+        """All live themes' (theme_id, centroid) as ids + one float32 matrix.
+
+        Same candidate set as ``find_similar`` (not deleted, has a centroid).
+        """
+        rows = await self._db.fetch(
+            """
+            SELECT theme_id, centroid::real[] AS centroid
+            FROM themes
+            WHERE deleted_at IS NULL AND centroid IS NOT NULL
+            ORDER BY theme_id
+            """
+        )
+        if not rows:
+            return [], np.empty((0, 0), dtype=np.float32)
+        return (
+            [row["theme_id"] for row in rows],
+            np.array([row["centroid"] for row in rows], dtype=np.float32),
+        )
+
+    async def apply_assignments(self, updates: list[tuple[str, np.ndarray, int]]) -> None:
+        """Set each theme's centroid and add to its document_count, in one statement.
+
+        Args:
+            updates: (theme_id, new_centroid, documents_added) per theme.
+        """
+        if not updates:
+            return
+        sql = """
+            UPDATE themes AS t
+            SET centroid = v.centroid::vector,
+                document_count = t.document_count + v.added
+            FROM unnest($1::text[], $2::text[], $3::int[]) AS v(theme_id, centroid, added)
+            WHERE t.theme_id = v.theme_id
+        """
+        await self._db.execute(
+            sql,
+            [theme_id for theme_id, _, _ in updates],
+            [_centroid_to_pgvector(centroid) for _, centroid, _ in updates],
+            [added for _, _, added in updates],
+        )
+        for theme_id, _, _ in updates:
+            self._centroid_cache.invalidate(theme_id)
+
     async def find_similar(
         self,
         centroid: np.ndarray,

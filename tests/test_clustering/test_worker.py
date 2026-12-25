@@ -51,12 +51,32 @@ def mock_theme_repo():
     return AsyncMock()
 
 
+class _Pipeline:
+    """redis.asyncio pipeline stand-in: queues calls, replays them on the mock in order."""
+
+    def __init__(self, client) -> None:
+        self._client = client
+        self._calls: list[tuple[str, tuple, dict]] = []
+
+    def __getattr__(self, name):
+        def queue(*args, **kwargs):
+            self._calls.append((name, args, kwargs))
+            return self
+
+        return queue
+
+    async def execute(self) -> list:
+        calls, self._calls = self._calls, []
+        return [await getattr(self._client, n)(*a, **kw) for n, a, kw in calls]
+
+
 @pytest.fixture
 def mock_redis():
     r = AsyncMock()
     r.set = AsyncMock(return_value=True)
     r.delete = AsyncMock()
     r.close = AsyncMock()
+    r.pipeline = MagicMock(side_effect=lambda transaction=False: _Pipeline(r))
     return r
 
 
@@ -173,109 +193,230 @@ class TestGetEmbedding:
 class TestProcessBatch:
     """Tests for _process_batch with various scenarios."""
 
+    @staticmethod
+    def _themes(mock_theme_repo, *centroids, ids=None):
+        ids = ids or [f"theme_{i}" for i in range(len(centroids))]
+        mock_theme_repo.list_centroids.return_value = (
+            list(ids),
+            np.array(centroids, dtype=np.float32).reshape(len(centroids), -1),
+        )
+
+    @staticmethod
+    def _acked(mock_queue) -> list[str]:
+        return [mid for call in mock_queue.ack_batch.await_args_list for mid in call.args[0]]
+
     @pytest.mark.asyncio
     async def test_successful_assignment(
-        self, worker, mock_doc_repo, mock_theme_repo, mock_queue, mock_database
+        self, worker, mock_doc_repo, mock_theme_repo, mock_queue, config
     ):
         """Happy path: doc has embedding, matches a theme."""
-        embedding = np.random.randn(768).astype(np.float32).tolist()
-        doc = _make_doc(embedding=embedding)
-        theme = _make_theme()
-        similarity = 0.82
+        rng = np.random.default_rng(1)
+        centroid = rng.standard_normal(768).astype(np.float32)
+        embedding = (centroid + 0.4 * rng.standard_normal(768)).astype(np.float32)
+        doc = _make_doc(embedding=embedding.tolist())
+        mock_doc_repo.get_by_ids.return_value = [doc]
+        self._themes(mock_theme_repo, centroid, ids=["theme_abc"])
 
-        mock_doc_repo.get_by_id.return_value = doc
-        mock_theme_repo.find_similar.return_value = [(theme, similarity)]
-        mock_theme_repo.update_centroid.return_value = None
-        mock_doc_repo.update_themes.return_value = True
-
-        job = _make_job()
-        await worker._process_batch([job])
+        await worker._process_batch([_make_job()])
 
         # Document theme_ids updated
-        mock_doc_repo.update_themes.assert_called_once_with("doc_001", [theme.theme_id])
-        # Centroid EMA updated
-        mock_theme_repo.update_centroid.assert_called_once()
-        # Atomic document_count increment
-        mock_database.execute.assert_called_once()
-        call_args = mock_database.execute.call_args
-        assert "document_count + 1" in call_args[0][0]
+        mock_doc_repo.add_theme_batch.assert_awaited_once_with([("doc_001", "theme_abc")])
+        # Centroid EMA updated and document_count incremented, in one statement
+        mock_theme_repo.apply_assignments.assert_awaited_once()
+        ((theme_id, new_centroid, added),) = mock_theme_repo.apply_assignments.await_args.args[0]
+        assert (theme_id, added) == ("theme_abc", 1)
+        expected = ClusteringWorker._ema_centroid_update(
+            centroid, embedding, config.centroid_learning_rate
+        )
+        np.testing.assert_allclose(new_centroid, expected, rtol=1e-6)
         # Job acknowledged
-        mock_queue.ack.assert_called_once_with("msg-1")
+        assert self._acked(mock_queue) == ["msg-1"]
+        mock_queue.nack.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_no_matching_theme(self, worker, mock_doc_repo, mock_theme_repo, mock_queue):
         """No theme above threshold — skip without error."""
-        embedding = np.random.randn(768).astype(np.float32).tolist()
-        doc = _make_doc(embedding=embedding)
-        mock_doc_repo.get_by_id.return_value = doc
-        mock_theme_repo.find_similar.return_value = []
+        rng = np.random.default_rng(2)
+        doc = _make_doc(embedding=rng.standard_normal(768).astype(np.float32).tolist())
+        mock_doc_repo.get_by_ids.return_value = [doc]
+        self._themes(mock_theme_repo, rng.standard_normal(768))  # unrelated: cos ~ 0
 
-        job = _make_job()
-        await worker._process_batch([job])
+        await worker._process_batch([_make_job()])
 
-        mock_doc_repo.update_themes.assert_not_called()
-        mock_queue.ack.assert_called_once_with("msg-1")
+        assert not mock_doc_repo.add_theme_batch.await_args.args[0]
+        assert not mock_theme_repo.apply_assignments.await_args.args[0]
+        assert self._acked(mock_queue) == ["msg-1"]
+
+    @pytest.mark.asyncio
+    async def test_no_themes_at_all(self, worker, mock_doc_repo, mock_theme_repo, mock_queue):
+        doc = _make_doc(embedding=[1.0] * 768)
+        mock_doc_repo.get_by_ids.return_value = [doc]
+        mock_theme_repo.list_centroids.return_value = ([], np.empty((0, 0), dtype=np.float32))
+
+        await worker._process_batch([_make_job()])
+
+        assert not mock_doc_repo.add_theme_batch.await_args.args[0]
+        assert self._acked(mock_queue) == ["msg-1"]
 
     @pytest.mark.asyncio
     async def test_idempotency_skip(self, worker, mock_redis, mock_doc_repo, mock_queue):
         """Redis SET NX returns False — already processed."""
         mock_redis.set.return_value = False  # Already set
 
-        job = _make_job()
-        await worker._process_batch([job])
+        await worker._process_batch([_make_job()])
 
-        mock_doc_repo.get_by_id.assert_not_called()
-        mock_queue.ack.assert_called_once_with("msg-1")
+        # No document is fetched for an already-processed job.
+        assert all(not call.args[0] for call in mock_doc_repo.get_by_ids.await_args_list)
+        assert self._acked(mock_queue) == ["msg-1"]
 
     @pytest.mark.asyncio
     async def test_missing_document(self, worker, mock_doc_repo, mock_queue):
         """Document not in DB — skip."""
-        mock_doc_repo.get_by_id.return_value = None
+        mock_doc_repo.get_by_ids.return_value = []
 
-        job = _make_job()
-        await worker._process_batch([job])
+        await worker._process_batch([_make_job()])
 
-        mock_queue.ack.assert_called_once_with("msg-1")
+        assert self._acked(mock_queue) == ["msg-1"]
 
     @pytest.mark.asyncio
     async def test_missing_embedding_clears_idem_key(
         self, worker, mock_doc_repo, mock_redis, mock_queue
     ):
         """Doc exists but no embedding — clear idem key for retry."""
-        doc = _make_doc(embedding=None)
-        mock_doc_repo.get_by_id.return_value = doc
+        mock_doc_repo.get_by_ids.return_value = [_make_doc(embedding=None)]
 
-        job = _make_job()
-        await worker._process_batch([job])
+        await worker._process_batch([_make_job()])
 
         # Idempotency key should be deleted so re-queue succeeds
-        mock_redis.delete.assert_called_once()
-        mock_queue.ack.assert_called_once_with("msg-1")
+        mock_redis.delete.assert_awaited_once_with("idempotent:cluster:doc_001:finbert")
+        assert self._acked(mock_queue) == ["msg-1"]
 
     @pytest.mark.asyncio
-    async def test_minilm_skip(self, worker, mock_doc_repo, mock_queue):
+    async def test_minilm_skip(self, worker, mock_doc_repo, mock_theme_repo, mock_queue):
         """MiniLM-embedded docs are skipped (centroids are 768-dim)."""
-        doc = _make_doc(embedding_minilm=[1.0] * 384)
-        mock_doc_repo.get_by_id.return_value = doc
+        mock_doc_repo.get_by_ids.return_value = [_make_doc(embedding_minilm=[1.0] * 384)]
 
-        job = _make_job(model="minilm")
-        await worker._process_batch([job])
+        await worker._process_batch([_make_job(model="minilm")])
 
-        mock_queue.ack.assert_called_once_with("msg-1")
+        mock_theme_repo.list_centroids.assert_not_called()
+        assert self._acked(mock_queue) == ["msg-1"]
 
     @pytest.mark.asyncio
     async def test_error_nacks_job(self, worker, mock_doc_repo, mock_theme_repo, mock_queue):
         """Exception during processing — nack the job."""
-        embedding = np.random.randn(768).astype(np.float32).tolist()
-        doc = _make_doc(embedding=embedding)
-        mock_doc_repo.get_by_id.return_value = doc
-        mock_theme_repo.find_similar.side_effect = RuntimeError("DB down")
+        doc = _make_doc(embedding=np.random.randn(768).astype(np.float32).tolist())
+        mock_doc_repo.get_by_ids.return_value = [doc]
+        mock_theme_repo.list_centroids.side_effect = RuntimeError("DB down")
 
-        job = _make_job()
-        await worker._process_batch([job])
+        await worker._process_batch([_make_job()])
 
-        mock_queue.nack.assert_called_once()
-        mock_queue.ack.assert_not_called()
+        mock_queue.nack.assert_awaited_once_with("msg-1", "DB down")
+        assert self._acked(mock_queue) == []
+
+    @pytest.mark.asyncio
+    async def test_error_nacks_only_unhandled_jobs(
+        self, worker, mock_redis, mock_doc_repo, mock_theme_repo, mock_queue
+    ):
+        """Jobs already settled (duplicate, missing doc) are acked; the rest are nacked."""
+        mock_redis.set.side_effect = [False, True, True]  # job a already processed
+        doc = _make_doc(doc_id="doc_c", embedding=[1.0] * 768)
+        mock_doc_repo.get_by_ids.return_value = [doc]  # doc_b is missing
+        mock_theme_repo.list_centroids.side_effect = RuntimeError("DB down")
+        jobs = [
+            _make_job("doc_a", msg_id="m-a"),
+            _make_job("doc_b", msg_id="m-b"),
+            _make_job("doc_c", msg_id="m-c"),
+        ]
+
+        await worker._process_batch(jobs)
+
+        assert self._acked(mock_queue) == ["m-a", "m-b"]
+        mock_queue.nack.assert_awaited_once_with("m-c", "DB down")
+
+    @pytest.mark.asyncio
+    async def test_batch_matches_one_job_at_a_time(
+        self, worker, mock_doc_repo, mock_theme_repo, mock_queue, config
+    ):
+        """Parity with main's per-job loop: same assignments, centroids and counts.
+
+        A high learning rate makes each assignment move its centroid a lot, so
+        a batch that matched against stale centroids would pick different themes.
+        """
+        rng = np.random.default_rng(7)
+        worker._config = config.model_copy(update={"centroid_learning_rate": 0.5})
+        lr, threshold = 0.5, config.similarity_threshold_assign
+        centroids = rng.standard_normal((20, 768)).astype(np.float32)
+        theme_ids = [f"theme_{i:02d}" for i in range(20)]
+        docs, jobs = [], []
+        for i in range(60):
+            base = centroids[i % 8] if i % 6 else rng.standard_normal(768)
+            emb = (base + 0.5 * rng.standard_normal(768)).astype(np.float32)
+            docs.append(_make_doc(doc_id=f"d{i}", embedding=emb.tolist()))
+            jobs.append(_make_job(f"d{i}", msg_id=f"m{i}"))
+        mock_doc_repo.get_by_ids.return_value = docs
+        mock_theme_repo.list_centroids.return_value = (theme_ids, centroids.copy())
+
+        # Reference: main's loop — best cosine match against the *current* centroids.
+        ref = centroids.astype(np.float32).copy()
+        ref_assign, ref_counts = [], {}
+        for doc in docs:
+            emb = np.asarray(doc.embedding, dtype=np.float32)
+            sims = ref @ emb / (np.linalg.norm(ref, axis=1) * np.linalg.norm(emb))
+            best = int(np.argmax(sims))
+            if sims[best] < threshold:
+                continue
+            ref[best] = ClusteringWorker._ema_centroid_update(ref[best], emb, lr)
+            ref_assign.append((doc.id, theme_ids[best]))
+            ref_counts[theme_ids[best]] = ref_counts.get(theme_ids[best], 0) + 1
+
+        await worker._process_batch(jobs)
+
+        assert 20 < len(ref_assign) < 60  # the fixture exercises both outcomes
+        assert mock_doc_repo.add_theme_batch.await_args.args[0] == ref_assign
+        updates = mock_theme_repo.apply_assignments.await_args.args[0]
+        assert {tid: added for tid, _, added in updates} == ref_counts
+        for tid, centroid, _ in updates:
+            np.testing.assert_allclose(centroid, ref[theme_ids.index(tid)], rtol=1e-5, atol=1e-6)
+        assert sorted(self._acked(mock_queue)) == sorted(job.message_id for job in jobs)
+
+    @pytest.mark.asyncio
+    async def test_next_job_is_matched_against_the_updated_centroid(
+        self, worker, mock_doc_repo, mock_theme_repo, mock_queue, config
+    ):
+        """doc2 (cos 0.6 to the original centroid) matches only after doc1's EMA update."""
+        worker._config = config.model_copy(update={"centroid_learning_rate": 0.5})
+        e1, e3 = np.eye(768, dtype=np.float32)[[0, 2]]
+        doc1 = _make_doc(doc_id="d1", embedding=(0.8 * e1 + 0.6 * e3).tolist())
+        doc2 = _make_doc(doc_id="d2", embedding=(0.6 * e1 + 0.8 * e3).tolist())
+        mock_doc_repo.get_by_ids.return_value = [doc1, doc2]
+        self._themes(mock_theme_repo, e1, ids=["theme_a"])
+
+        await worker._process_batch([_make_job("d1", msg_id="m1"), _make_job("d2", msg_id="m2")])
+
+        assert mock_doc_repo.add_theme_batch.await_args.args[0] == [
+            ("d1", "theme_a"),
+            ("d2", "theme_a"),
+        ]
+        ((_, _, added),) = mock_theme_repo.apply_assignments.await_args.args[0]
+        assert added == 2
+
+    @pytest.mark.asyncio
+    async def test_narrative_jobs_published_in_one_batch(
+        self, worker, mock_doc_repo, mock_theme_repo, mock_queue
+    ):
+        centroid = np.ones(768, dtype=np.float32)
+        mock_doc_repo.get_by_ids.return_value = [
+            _make_doc(doc_id=f"d{i}", embedding=centroid.tolist()) for i in range(3)
+        ]
+        self._themes(mock_theme_repo, centroid, ids=["theme_abc"])
+        worker._narrative_queue = AsyncMock()
+
+        await worker._process_batch([_make_job(f"d{i}", msg_id=f"m{i}") for i in range(3)])
+
+        worker._narrative_queue.publish_batch.assert_awaited_once()
+        published = worker._narrative_queue.publish_batch.await_args.args[0]
+        assert [(d, t) for d, t, _ in published] == [(f"d{i}", "theme_abc") for i in range(3)]
+        assert self._acked(mock_queue) == ["m0", "m1", "m2"]
 
 
 # ── TestHealthCheck ────────────────────────────────────────

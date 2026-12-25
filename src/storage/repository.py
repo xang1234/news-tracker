@@ -723,6 +723,23 @@ class DocumentRepository:
         result = await self._db.fetchval(sql, doc_id, theme_ids)
         return result is not None
 
+    async def add_theme_batch(self, assignments: list[tuple[str, str]]) -> None:
+        """``update_themes`` for many (doc_id, theme_id) pairs in one statement."""
+        if not assignments:
+            return
+        sql = """
+            UPDATE documents AS d
+            SET theme_ids = (
+                SELECT ARRAY(SELECT DISTINCT unnest(d.theme_ids || ARRAY[v.theme_id]))
+            ),
+            updated_at = NOW()
+            FROM unnest($1::text[], $2::text[]) AS v(id, theme_id)
+            WHERE d.id = v.id
+        """
+        await self._db.execute(
+            sql, [doc_id for doc_id, _ in assignments], [tid for _, tid in assignments]
+        )
+
     async def get_documents_without_sentiment(
         self,
         limit: int = 100,
