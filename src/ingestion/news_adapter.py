@@ -328,20 +328,25 @@ class NewsAdapter(BaseAdapter):
             if self._finlight_rotator:
                 sources.append(self._fetch_finlight(http_client))
 
-            batches = await asyncio.gather(*(_drain(source) for source in sources))
-
-        # Replay in priority order, as the sequential loop yielded them: a URL two
-        # providers return goes to the higher-priority one, and a provider that
-        # raised mid-way ends the cycle after the items it produced.
-        for items, error in batches:
-            for item in items:
-                url = item["article"].get("url", "")
-                if url in self._seen_urls:
-                    continue
-                self._seen_urls.add(url)
-                yield item
-            if error is not None:
-                raise error
+            drains = [asyncio.create_task(_drain(source)) for source in sources]
+            try:
+                # Replay in priority order, as the sequential loop yielded them: a
+                # URL two providers return goes to the higher-priority one, and a
+                # provider that raised ends the cycle after the items it produced.
+                for draining in drains:
+                    items, error = await draining
+                    for item in items:
+                        url = item["article"].get("url", "")
+                        if url in self._seen_urls:
+                            continue
+                        self._seen_urls.add(url)
+                        yield item
+                    if error is not None:
+                        raise error
+            finally:
+                for task in drains:
+                    task.cancel()  # providers left after an error or early close
+                await asyncio.gather(*drains, return_exceptions=True)
 
     async def _fetch_finnhub(
         self,

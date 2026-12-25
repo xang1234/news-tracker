@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 import httpx
@@ -79,3 +80,20 @@ async def test_provider_error_ends_cycle_after_items_it_produced() -> None:
     # Same output as one provider at a time: Finnhub's items, then its error.
     assert items == [("finnhub", "u1"), ("finnhub", "u2")]
     assert finnhub_calls == ["AAA", "BBB"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_first_provider_yields_without_waiting_for_slower_ones() -> None:
+    async def slow_newsapi(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(1.0)
+        return httpx.Response(200, json={"articles": _articles("u9")})
+
+    respx.get(FINNHUB_NEWS_URL).mock(return_value=httpx.Response(200, json=_articles("u1")))
+    respx.get(NEWSAPI_EVERYTHING_URL).mock(side_effect=slow_newsapi)
+    raw_items = _adapter(finnhub_key="f", newsapi_key="n")._fetch_raw()
+
+    t0 = time.perf_counter()
+    assert (await anext(raw_items))["article"]["url"] == "u1"
+    assert time.perf_counter() - t0 < 0.5
+    await raw_items.aclose()

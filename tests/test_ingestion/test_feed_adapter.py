@@ -621,3 +621,23 @@ async def test_conditional_headers_saved_only_for_feeds_reached() -> None:
     # "second" was never yielded: no ETag, so the next cycle does not get a 304
     # that would hide its entries.
     assert adapter._conditional_headers == {"first": {"etag": "first"}}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_first_feed_yields_without_waiting_for_a_later_stalled_feed() -> None:
+    fast = _feed("fast", url="https://fast.example.com/rss.xml")
+    stalled = _feed("stalled", url="https://stalled.example.com/rss.xml")
+
+    async def stall(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(1.0)
+        raise httpx.ReadTimeout("stalled", request=request)
+
+    respx.get(fast.url).mock(return_value=httpx.Response(200, text=RSS_FEED))
+    respx.get(stalled.url).mock(side_effect=stall)
+    raw_entries = FeedAdapter(feeds=[fast, stalled], now=_now, recency_days=7)._fetch_raw()
+
+    t0 = time.perf_counter()
+    assert (await anext(raw_entries))["feed"].slug == "fast"
+    assert time.perf_counter() - t0 < 0.5  # as soon as its feed is in, as before
+    await raw_entries.aclose()

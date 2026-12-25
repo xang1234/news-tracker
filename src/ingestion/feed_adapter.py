@@ -131,16 +131,16 @@ class FeedAdapter(BaseAdapter):
                             resolve(feed, entry, url)
                 return outcome
 
+            # Feeds download concurrently: a stalled feed costs its own timeout
+            # instead of delaying every feed queued behind it.
+            fetches = [asyncio.create_task(fetch(feed)) for feed in feeds]
             try:
-                # Feeds download concurrently: a stalled feed costs its own timeout
-                # instead of delaying every feed queued behind it.
-                outcomes = await asyncio.gather(*(fetch(f) for f in feeds))
-
-                # Then the sequential loop runs unchanged, in feed order, awaiting the
-                # prefetched content: same picks, dedup, seen-entry cache, health
-                # and per-feed error handling as fetching one feed at a time.
+                # The sequential loop runs unchanged, in feed order, awaiting each
+                # feed and its prefetched content: same picks, dedup, seen-entry
+                # cache, health and per-feed error handling as one feed at a time.
                 seen_urls: set[str] = set()
-                for feed, (response, entries, status, error) in zip(feeds, outcomes, strict=True):
+                for feed, fetching in zip(feeds, fetches, strict=True):
+                    response, entries, status, error = await fetching
                     if response is not None:
                         self._store_conditional_headers(feed, response)
                     if entries is None:
@@ -156,9 +156,10 @@ class FeedAdapter(BaseAdapter):
                         logger.warning("RSS feed fetch failed for %s: %s", feed.slug, exc)
                         continue
             finally:
-                for task in articles.values():
-                    task.cancel()  # unused prefetches; a no-op on finished ones
-                await asyncio.gather(*articles.values(), return_exceptions=True)
+                leftovers = [*fetches, *articles.values()]
+                for task in leftovers:
+                    task.cancel()  # unused fetches; a no-op on finished ones
+                await asyncio.gather(*leftovers, return_exceptions=True)
 
     def _limiter_for(self, host: str) -> FeedRateLimiter:
         if self._shared_limiter is not None:
