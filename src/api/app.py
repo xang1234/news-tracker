@@ -61,6 +61,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             service_name=settings.otel_service_name,
             otlp_endpoint=settings.otel_exporter_otlp_endpoint,
         )
+
     async def _start_broadcaster() -> None:
         try:
             broadcaster = await services.get_alert_broadcaster()

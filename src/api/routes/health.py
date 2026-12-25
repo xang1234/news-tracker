@@ -171,9 +171,7 @@ async def _check_redis_and_queues(
             ping_result = raw_results[0]
             if isinstance(ping_result, BaseException) or not ping_result:
                 details = (
-                    {"error": str(ping_result)}
-                    if isinstance(ping_result, BaseException)
-                    else None
+                    {"error": str(ping_result)} if isinstance(ping_result, BaseException) else None
                 )
                 return (
                     ComponentHealth(
