@@ -19,6 +19,7 @@ contributions consistent with the sentiment number on screen.
 
 from __future__ import annotations
 
+import heapq
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -68,7 +69,18 @@ def attribute_documents(
     if total_weight <= 0:
         return []
 
-    contributions = [
+    def rank(item: tuple[DocumentSentiment, float]) -> tuple[float, float]:
+        doc, weight = item
+        polarity = _LABEL_POLARITY.get(doc.label, 0.0)
+        return abs(weight * polarity / total_weight), weight / total_weight
+
+    # nlargest == sorted(reverse=True)[:limit] (ties included) without building
+    # and sorting a contribution object for every document in the window.
+    if limit is None:
+        ranked = sorted(weighted, key=rank, reverse=True)
+    else:
+        ranked = heapq.nlargest(limit, weighted, key=rank)
+    return [
         DocumentContribution(
             document_id=doc.document_id,
             timestamp=doc.timestamp,
@@ -78,13 +90,8 @@ def attribute_documents(
             sentiment_contribution=weight * _LABEL_POLARITY.get(doc.label, 0.0) / total_weight,
             volume_contribution=weight / total_weight,
         )
-        for doc, weight in weighted
+        for doc, weight in ranked
     ]
-    contributions.sort(
-        key=lambda c: (abs(c.sentiment_contribution), c.volume_contribution),
-        reverse=True,
-    )
-    return contributions[:limit] if limit is not None else contributions
 
 
 class AttributionService:
