@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,12 +23,18 @@ _MIGRATION_LOCK_ID = 873541
 # for every older snapshot, so a runner blocked on its lock would deadlock it.
 _NO_TRANSACTION_LOCK_ID = 873542
 _LOCK_POLL_SECONDS = 0.5
+# Bounds each no-transaction statement and the wait for its lock. A concurrent
+# index build on a big table outlasts the pool's 60 s command_timeout, and
+# asyncpg reads timeout=None as that 60 s.
+_DDL_TIMEOUT_SECONDS = 3600.0
 # First line of a migration that must run outside a transaction block
 # (``CREATE INDEX CONCURRENTLY``). Its statements run one at a time, split on
-# ``;``, so such a file must not put ``;`` or ``--`` inside a literal.
+# ``;``, so such a file must not put ``;`` or ``--`` inside a literal, and each
+# statement must be safe to rerun: a failure leaves the earlier ones applied.
 _NO_TRANSACTION_MARKER = "-- migrate: no-transaction"
 _CONCURRENT_INDEX_RE = re.compile(
-    r"CREATE INDEX CONCURRENTLY IF NOT EXISTS (\w+)\s+ON\s+(?:(\w+)\.)?\w+",
+    r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(\w+)\s+ON\s+(?:(\w+)\.)?\w+",
     re.IGNORECASE,
 )
 _SAME_VERSION_PRIORITIES = {
@@ -37,7 +44,7 @@ _SAME_VERSION_PRIORITIES = {
 
 
 class MigrationSession(Protocol):
-    async def execute(self, query: str, *args: object) -> str: ...
+    async def execute(self, query: str, *args: object, timeout: float | None = None) -> str: ...
 
     async def fetch(self, query: str, *args: object) -> list[object]: ...
 
@@ -137,8 +144,7 @@ async def _apply_outside_transaction(db: Database, migration: Migration) -> bool
     runner applied the migration first.
     """
     async with db.acquire() as conn:
-        while not await conn.fetchval("SELECT pg_try_advisory_lock($1)", _NO_TRANSACTION_LOCK_ID):
-            await asyncio.sleep(_LOCK_POLL_SECONDS)
+        await _take_no_transaction_lock(conn, migration)
         try:
             if migration.name in await _get_applied_migrations(conn):
                 return False
@@ -146,12 +152,31 @@ async def _apply_outside_transaction(db: Database, migration: Migration) -> bool
             for statement in (s.strip() for s in sql.split(";")):
                 if statement:
                     await _drop_invalid_index(conn, statement)
-                    await conn.execute(statement)
+                    await conn.execute(statement, timeout=_DDL_TIMEOUT_SECONDS)
             await _mark_migrations_applied(conn, [migration.name])
         finally:
-            await conn.execute("SELECT pg_advisory_unlock($1)", _NO_TRANSACTION_LOCK_ID)
+            try:
+                await conn.execute("SELECT pg_advisory_unlock($1)", _NO_TRANSACTION_LOCK_ID)
+            except Exception:
+                # Never mask the migration's own error. A lost connection took the
+                # lock with it, and the pool's reset query unlocks a live one.
+                logger.warning("Could not release the migration lock", exc_info=True)
     logger.info("Applied migration %s outside a transaction", migration.name)
     return True
+
+
+async def _take_no_transaction_lock(session: MigrationSession, migration: Migration) -> None:
+    deadline = time.monotonic() + _DDL_TIMEOUT_SECONDS
+    waiting = False
+    while not await session.fetchval("SELECT pg_try_advisory_lock($1)", _NO_TRANSACTION_LOCK_ID):
+        if not waiting:
+            logger.warning("Waiting for another runner to finish %s", migration.name)
+            waiting = True
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Gave up after {_DDL_TIMEOUT_SECONDS:.0f} s waiting to apply {migration.name}"
+            )
+        await asyncio.sleep(_LOCK_POLL_SECONDS)
 
 
 async def _drop_invalid_index(session: MigrationSession, statement: str) -> None:
@@ -169,7 +194,9 @@ async def _drop_invalid_index(session: MigrationSession, statement: str) -> None
     )
     if invalid:
         logger.warning("Rebuilding invalid index %s", index)
-        await session.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index}")
+        await session.execute(
+            f"DROP INDEX CONCURRENTLY IF EXISTS {index}", timeout=_DDL_TIMEOUT_SECONDS
+        )
 
 
 async def _ensure_schema_migrations_table(db: Database) -> None:

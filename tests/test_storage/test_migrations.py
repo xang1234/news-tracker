@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
 
-from src.storage.migrations import Migration, apply_migrations, list_migrations
+from src.storage.migrations import (
+    _DDL_TIMEOUT_SECONDS,
+    Migration,
+    _drop_invalid_index,
+    apply_migrations,
+    list_migrations,
+)
 
 _MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "migrations"
 
@@ -34,6 +41,10 @@ class RecordingDatabase:
         self.on_acquire = lambda: None
         self.try_lock_results: Iterator[bool] = iter(())
         self.lock_attempts = 0
+        # timeout passed with each statement, and errors raised by statements
+        # containing a key
+        self.timeouts: dict[str, float | None] = {}
+        self.fail_on: dict[str, Exception] = {}
 
     async def execute(self, query: str, *args: object) -> str:
         self.executed_sql.append(query)
@@ -79,9 +90,13 @@ class RecordingConnection:
         self.database = database
         self.in_transaction = in_transaction
 
-    async def execute(self, query: str, *args: object) -> str:
+    async def execute(self, query: str, *args: object, timeout: float | None = None) -> str:
         self.database.executed_sql.append(query)
         self.database.statements.append((self.in_transaction, query))
+        self.database.timeouts[query] = timeout
+        for fragment, error in self.database.fail_on.items():
+            if fragment in query:
+                raise error
         if "CREATE TABLE IF NOT EXISTS schema_migrations" in query:
             self.database.tables.add("schema_migrations")
         if "INSERT INTO schema_migrations" in query:
@@ -340,3 +355,83 @@ async def test_no_transaction_migration_applied_by_another_runner_is_skipped(
 
     assert executed == ["001_table.sql", "003_after.sql"]
     assert not any("CREATE INDEX" in sql for _tx, sql in db.statements)
+
+
+@pytest.mark.asyncio
+async def test_no_transaction_ddl_outlasts_the_pool_command_timeout(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The pool's command_timeout is 60 s and asyncpg reads timeout=None as that,
+    # so each concurrent build and repair drop passes its own long timeout.
+    migrations = _write_migrations(tmp_path, _CONCURRENT_FILES)
+    monkeypatch.setattr("src.storage.migrations.list_migrations", lambda: migrations)
+    db = RecordingDatabase()
+    db.invalid_indexes = {"public.idx_a"}
+
+    await apply_migrations(db)  # type: ignore[arg-type]
+
+    ddl = {sql: t for sql, t in db.timeouts.items() if "INDEX CONCURRENTLY" in sql}
+    assert len(ddl) == 3
+    assert set(ddl.values()) == {_DDL_TIMEOUT_SECONDS}
+    assert _DDL_TIMEOUT_SECONDS > 60
+
+
+@pytest.mark.asyncio
+async def test_unlock_failure_does_not_mask_the_migration_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # A connection lost mid-build fails the unlock too; the build's error must win.
+    migrations = _write_migrations(tmp_path, _CONCURRENT_FILES)
+    monkeypatch.setattr("src.storage.migrations.list_migrations", lambda: migrations)
+    db = RecordingDatabase()
+    db.fail_on = {
+        "idx_b": RuntimeError("connection was closed in the middle of operation"),
+        "pg_advisory_unlock": ConnectionError("connection is closed"),
+    }
+
+    with pytest.raises(RuntimeError, match="closed in the middle"):
+        await apply_migrations(db)  # type: ignore[arg-type]
+    assert "002_indexes.sql" not in db.applied_migrations
+
+
+@pytest.mark.asyncio
+async def test_no_transaction_lock_wait_is_bounded_and_logged(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    migrations = _write_migrations(tmp_path, _CONCURRENT_FILES)
+    monkeypatch.setattr("src.storage.migrations.list_migrations", lambda: migrations)
+    monkeypatch.setattr("src.storage.migrations._LOCK_POLL_SECONDS", 0)
+    monkeypatch.setattr("src.storage.migrations._DDL_TIMEOUT_SECONDS", 0)
+    db = RecordingDatabase()
+    db.try_lock_results = itertools.repeat(False)
+
+    with pytest.raises(TimeoutError, match="002_indexes.sql"):
+        await apply_migrations(db)  # type: ignore[arg-type]
+
+    assert "Waiting for another runner to finish 002_indexes.sql" in caplog.text
+    session = [sql for tx, sql in db.statements if not tx]
+    assert session == []  # no build, and no unlock of a lock it never took
+
+
+@pytest.mark.parametrize(
+    ("statement", "index"),
+    [
+        ("CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_a ON t (id)", "public.idx_a"),
+        ("CREATE INDEX CONCURRENTLY idx_a ON t (id)", "public.idx_a"),
+        (
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_u ON intel_pub.rm (k)",
+            "intel_pub.idx_u",
+        ),
+        ("create  index\n  concurrently idx_l on intel_pub.rm using gin (k)", "intel_pub.idx_l"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_invalid_index_is_dropped_for_every_concurrent_build_form(
+    statement: str, index: str
+) -> None:
+    db = RecordingDatabase()
+    db.invalid_indexes = {index}
+
+    await _drop_invalid_index(RecordingConnection(db, in_transaction=False), statement)
+
+    assert db.executed_sql == [f"DROP INDEX CONCURRENTLY IF EXISTS {index}"]
