@@ -439,7 +439,6 @@ class ProcessingService:
         duplicates = 0
         errors = 0
         ack_ids: list[str] = []
-        stored: list[tuple[str, NormalizedDocument]] = []
 
         for msg_id, doc in batch:
             try:
@@ -511,41 +510,30 @@ class ProcessingService:
                     ack_ids.append(msg_id)
                     continue
 
-                stored.append((msg_id, doc))
+                # Stage 4: Queue for embedding generation
+                if self._embedding_queue:
+                    try:
+                        await self._embedding_queue.publish(doc.id)
+                    except Exception as e:
+                        # Log but don't fail the document processing
+                        logger.warning(
+                            "Failed to queue embedding job",
+                            doc_id=doc.id,
+                            error=str(e),
+                        )
 
-            except Exception as e:
-                # Catch any unexpected errors (e.g., from queue.nack itself)
-                errors += 1
-                logger.error(
-                    "Unexpected error processing document",
-                    doc_id=doc.id,
-                    error=str(e),
-                )
-                self._metrics.record_error(
-                    "unknown",
-                    type(e).__name__,
-                    is_adapter=False,
-                )
+                # Stage 5: Queue for sentiment analysis
+                if self._sentiment_queue:
+                    try:
+                        await self._sentiment_queue.publish(doc.id)
+                    except Exception as e:
+                        # Log but don't fail the document processing
+                        logger.warning(
+                            "Failed to queue sentiment job",
+                            doc_id=doc.id,
+                            error=str(e),
+                        )
 
-        # Stages 4-5: queue embedding + sentiment jobs, one pipeline each.
-        # Best effort, as before: a failure is logged, not retried.
-        stored_ids = [doc.id for _, doc in stored]
-        for name, queue in (
-            ("embedding", self._embedding_queue),
-            ("sentiment", self._sentiment_queue),
-        ):
-            if queue and stored_ids:
-                try:
-                    await queue.publish_batch(stored_ids)
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to queue {name} jobs",
-                        doc_ids=stored_ids,
-                        error=str(e),
-                    )
-
-        for msg_id, doc in stored:
-            try:
                 # Stage 6: Extract narrative claims (events/entities → claims)
                 if self._claim_extraction_enabled and self._claim_repo is not None:
                     await self._extract_and_persist_claims(doc, self._claim_repo)
@@ -557,7 +545,7 @@ class ProcessingService:
                 ack_ids.append(msg_id)
 
             except Exception as e:
-                # Catch any unexpected errors (e.g., from claim extraction)
+                # Catch any unexpected errors (e.g., from queue.nack itself)
                 errors += 1
                 logger.error(
                     "Unexpected error processing document",

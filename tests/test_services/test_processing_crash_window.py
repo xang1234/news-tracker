@@ -1,0 +1,47 @@
+"""A stored document is queued and claim-extracted before the next one is touched.
+
+Its redelivery is acked as a duplicate, so stages 4-6 deferred to the end of
+the batch would be lost for good if the worker dies (or is cancelled) mid-batch.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from src.services.processing_service import ProcessingService
+
+
+@pytest.mark.asyncio
+async def test_cancel_mid_batch_keeps_stages_4_to_6_of_stored_docs() -> None:
+    svc = ProcessingService.__new__(ProcessingService)
+    svc._preprocessor = SimpleNamespace(process=lambda doc: doc)
+    svc._queue = AsyncMock()
+    svc._metrics = MagicMock()
+    svc._repository = object()
+    svc._embedding_queue = AsyncMock()
+    svc._sentiment_queue = AsyncMock()
+    svc._claim_extraction_enabled = True
+    svc._claim_repo = object()
+    svc._extract_and_persist_claims = AsyncMock()
+
+    async def store_if_unique(doc, *, repository):
+        if doc.id == "news_1":
+            raise asyncio.CancelledError  # worker shut down during the second store
+        return SimpleNamespace(is_duplicate=False)
+
+    svc._deduplicator = SimpleNamespace(store_if_unique=store_if_unique)
+    batch = [
+        (f"m{i}", SimpleNamespace(id=f"news_{i}", platform="news", should_filter=False))
+        for i in range(2)
+    ]
+
+    with pytest.raises(asyncio.CancelledError):
+        await svc._process_batch(batch)
+
+    svc._embedding_queue.publish.assert_awaited_once_with("news_0")
+    svc._sentiment_queue.publish.assert_awaited_once_with("news_0")
+    assert svc._extract_and_persist_claims.await_args.args[0].id == "news_0"
