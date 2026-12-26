@@ -1,4 +1,4 @@
-FROM node:22-alpine
+FROM node:22-alpine AS dev
 
 WORKDIR /app
 
@@ -16,3 +16,8 @@ COPY public/ public/
 EXPOSE 5151
 
 CMD ["npx", "vite", "--host", "0.0.0.0"]
+
+# Production bundle. `vite preview` falls back to server.proxy, so /api and /ws work unchanged.
+FROM dev AS prod
+RUN npx vite build
+CMD ["npx", "vite", "preview", "--host", "0.0.0.0", "--port", "5151"]
