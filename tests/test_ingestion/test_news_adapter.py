@@ -97,3 +97,27 @@ async def test_first_provider_yields_without_waiting_for_slower_ones() -> None:
     assert (await anext(raw_items))["article"]["url"] == "u1"
     assert time.perf_counter() - t0 < 0.5
     await raw_items.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_finnhub_yields_each_ticker_before_its_later_tickers_answer() -> None:
+    first_item_out = asyncio.Event()
+
+    async def finnhub(request: httpx.Request) -> httpx.Response:
+        symbol = request.url.params["symbol"]
+        if symbol != "AAA":
+            await first_item_out.wait()  # as on main: AAA's items go out before BBB answers
+        return httpx.Response(200, json=_articles(f"u-{symbol}"))
+
+    respx.get(FINNHUB_NEWS_URL).mock(side_effect=finnhub)
+    raw_items = _adapter(finnhub_key="f")._fetch_raw()
+    try:
+        first = await asyncio.wait_for(anext(raw_items), timeout=2)
+        first_item_out.set()
+        rest = [item["article"]["url"] async for item in raw_items]
+    finally:
+        await raw_items.aclose()
+
+    assert first["article"]["url"] == "u-AAA"
+    assert rest == ["u-BBB", "u-CCC"]

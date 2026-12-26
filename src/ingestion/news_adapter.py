@@ -328,25 +328,26 @@ class NewsAdapter(BaseAdapter):
             if self._finlight_rotator:
                 sources.append(self._fetch_finlight(http_client))
 
-            drains = [asyncio.create_task(_drain(source)) for source in sources]
+            queues: list[asyncio.Queue[dict[str, Any] | None]] = [asyncio.Queue() for _ in sources]
+            pumps = [asyncio.create_task(_pump(s, q)) for s, q in zip(sources, queues, strict=True)]
             try:
                 # Replay in priority order, as the sequential loop yielded them: a
                 # URL two providers return goes to the higher-priority one, and a
                 # provider that raised ends the cycle after the items it produced.
-                for draining in drains:
-                    items, error = await draining
-                    for item in items:
+                # The provider being replayed streams; later ones buffer meanwhile.
+                for pump, queue in zip(pumps, queues, strict=True):
+                    while (item := await queue.get()) is not None:
                         url = item["article"].get("url", "")
                         if url in self._seen_urls:
                             continue
                         self._seen_urls.add(url)
                         yield item
-                    if error is not None:
+                    if (error := await pump) is not None:
                         raise error
             finally:
-                for task in drains:
+                for task in pumps:
                     task.cancel()  # providers left after an error or early close
-                await asyncio.gather(*drains, return_exceptions=True)
+                await asyncio.gather(*pumps, return_exceptions=True)
 
     async def _fetch_finnhub(
         self,
@@ -760,14 +761,16 @@ class NewsAdapter(BaseAdapter):
         return self._has_any_api_configured()
 
 
-async def _drain(
+async def _pump(
     source: AsyncIterator[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], Exception | None]:
-    """Everything ``source`` yields, and the exception that stopped it, if any."""
-    items: list[dict[str, Any]] = []
+    queue: asyncio.Queue[dict[str, Any] | None],
+) -> Exception | None:
+    """Put each item ``source`` yields on ``queue``, then None. Return the error that stopped it."""
     try:
         async for item in source:
-            items.append(item)
+            queue.put_nowait(item)
     except Exception as exc:
-        return items, exc
-    return items, None
+        return exc
+    finally:
+        queue.put_nowait(None)
+    return None
