@@ -7,6 +7,7 @@ to prevent cascading failures when downstream services are unhealthy.
 Pattern: Decorator (CircuitBreaker wraps any NotificationChannel).
 """
 
+import asyncio
 import enum
 import logging
 import time
@@ -38,13 +39,36 @@ class NotificationChannel(ABC):
             True if delivery succeeded, False otherwise.
         """
 
+    async def close(self) -> None:  # noqa: B027 - optional hook, no-op by default
+        """Release network resources held by the channel."""
 
-class WebhookChannel(NotificationChannel):
-    """Delivers alerts as JSON POST to an arbitrary HTTP endpoint.
 
-    Creates a new ``httpx.AsyncClient`` per call (short-lived, no pooling)
-    matching the project's HTTP pattern.
-    """
+class _PooledHTTPChannel(NotificationChannel):
+    """Reuses one ``httpx.AsyncClient`` so each alert skips TCP/TLS setup."""
+
+    def __init__(self, timeout: float) -> None:
+        self._timeout = timeout
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _http(self) -> httpx.AsyncClient:
+        # A client's connections belong to the loop that opened them, so a channel
+        # reused under a new event loop (e.g. another asyncio.run) gets a new client.
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._client.is_closed or self._client_loop is not loop:
+            self._client = httpx.AsyncClient(timeout=self._timeout)
+            self._client_loop = loop
+        return self._client
+
+    async def close(self) -> None:
+        client, self._client = self._client, None
+        # A client from a finished loop has nothing left to close here.
+        if client is not None and self._client_loop is asyncio.get_running_loop():
+            await client.aclose()
+
+
+class WebhookChannel(_PooledHTTPChannel):
+    """Delivers alerts as JSON POST to an arbitrary HTTP endpoint."""
 
     def __init__(
         self,
@@ -52,9 +76,9 @@ class WebhookChannel(NotificationChannel):
         headers: dict[str, str] | None = None,
         timeout: float = 10.0,
     ) -> None:
+        super().__init__(timeout)
         self._url = url
         self._headers = headers or {}
-        self._timeout = timeout
 
     @property
     def name(self) -> str:
@@ -80,21 +104,20 @@ class WebhookChannel(NotificationChannel):
     async def send(self, alert: Alert) -> bool:
         payload = self._build_payload(alert)
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.post(
-                    self._url,
-                    json=payload,
-                    headers=self._headers,
-                )
-                if resp.is_success:
-                    return True
-                logger.warning(
-                    "Webhook %s returned %d for alert %s",
-                    self._url,
-                    resp.status_code,
-                    alert.alert_id,
-                )
-                return False
+            resp = await self._http().post(
+                self._url,
+                json=payload,
+                headers=self._headers,
+            )
+            if resp.is_success:
+                return True
+            logger.warning(
+                "Webhook %s returned %d for alert %s",
+                self._url,
+                resp.status_code,
+                alert.alert_id,
+            )
+            return False
         except httpx.TimeoutException:
             logger.warning(
                 "Webhook %s timed out for alert %s",
@@ -112,7 +135,7 @@ class WebhookChannel(NotificationChannel):
             return False
 
 
-class SlackChannel(NotificationChannel):
+class SlackChannel(_PooledHTTPChannel):
     """Delivers alerts to a Slack channel via incoming webhook.
 
     Formats alerts using Slack Block Kit for rich display.
@@ -124,9 +147,9 @@ class SlackChannel(NotificationChannel):
         channel: str | None = None,
         timeout: float = 10.0,
     ) -> None:
+        super().__init__(timeout)
         self._webhook_url = webhook_url
         self._channel = channel
-        self._timeout = timeout
 
     @property
     def name(self) -> str:
@@ -179,16 +202,15 @@ class SlackChannel(NotificationChannel):
     async def send(self, alert: Alert) -> bool:
         payload = self._format_message(alert)
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.post(self._webhook_url, json=payload)
-                if resp.is_success:
-                    return True
-                logger.warning(
-                    "Slack webhook returned %d for alert %s",
-                    resp.status_code,
-                    alert.alert_id,
-                )
-                return False
+            resp = await self._http().post(self._webhook_url, json=payload)
+            if resp.is_success:
+                return True
+            logger.warning(
+                "Slack webhook returned %d for alert %s",
+                resp.status_code,
+                alert.alert_id,
+            )
+            return False
         except httpx.TimeoutException:
             logger.warning(
                 "Slack webhook timed out for alert %s",
@@ -243,6 +265,16 @@ class CircuitBreaker(NotificationChannel):
     @property
     def state(self) -> CircuitState:
         return self._state
+
+    @property
+    def rejecting_for(self) -> float:
+        """Seconds ``send`` keeps rejecting without calling the channel (0 if it would call it)."""
+        if self._state != CircuitState.OPEN:
+            return 0.0
+        return max(0.0, self._recovery_timeout - (time.monotonic() - self._last_failure_time))
+
+    async def close(self) -> None:
+        await self._channel.close()
 
     async def send(self, alert: Alert) -> bool:
         if self._state == CircuitState.OPEN:

@@ -33,6 +33,10 @@ class ClientConnection:
     severity: str | None = None
     theme_id: str | None = None
     connected_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    # Alerts and heartbeats come from two tasks, and the websockets server allows
+    # one pending drain per connection (a second one fails an assertion), so sends
+    # to one client take turns.
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
 
 class AlertBroadcaster:
@@ -48,10 +52,13 @@ class AlertBroadcaster:
         self,
         max_connections: int = 100,
         heartbeat_interval: int = 30,
+        send_timeout: float = 2.0,
     ) -> None:
         self._max_connections = max_connections
         self._heartbeat_interval = heartbeat_interval
+        self._send_timeout = send_timeout
         self._clients: dict[WebSocket, ClientConnection] = {}
+        self._closing: set[asyncio.Task] = set()
         self._subscriber_task: asyncio.Task | None = None
         self._heartbeat_task: asyncio.Task | None = None
         self._pubsub: Any | None = None
@@ -164,6 +171,8 @@ class AlertBroadcaster:
             self._pubsub = None
 
         self._clients.clear()
+        for task in list(self._closing):
+            task.cancel()
         logger.info("AlertBroadcaster stopped")
 
     @staticmethod
@@ -242,19 +251,68 @@ class AlertBroadcaster:
         alert_severity = alert_data.get("severity")
         alert_theme_id = alert_data.get("theme_id")
 
-        disconnected: list[WebSocket] = []
+        targets = [
+            ws
+            for ws, client in self._clients.items()
+            if self._matches_filters(client, alert_severity, alert_theme_id)
+        ]
+        if targets:
+            await self._fan_out(targets, json.dumps(payload))
 
-        for ws, client in list(self._clients.items()):
-            if not self._matches_filters(client, alert_severity, alert_theme_id):
-                continue
+    async def _fan_out(self, targets: list[WebSocket], message: str) -> None:
+        """Send one frame to all targets at once.
 
+        Each send gets ``send_timeout`` seconds, so a client that stops reading
+        delays healthy clients (and the pub/sub listener) by at most twice that:
+        its own send plus a heartbeat send to the same client that went first.
+        A client whose send times out is evicted and its socket closed; one
+        whose send fails is disconnected, as before.
+        """
+        outcomes = await asyncio.gather(*(self._send(ws, message) for ws in targets))
+        for ws, outcome in zip(targets, outcomes, strict=True):
+            if isinstance(outcome, TimeoutError):
+                self._evict(ws)
+            elif outcome is not None:
+                self.disconnect(ws)
+
+    async def _send(self, ws: WebSocket, message: str) -> Exception | None:
+        """Send one frame; the error, if any, instead of raising it."""
+        client = self._clients.get(ws)
+        if client is None:
+            return None
+        async with client.send_lock:  # the timeout below excludes this wait
+            if ws not in self._clients:  # evicted while waiting
+                return None
             try:
-                await ws.send_text(json.dumps(payload))
-            except Exception:
-                disconnected.append(ws)
+                await asyncio.wait_for(ws.send_text(message), timeout=self._send_timeout)
+            except TimeoutError as e:
+                logger.warning("WebSocket send exceeded %.1fs; evicting client", self._send_timeout)
+                return e
+            except Exception as e:
+                return e
+        return None
 
-        for ws in disconnected:
-            self.disconnect(ws)
+    def _evict(self, ws: WebSocket) -> None:
+        """Drop a client and close its socket in the background.
+
+        The client stopped reading, so the socket is closed rather than left
+        open but silent.
+        """
+        client = self._clients.get(ws)
+        if client is None:
+            return
+        self.disconnect(ws)
+        task = asyncio.create_task(self._close_quietly(ws, client.send_lock))
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+
+    async def _close_quietly(self, ws: WebSocket, send_lock: asyncio.Lock) -> None:
+        with contextlib.suppress(Exception):
+            async with send_lock:
+                await asyncio.wait_for(
+                    ws.close(code=1008, reason="Client too slow"),
+                    timeout=self._send_timeout,
+                )
 
     @staticmethod
     def _matches_filters(
@@ -290,15 +348,6 @@ class AlertBroadcaster:
                         "timestamp": datetime.now(UTC).isoformat(),
                     }
                 )
-
-                disconnected: list[WebSocket] = []
-                for ws in list(self._clients):
-                    try:
-                        await ws.send_text(heartbeat)
-                    except Exception:
-                        disconnected.append(ws)
-
-                for ws in disconnected:
-                    self.disconnect(ws)
+                await self._fan_out(list(self._clients), heartbeat)
         except asyncio.CancelledError:
             pass

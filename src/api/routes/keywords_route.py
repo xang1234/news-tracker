@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from starlette.requests import Request
 
 from src.api.auth import verify_api_key
+from src.api.concurrency import run_blocking
 from src.api.dependencies import get_keywords_service
 from src.api.models import (
     ErrorResponse,
@@ -50,7 +51,7 @@ async def extract_keywords(
     start_time = time.perf_counter()
 
     try:
-        batch_results = await service.extract_batch(body.texts)
+        batch_results = await run_blocking(lambda: service.extract_batch(body.texts))
 
         results = []
         for text, keywords in zip(body.texts, batch_results, strict=True):
