@@ -136,26 +136,37 @@ async def run_daily_clustering(
     result.documents_assigned = len(strong_assignments) + len(weak_assignments)
     result.documents_unassigned = len(unassigned_indices)
 
+    # A doc that already carries its theme was assigned, counted and folded
+    # into the centroid by the real-time ClusteringWorker or an earlier run of
+    # this job. Phases 6-8 write, fold and count only the new assignments, so
+    # a re-run leaves theme_ids, centroids and document_count as they were.
+    def already_assigned(doc_idx: int, theme_idx: int) -> bool:
+        return themes[theme_idx].theme_id in docs[doc_idx]["theme_ids"]
+
     # Phase 6: Persist assignments
     all_assignments = strong_assignments + weak_assignments
+    new_counts: dict[str, int] = {}
     for doc_idx, theme_idx, _sim in all_assignments:
-        # Already assigned, by the real-time ClusteringWorker or an earlier run
-        # of this job: skip the write. theme_ids is GIN-indexed, so even a no-op
-        # UPDATE is usually non-HOT and re-inserts the row into the HNSW
+        # Skipping matters for speed too: theme_ids is GIN-indexed, so even a
+        # no-op UPDATE is usually non-HOT and re-inserts the row into the HNSW
         # embedding index, tens of ms per row at 500k documents.
-        if themes[theme_idx].theme_id in docs[doc_idx]["theme_ids"]:
+        if already_assigned(doc_idx, theme_idx):
             continue
+        tid = themes[theme_idx].theme_id
         try:
-            await doc_repo.update_themes(docs[doc_idx]["id"], [themes[theme_idx].theme_id])
+            if await doc_repo.update_themes(docs[doc_idx]["id"], [tid]):
+                new_counts[tid] = new_counts.get(tid, 0) + 1
         except Exception as e:
             logger.error("Failed to assign doc %s: %s", docs[doc_idx]["id"], e)
             result.errors.append(f"assign:{docs[doc_idx]['id']}: {e}")
 
-    # Phase 7: EMA centroid update for strong assignments
+    # Phase 7: EMA centroid update for new strong assignments
     lr = config.centroid_learning_rate
     theme_centroid_updates: dict[str, np.ndarray] = {}
 
     for doc_idx, theme_idx, _sim in strong_assignments:
+        if already_assigned(doc_idx, theme_idx):
+            continue
         theme = themes[theme_idx]
         tid = theme.theme_id
         current = theme_centroid_updates.get(tid, theme.centroid.copy())
@@ -169,13 +180,14 @@ async def run_daily_clustering(
             logger.error("Failed to update centroid for %s: %s", tid, e)
             result.errors.append(f"centroid:{tid}: {e}")
 
-    # Phase 8: Update document_count per theme
+    # Phase 8: Grow document_count by the docs written above. theme_doc_counts
+    # (every doc assigned on the day) feeds the day's metrics and alerts.
     theme_doc_counts: dict[str, int] = {}
     for _doc_idx, theme_idx, _sim in all_assignments:
         tid = themes[theme_idx].theme_id
         theme_doc_counts[tid] = theme_doc_counts.get(tid, 0) + 1
 
-    for tid, count in theme_doc_counts.items():
+    for tid, count in new_counts.items():
         try:
             await database.execute(
                 "UPDATE themes SET document_count = document_count + $2 WHERE theme_id = $1",
