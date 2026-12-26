@@ -348,6 +348,26 @@ class TestProcessBatch:
         ] * 2
 
     @pytest.mark.asyncio
+    async def test_rolled_back_assignments_are_not_counted_twice(
+        self, worker, mock_doc_repo, mock_theme_repo, mock_queue, monkeypatch
+    ):
+        """The batch write fails once, the per-job retries commit: each job counts once."""
+        import src.clustering.worker as worker_module
+
+        metrics = MagicMock()
+        monkeypatch.setattr(worker_module, "get_metrics", lambda: metrics)
+        docs = {d: _make_doc(doc_id=d, embedding=[1.0] * 768) for d in ("a", "b")}
+        mock_doc_repo.get_by_ids.side_effect = lambda ids: [docs[i] for i in ids]
+        self._themes(mock_theme_repo, np.ones(768, dtype=np.float32), ids=["theme_a"])
+        mock_theme_repo.apply_assignments.side_effect = [RuntimeError("deadlock"), None, None]
+
+        await worker._process_batch([_make_job(d, msg_id=f"m-{d}") for d in ("a", "b")])
+
+        assert sorted(self._acked(mock_queue)) == ["m-a", "m-b"]
+        assert metrics.record_clustering_assigned.call_count == 2
+        assert metrics.clustering_similarity.observe.call_count == 2
+
+    @pytest.mark.asyncio
     async def test_a_poison_job_fails_alone_not_its_whole_batch(
         self, worker, mock_doc_repo, mock_theme_repo, mock_queue
     ):

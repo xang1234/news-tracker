@@ -321,7 +321,7 @@ class ClusteringWorker:
             # Per touched theme: [documents, decay, delta] with this batch's EMA
             # steps equal to decay * centroid + delta (see apply_assignments).
             touched: dict[int, list[Any]] = {}
-            for job, doc, embedding in to_match:
+            for job, _, embedding in to_match:
                 similarity = -np.inf
                 if theme_ids:
                     similarities = unit @ _unit_rows(embedding)[0]
@@ -336,8 +336,6 @@ class ClusteringWorker:
                     handled.append(job.message_id)
                     continue
 
-                metrics.clustering_similarity.observe(similarity)
-
                 # --- EMA centroid update, visible to the next job ---
                 centroids[best] = self._ema_centroid_update(centroids[best], embedding, lr)
                 unit[best] = _unit_rows(centroids[best])[0]
@@ -347,7 +345,6 @@ class ClusteringWorker:
                 step[2] = (1.0 - lr) * step[2] + lr * embedding.astype(np.float64)
 
                 assigned.append((job, theme_ids[best], similarity))
-                metrics.record_clustering_assigned(platform=doc.platform)
                 logger.debug(
                     "Document assigned to theme",
                     document_id=job.document_id,
@@ -404,6 +401,10 @@ class ClusteringWorker:
                 errors = len(failed)
         else:
             errors = 0
+            # Only committed assignments count (a rolled-back batch is retried per job).
+            for job, _, similarity in assigned:
+                metrics.clustering_similarity.observe(similarity)
+                metrics.record_clustering_assigned(platform=docs[job.document_id].platform)
             if self._narrative_queue is not None and assigned:
                 try:
                     await self._narrative_queue.publish_batch(
