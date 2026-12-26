@@ -351,3 +351,25 @@ async def test_shared_deduplicator_releases_locks_when_the_pipeline_reply_is_los
         await dedup._acquire_locks(dedup._bucket_keys(signature))
 
     assert not any(key.endswith(":lock") for key in redis_client.values)
+
+
+async def test_silent_redis_fails_fast_instead_of_hanging() -> None:
+    """A Redis that accepts but never answers (partition, failover) must time out."""
+    import asyncio
+
+    import redis.asyncio as aioredis
+
+    async def swallow(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read()  # read requests, never reply
+
+    server = await asyncio.start_server(swallow, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    dedup = SharedDeduplicator(FakeDatabase(), redis_url=f"redis://127.0.0.1:{port}/0")
+    dedup._socket_timeout = 0.5
+    await dedup.connect()
+    try:
+        with pytest.raises(aioredis.TimeoutError):
+            await asyncio.wait_for(dedup._redis_client.exists("k"), 5)
+    finally:
+        await dedup.close()
+        server.close()

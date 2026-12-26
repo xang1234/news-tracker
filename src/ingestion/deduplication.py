@@ -418,6 +418,8 @@ class SharedDeduplicator:
         settings = get_settings()
         self._database = database
         self._redis_url = redis_url or str(settings.redis_url)
+        self._socket_connect_timeout = settings.redis_socket_connect_timeout
+        self._socket_timeout = settings.redis_socket_timeout
         self._redis = redis_client
         self._owns_redis = redis_client is None
         self.threshold = settings.duplicate_threshold if threshold is None else threshold
@@ -444,10 +446,14 @@ class SharedDeduplicator:
         """Initialize the Redis client when the service starts."""
         if self._redis is not None:
             return
+        # Without timeouts a silent Redis (partition, failover) hangs the
+        # processing loop on the first doc forever, or 75-130 s per doc on connect.
         self._redis = redis.from_url(
             self._redis_url,
             encoding="utf-8",
             decode_responses=True,
+            socket_connect_timeout=self._socket_connect_timeout,
+            socket_timeout=self._socket_timeout,
         )
 
     async def close(self) -> None:

@@ -95,6 +95,8 @@ class SentimentWorker:
             str(settings.redis_url),
             encoding="utf-8",
             decode_responses=True,
+            socket_connect_timeout=settings.redis_socket_connect_timeout,
+            socket_timeout=settings.redis_socket_timeout,
         )
 
         # Initialize sentiment service with caching
@@ -434,6 +436,8 @@ class SentimentWorker:
             str(settings.redis_url),
             encoding="utf-8",
             decode_responses=True,
+            socket_connect_timeout=settings.redis_socket_connect_timeout,
+            socket_timeout=settings.redis_socket_timeout,
         )
 
         if self._sentiment_service is None:
