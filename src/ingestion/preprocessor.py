@@ -21,7 +21,6 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import numpy as np
 from rapidfuzz import fuzz
 from rapidfuzz import process as rf_process
 
@@ -527,7 +526,7 @@ class TickerExtractor:
                     scorer=fuzz.ratio,
                     # cdist rejects cutoffs outside 0-100; the >= threshold test below decides
                     score_cutoff=min(max(self.fuzzy_threshold, 0), 100),
-                    dtype=np.float64,
+                    dtype="float64",  # float32 could round a score across the threshold
                 )
                 for hit, (_, ticker) in zip(
                     scores.max(axis=1) >= self.fuzzy_threshold, missing, strict=True
