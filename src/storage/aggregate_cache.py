@@ -12,7 +12,9 @@ however many requests arrive.
   concurrent callers share. It runs as its own task, so a caller that is
   cancelled (client gone, request timeout) does not cancel it for the others.
 
-Errors propagate to the callers waiting on that computation and are not cached.
+An entry's age counts from when its computation started. Errors propagate to the
+callers waiting on that computation and are not cached. Past ``max_entries`` the
+least recently read entry is dropped.
 
 Ceiling: answers lag writes from other processes by up to ``fresh_seconds``
 (``stale_seconds`` for the first read after an idle spell), and each API process
@@ -22,6 +24,7 @@ write time instead.
 
 import asyncio
 import functools
+import inspect
 import logging
 import time
 from collections.abc import Awaitable, Callable, Hashable
@@ -40,66 +43,67 @@ class AggregateCache:
         self._fresh = fresh_seconds
         self._stale = stale_seconds
         self._max_entries = max_entries
-        self._generation = 0
         self._entries: dict[Hashable, tuple[float, Any]] = {}
-        self._inflight: dict[tuple[int, Hashable], asyncio.Task[Any]] = {}
+        self._inflight: dict[Hashable, asyncio.Task[Any]] = {}
 
     async def get(self, key: Hashable, compute: Callable[[], Awaitable[Any]]) -> Any:
-        entry = self._entries.get(key)
-        age = time.monotonic() - entry[0] if entry else None
-        if entry and age < self._fresh:
-            return entry[1]
-        flight = (self._generation, key)
-        task = self._inflight.get(flight)
-        if task is None:
-            task = asyncio.ensure_future(self._compute(flight, compute))
-            task.add_done_callback(_retrieve_exception)
-            self._inflight[flight] = task
+        entry = self._entries.pop(key, None)
+        if entry:
+            self._entries[key] = entry
+            age = time.monotonic() - entry[0]
+            if age < self._fresh:
+                return entry[1]
+        loop = asyncio.get_running_loop()
+        task = self._inflight.get(key)
+        # A flight from a loop that closed mid-computation never finishes here.
+        if task is None or task.done() or task.get_loop() is not loop:
+            task = loop.create_task(self._compute(key, compute))
+            task.add_done_callback(functools.partial(self._settle, key))
+            self._inflight[key] = task
         if entry and age < self._stale:
             return entry[1]
         return await asyncio.shield(task)
 
-    def clear(self) -> None:
-        """Drop every entry; computations already running are not stored."""
-        self._generation += 1
-        self._entries.clear()
-        self._inflight.clear()
-
-    async def _compute(
-        self, flight: tuple[int, Hashable], compute: Callable[[], Awaitable[Any]]
-    ) -> Any:
-        generation, key = flight
+    async def _compute(self, key: Hashable, compute: Callable[[], Awaitable[Any]]) -> Any:
+        started = time.monotonic()
         try:
             value = await compute()
-            if generation == self._generation:
-                self._entries.pop(key, None)
-                self._entries[key] = (time.monotonic(), value)
-                if len(self._entries) > self._max_entries:
-                    del self._entries[next(iter(self._entries))]
-            return value
         except Exception:
             logger.exception("aggregate_cache_compute_failed key=%r", key)
             raise
-        finally:
-            if self._inflight.get(flight) is asyncio.current_task():
-                del self._inflight[flight]
+        self._entries.pop(key, None)
+        self._entries[key] = (started, value)
+        if len(self._entries) > self._max_entries:
+            del self._entries[next(iter(self._entries))]
+        return value
 
-
-def _retrieve_exception(task: asyncio.Task[Any]) -> None:
-    # A background refresh nobody awaits would otherwise warn "exception never retrieved".
-    if not task.cancelled():
-        task.exception()
+    def _settle(self, key: Hashable, task: asyncio.Task[Any]) -> None:
+        if self._inflight.get(key) is task:
+            del self._inflight[key]
+        # A background refresh nobody awaits would otherwise warn "exception never retrieved".
+        if not task.cancelled():
+            task.exception()
 
 
 def cached_aggregate(method: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
-    """Serve ``method`` through ``self._aggregate_cache``, keyed by its name and arguments.
+    """Serve ``method`` through its own ``AggregateCache`` in ``self._aggregate_caches``.
 
-    Callers share the returned object, so they must not mutate it.
+    Each method gets its own cache, so many distinct search or entity keys can only
+    evict each other. Keys are the bound arguments with defaults applied, so
+    positional, keyword and default-filled calls share an entry. Callers share the
+    returned object, so they must not mutate it. Clearing ``self._aggregate_caches``
+    invalidates every method; it does not cancel computations already running.
     """
+    signature = inspect.signature(method)
 
     @functools.wraps(method)
     async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        key = (method.__name__, args, tuple(sorted(kwargs.items())))
-        return await self._aggregate_cache.get(key, lambda: method(self, *args, **kwargs))
+        bound = signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        key = tuple(bound.arguments.items())[1:]
+        cache = self._aggregate_caches.get(method.__name__)
+        if cache is None:
+            cache = self._aggregate_caches[method.__name__] = AggregateCache()
+        return await cache.get(key, lambda: method(self, *args, **kwargs))
 
     return wrapper

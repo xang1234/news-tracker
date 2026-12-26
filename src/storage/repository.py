@@ -60,7 +60,7 @@ class DocumentRepository:
             database: Connected Database instance
         """
         self._db = database
-        self._aggregate_cache = AggregateCache()
+        self._aggregate_caches: dict[str, AggregateCache] = {}
 
     async def create_tables(self) -> None:
         """
@@ -1585,23 +1585,40 @@ class DocumentRepository:
         sql = f"SELECT COUNT(*) FROM documents WHERE {where_clause}"
         return await self._db.fetchval(sql, *params)
 
-    @cached_aggregate
     async def get_document_stats(self) -> dict[str, Any]:
         """
         Get aggregate document statistics for the explorer dashboard.
 
         Returns dict with total_count, platform_counts, embedding/sentiment
-        coverage, and date range.
+        coverage, and date range. The counts come from the aggregate cache; the
+        date range is read live (index endpoints), so "latest ingestion" never lags.
         """
+        counts = await self._document_counts()
+        bounds = await self._db.fetchrow(
+            """
+            SELECT MIN(timestamp) AS earliest, MAX(timestamp) AS latest,
+                   MAX(fetched_at) AS latest_fetched
+            FROM documents
+            """
+        )
+        return {
+            **counts,
+            "earliest_document": bounds["earliest"].isoformat() if bounds["earliest"] else None,
+            "latest_document": bounds["latest"].isoformat() if bounds["latest"] else None,
+            "latest_fetched_at": (
+                bounds["latest_fetched"].isoformat() if bounds["latest_fetched"] else None
+            ),
+        }
+
+    @cached_aggregate
+    async def _document_counts(self) -> dict[str, Any]:
+        """Total, per-platform and coverage counts: a full scan of ``documents``."""
         summary_sql = """
             SELECT
                 COUNT(*) AS total,
                 COUNT(embedding)::float / GREATEST(COUNT(*), 1) AS finbert_pct,
                 COUNT(embedding_minilm)::float / GREATEST(COUNT(*), 1) AS minilm_pct,
-                COUNT(sentiment)::float / GREATEST(COUNT(*), 1) AS sentiment_pct,
-                MIN(timestamp) AS earliest,
-                MAX(timestamp) AS latest,
-                MAX(fetched_at) AS latest_fetched
+                COUNT(sentiment)::float / GREATEST(COUNT(*), 1) AS sentiment_pct
             FROM documents
         """
         platform_sql = """
@@ -1623,15 +1640,6 @@ class DocumentRepository:
                 "minilm_pct": round(summary_row["minilm_pct"], 4),
             },
             "sentiment_coverage": round(summary_row["sentiment_pct"], 4),
-            "earliest_document": (
-                summary_row["earliest"].isoformat() if summary_row["earliest"] else None
-            ),
-            "latest_document": (
-                summary_row["latest"].isoformat() if summary_row["latest"] else None
-            ),
-            "latest_fetched_at": (
-                summary_row["latest_fetched"].isoformat() if summary_row["latest_fetched"] else None
-            ),
         }
 
     # ── Entity Explorer Methods ─────────────────────────
@@ -1961,7 +1969,7 @@ class DocumentRepository:
         result = await self._db.fetchval(
             sql, entity_filter, from_type, from_normalized, to_type, to_normalized
         )
-        self._aggregate_cache.clear()
+        self._aggregate_caches.clear()
         return result or 0
 
     async def get_documents_by_theme(
