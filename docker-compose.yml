@@ -242,11 +242,13 @@ services:
       redis:
         condition: service_healthy
 
-  # Frontend (Vite dev server)
+  # Frontend: production build served by `vite preview`, which proxies /api and /ws like the dev server.
+  # Vite dev server with HMR (uses the mounts below): FRONTEND_TARGET=dev docker compose up -d --build frontend
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      target: ${FRONTEND_TARGET:-prod}
     container_name: news-tracker-frontend
     restart: unless-stopped
     ports:

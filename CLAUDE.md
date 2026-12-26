@@ -228,7 +228,7 @@ class Config: ...  # ❌ Never use this
 | embedding-worker | — | FinBERT/MiniLM embedding generation → clustering queue |
 | sentiment-worker | — | ProsusAI/finbert sentiment analysis |
 | clustering-worker | — | Real-time theme assignment via pgvector HNSW |
-| frontend | 5151 | React UI (Vite dev server) |
+| frontend | 5151 | React UI: production build via `vite preview` (`FRONTEND_TARGET=dev` for the HMR dev server) |
 
 ## Configuration
 
