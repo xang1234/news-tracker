@@ -62,6 +62,12 @@ class EmbeddingConfig(BaseSettings):
         le=128,
         description="Number of documents to embed per batch",
     )
+    max_batch_tokens: int = Field(
+        default=2048,
+        ge=256,
+        le=32768,
+        description="Token budget per length-sorted inference micro-batch",
+    )
     use_fp16: bool = Field(
         default=True,
         description="Use FP16 (half precision) for GPU acceleration",
