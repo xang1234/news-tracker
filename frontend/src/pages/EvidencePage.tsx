@@ -1,7 +1,10 @@
-import { useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ChevronLeft, ChevronRight, FileSearch, Scale } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
+import { OffscreenList } from '@/components/ui/OffscreenList';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { useFilterOffset } from '@/hooks/useFilterOffset';
 import { cn } from '@/lib/utils';
 import { timeAgo, pct, latency, formatDate, assertionVerdict } from '@/lib/formatters';
 import { ASSERTION_STATUS_COLORS } from '@/lib/constants';
@@ -11,9 +14,14 @@ import {
   useAssertionDetail,
   type AssertionFilters,
   type AssertionItem,
+  type ClaimLinkItem,
 } from '@/api/hooks/useEvidence';
 
 const PAGE_SIZE = 20;
+
+function getAssertionKey(a: AssertionItem) {
+  return a.assertion_id;
+}
 
 export default function EvidencePage() {
   const [searchParams] = useSearchParams();
@@ -21,20 +29,31 @@ export default function EvidencePage() {
   const [predicate, setPredicate] = useState('');
   const [status, setStatus] = useState('');
   const [minConfidence, setMinConfidence] = useState('');
-  const [offset, setOffset] = useState(0);
   const [liveReconciled, setLiveReconciled] = useState(false);
   const [selectedId, setSelectedId] = useState<string | undefined>(
     searchParams.get('assertion') ?? undefined,
   );
 
-  const filters: AssertionFilters = {
-    concept_id: conceptId || undefined,
-    predicate: predicate || undefined,
-    status: status || undefined,
-    min_confidence: minConfidence && !Number.isNaN(parseFloat(minConfidence)) ? parseFloat(minConfidence) : undefined,
-    limit: PAGE_SIZE,
-    offset,
-  };
+  const debouncedConceptId = useDebouncedValue(conceptId, 250);
+  const debouncedPredicate = useDebouncedValue(predicate, 250);
+  const debouncedMinConfidence = useDebouncedValue(minConfidence, 250);
+
+  const queryFilters = useMemo<AssertionFilters>(
+    () => ({
+      concept_id: debouncedConceptId || undefined,
+      predicate: debouncedPredicate || undefined,
+      status: status || undefined,
+      min_confidence:
+        debouncedMinConfidence && !Number.isNaN(parseFloat(debouncedMinConfidence))
+          ? parseFloat(debouncedMinConfidence)
+          : undefined,
+      limit: PAGE_SIZE,
+    }),
+    [debouncedConceptId, debouncedPredicate, status, debouncedMinConfidence],
+  );
+  // Toggling the live source also returns to page 1, as before.
+  const [offset, setOffset] = useFilterOffset([queryFilters, liveReconciled]);
+  const filters = useMemo(() => ({ ...queryFilters, offset }), [queryFilters, offset]);
 
   // Published read-model (default) vs. live reconciliation-engine output. Only
   // one query is enabled at a time.
@@ -48,9 +67,20 @@ export default function EvidencePage() {
   // selected assertion may be live-only (404) or stale, so don't fetch it.
   const detail = useAssertionDetail(liveReconciled ? undefined : selectedId);
 
-  function handleFilterChange() {
-    setOffset(0);
-  }
+  const handleSelectAssertion = useCallback((assertionId: string) => {
+    setSelectedId(assertionId);
+  }, []);
+
+  const renderAssertion = useCallback(
+    (a: AssertionItem) => (
+      <AssertionCard
+        assertion={a}
+        isSelected={selectedId === a.assertion_id}
+        onSelect={handleSelectAssertion}
+      />
+    ),
+    [selectedId, handleSelectAssertion],
+  );
 
   // Pagination
   const total = data?.total ?? 0;
@@ -73,10 +103,7 @@ export default function EvidencePage() {
               placeholder="e.g. TSMC"
               value={conceptId}
               disabled={liveReconciled}
-              onChange={(e) => {
-                setConceptId(e.target.value);
-                handleFilterChange();
-              }}
+              onChange={(e) => setConceptId(e.target.value)}
               className="h-8 w-40 rounded border border-border bg-card px-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
             />
           </div>
@@ -87,10 +114,7 @@ export default function EvidencePage() {
               placeholder="e.g. supplies_to"
               value={predicate}
               disabled={liveReconciled}
-              onChange={(e) => {
-                setPredicate(e.target.value);
-                handleFilterChange();
-              }}
+              onChange={(e) => setPredicate(e.target.value)}
               className="h-8 w-40 rounded border border-border bg-card px-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
             />
           </div>
@@ -98,10 +122,7 @@ export default function EvidencePage() {
             <label className="text-xs text-muted-foreground">Status</label>
             <select
               value={status}
-              onChange={(e) => {
-                setStatus(e.target.value);
-                handleFilterChange();
-              }}
+              onChange={(e) => setStatus(e.target.value)}
               className="h-8 w-32 rounded border border-border bg-card px-2 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
             >
               <option value="">All</option>
@@ -121,10 +142,7 @@ export default function EvidencePage() {
               step="0.1"
               value={minConfidence}
               disabled={liveReconciled}
-              onChange={(e) => {
-                setMinConfidence(e.target.value);
-                handleFilterChange();
-              }}
+              onChange={(e) => setMinConfidence(e.target.value)}
               className="h-8 w-28 rounded border border-border bg-card px-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
             />
           </div>
@@ -132,10 +150,7 @@ export default function EvidencePage() {
             <label className="text-xs text-muted-foreground">Source</label>
             <button
               type="button"
-              onClick={() => {
-                setLiveReconciled((v) => !v);
-                handleFilterChange();
-              }}
+              onClick={() => setLiveReconciled((v) => !v)}
               className={cn(
                 'flex h-8 items-center gap-1.5 rounded border px-2 text-sm transition-colors',
                 liveReconciled
@@ -194,16 +209,13 @@ export default function EvidencePage() {
             )}
 
             {data && data.assertions.length > 0 && (
-              <div className="space-y-3">
-                {data.assertions.map((a) => (
-                  <AssertionCard
-                    key={a.assertion_id}
-                    assertion={a}
-                    isSelected={selectedId === a.assertion_id}
-                    onClick={() => setSelectedId(a.assertion_id)}
-                  />
-                ))}
-              </div>
+              <OffscreenList
+                items={data.assertions}
+                estimateSize={148}
+                gap={12}
+                getItemKey={getAssertionKey}
+                renderItem={renderAssertion}
+              />
             )}
 
             {/* Pagination — hidden in live mode (reconciled endpoint is unpaged) */}
@@ -283,14 +295,14 @@ export default function EvidencePage() {
 
 // ── Assertion Card ──
 
-function AssertionCard({
+const AssertionCard = memo(function AssertionCard({
   assertion,
   isSelected,
-  onClick,
+  onSelect,
 }: {
   assertion: AssertionItem;
   isSelected: boolean;
-  onClick: () => void;
+  onSelect: (assertionId: string) => void;
 }) {
   const statusClass = ASSERTION_STATUS_COLORS[assertion.status] ?? 'bg-slate-500/20 text-slate-400';
   const verdict = assertionVerdict(assertion);
@@ -298,7 +310,7 @@ function AssertionCard({
   return (
     <button
       type="button"
-      onClick={onClick}
+      onClick={() => onSelect(assertion.assertion_id)}
       className={cn(
         'w-full rounded-lg border bg-card p-4 text-left transition-colors hover:border-primary/50',
         isSelected ? 'border-primary ring-1 ring-primary/30' : 'border-border',
@@ -351,17 +363,89 @@ function AssertionCard({
       </div>
     </button>
   );
+});
+
+const CLAIM_TABLE_HEADER = (
+  <thead>
+    <tr className="border-b border-border text-muted-foreground">
+      <th className="pb-2 pr-3 font-medium">Lane</th>
+      <th className="pb-2 pr-3 font-medium">Source</th>
+      <th className="pb-2 pr-3 font-medium">Method</th>
+      <th className="pb-2 pr-3 font-medium">Type</th>
+      <th className="pb-2 pr-3 text-right font-medium">Confidence</th>
+      <th className="pb-2 pr-3 text-right font-medium">Weight</th>
+      <th className="pb-2 font-medium">Created</th>
+    </tr>
+  </thead>
+);
+
+const ClaimLinkRow = memo(function ClaimLinkRow({ link }: { link: ClaimLinkItem }) {
+  const c = link.claim!;
+  const isDocSource =
+    c.source_type === 'document' ||
+    (c.source_id && (c.source_id.length === 36 || c.source_id.startsWith('doc_')));
+  return (
+    <tr className="border-b border-border/50 last:border-0">
+      <td className="py-2 pr-3">
+        <span className="rounded bg-primary/10 px-1.5 py-0.5 text-primary">
+          {c.lane}
+        </span>
+      </td>
+      <td className="py-2 pr-3 text-foreground">
+        {isDocSource ? (
+          <Link
+            to={`/documents/${c.source_id}`}
+            className="text-primary hover:underline"
+          >
+            {c.source_id.slice(0, 8)}...
+          </Link>
+        ) : (
+          <span title={c.source_id}>
+            {c.source_type}
+          </span>
+        )}
+      </td>
+      <td className="py-2 pr-3 text-muted-foreground">{c.extraction_method}</td>
+      <td className="py-2 pr-3">
+        <span
+          className={cn(
+            'rounded px-1.5 py-0.5 text-xs',
+            link.link_type === 'support'
+              ? 'bg-emerald-500/20 text-emerald-400'
+              : 'bg-red-500/20 text-red-400',
+          )}
+        >
+          {link.link_type}
+        </span>
+      </td>
+      <td className="py-2 pr-3 text-right text-foreground">
+        {pct(c.confidence, 0)}
+      </td>
+      <td className="py-2 pr-3 text-right text-foreground">
+        {link.contribution_weight.toFixed(2)}
+      </td>
+      <td className="py-2 text-muted-foreground">{timeAgo(c.created_at)}</td>
+    </tr>
+  );
+});
+
+function renderClaimLinkRow(link: ClaimLinkItem) {
+  return <ClaimLinkRow key={link.claim_id} link={link} />;
 }
 
 // ── Assertion Detail Panel ──
 
-function AssertionDetail({
+const AssertionDetail = memo(function AssertionDetail({
   data,
 }: {
   data: import('@/api/hooks/useEvidence').AssertionDetailResponse;
 }) {
   const a = data.assertion;
   const statusClass = ASSERTION_STATUS_COLORS[a.status] ?? 'bg-slate-500/20 text-slate-400';
+  const validLinks = useMemo(
+    () => data.claim_links.filter((link) => link.claim != null),
+    [data.claim_links],
+  );
 
   return (
     <div className="rounded-lg border border-border bg-card p-6">
@@ -425,75 +509,12 @@ function AssertionDetail({
         {data.claim_links.length > 0 && (
           <div className="mt-3 overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-border text-muted-foreground">
-                  <th className="pb-2 pr-3 font-medium">Lane</th>
-                  <th className="pb-2 pr-3 font-medium">Source</th>
-                  <th className="pb-2 pr-3 font-medium">Method</th>
-                  <th className="pb-2 pr-3 font-medium">Type</th>
-                  <th className="pb-2 pr-3 text-right font-medium">Confidence</th>
-                  <th className="pb-2 pr-3 text-right font-medium">Weight</th>
-                  <th className="pb-2 font-medium">Created</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.claim_links.filter((link) => link.claim != null).map((link) => {
-                  const c = link.claim!;
-                  const isDocSource =
-                    c.source_type === 'document' ||
-                    (c.source_id && (c.source_id.length === 36 || c.source_id.startsWith('doc_')));
-                  return (
-                    <tr
-                      key={link.claim_id}
-                      className="border-b border-border/50 last:border-0"
-                    >
-                      <td className="py-2 pr-3">
-                        <span className="rounded bg-primary/10 px-1.5 py-0.5 text-primary">
-                          {c.lane}
-                        </span>
-                      </td>
-                      <td className="py-2 pr-3 text-foreground">
-                        {isDocSource ? (
-                          <Link
-                            to={`/documents/${c.source_id}`}
-                            className="text-primary hover:underline"
-                          >
-                            {c.source_id.slice(0, 8)}...
-                          </Link>
-                        ) : (
-                          <span title={c.source_id}>
-                            {c.source_type}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2 pr-3 text-muted-foreground">{c.extraction_method}</td>
-                      <td className="py-2 pr-3">
-                        <span
-                          className={cn(
-                            'rounded px-1.5 py-0.5 text-xs',
-                            link.link_type === 'support'
-                              ? 'bg-emerald-500/20 text-emerald-400'
-                              : 'bg-red-500/20 text-red-400',
-                          )}
-                        >
-                          {link.link_type}
-                        </span>
-                      </td>
-                      <td className="py-2 pr-3 text-right text-foreground">
-                        {pct(c.confidence, 0)}
-                      </td>
-                      <td className="py-2 pr-3 text-right text-foreground">
-                        {link.contribution_weight.toFixed(2)}
-                      </td>
-                      <td className="py-2 text-muted-foreground">{timeAgo(c.created_at)}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
+              {CLAIM_TABLE_HEADER}
+              <tbody>{validLinks.map(renderClaimLinkRow)}</tbody>
             </table>
           </div>
         )}
       </div>
     </div>
   );
-}
+});

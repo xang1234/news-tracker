@@ -40,6 +40,7 @@ class Database:
         database_url: str | None = None,
         min_size: int | None = None,
         max_size: int | None = None,
+        connect_timeout: float | None = None,
     ):
         """
         Initialize database connection manager.
@@ -48,12 +49,16 @@ class Database:
             database_url: PostgreSQL connection URL
             min_size: Minimum pool size
             max_size: Maximum pool size
+            connect_timeout: Connection timeout in seconds
         """
         settings = get_settings()
 
         self._database_url = database_url or str(settings.database_url)
-        self._min_size = min_size or settings.db_pool_min_size
-        self._max_size = max_size or settings.db_pool_max_size
+        self._min_size = min_size if min_size is not None else settings.db_pool_min_size
+        self._max_size = max_size if max_size is not None else settings.db_pool_max_size
+        self._connect_timeout = (
+            connect_timeout if connect_timeout is not None else settings.db_connect_timeout
+        )
 
         self._pool: asyncpg.Pool | None = None
 
@@ -69,6 +74,7 @@ class Database:
                 min_size=self._min_size,
                 max_size=self._max_size,
                 command_timeout=60,
+                timeout=self._connect_timeout,
             )
 
             logger.info(f"Database connected (pool: {self._min_size}-{self._max_size})")

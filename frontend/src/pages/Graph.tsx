@@ -1,45 +1,56 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useCallback } from 'react';
 import { Network } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { GraphCanvas } from '@/components/domain/GraphCanvas';
 import { GraphNodePanel } from '@/components/domain/GraphNodePanel';
 import { PropagationPanel } from '@/components/domain/PropagationPanel';
-import { useGraphNodes, useGraphSubgraph } from '@/api/hooks/useGraph';
+import {
+  useGraphNodes,
+  useGraphSubgraph,
+  type GraphNodeItem,
+  type GraphEdgeItem,
+} from '@/api/hooks/useGraph';
 import { latency } from '@/lib/formatters';
 import { cn } from '@/lib/utils';
 
 type RightTab = 'details' | 'propagation';
+
+const EMPTY_NODES: GraphNodeItem[] = [];
+const EMPTY_EDGES: GraphEdgeItem[] = [];
+const NODE_TYPES = ['', 'ticker', 'theme', 'technology'] as const;
 
 export default function Graph() {
   const [nodeTypeFilter, setNodeTypeFilter] = useState('');
   const [selectedNodeId, setSelectedNodeId] = useState<string | undefined>();
   const [rightTab, setRightTab] = useState<RightTab>('details');
 
-  const allNodes = useGraphNodes({
-    node_type: nodeTypeFilter || undefined,
-    limit: 500,
-  });
+  const graphNodeFilters = useMemo(
+    () => ({
+      node_type: nodeTypeFilter || undefined,
+      limit: 500,
+    }),
+    [nodeTypeFilter],
+  );
+  const allNodes = useGraphNodes(graphNodeFilters);
 
   const subgraph = useGraphSubgraph(selectedNodeId, 2);
 
   // Merge: use subgraph data when a node is selected, otherwise full node list
-  const displayNodes = subgraph.data?.nodes ?? allNodes.data?.nodes ?? [];
-  const displayEdges = subgraph.data?.edges ?? [];
+  const displayNodes = subgraph.data?.nodes ?? allNodes.data?.nodes ?? EMPTY_NODES;
+  const displayEdges = subgraph.data?.edges ?? EMPTY_EDGES;
 
   const selectedNode = useMemo(
     () => displayNodes.find((n) => n.node_id === selectedNodeId),
     [displayNodes, selectedNodeId],
   );
 
-  function handleNodeClick(nodeId: string) {
+  const handleNodeClick = useCallback((nodeId: string) => {
     setSelectedNodeId(nodeId);
     setRightTab('details');
-  }
+  }, []);
 
   const isLoading = allNodes.isLoading;
   const isError = allNodes.isError;
-
-  const NODE_TYPES = ['', 'ticker', 'theme', 'technology'];
 
   return (
     <>

@@ -83,10 +83,11 @@ export interface BulkCreateSourcesResponse {
 
 // ── Hooks ──
 
-export function useSources(filters?: SourceFilters) {
+export function useSources(filters?: SourceFilters, enabled = true) {
   return useQuery({
     queryKey: queryKeys.sources(filters as Record<string, unknown>),
-    queryFn: async (): Promise<SourcesListResponse> => {
+    enabled,
+    queryFn: async ({ signal }): Promise<SourcesListResponse> => {
       const params: Record<string, unknown> = {};
       if (filters) {
         if (filters.platform) params.platform = filters.platform;
@@ -95,7 +96,7 @@ export function useSources(filters?: SourceFilters) {
         if (filters.limit != null) params.limit = filters.limit;
         if (filters.offset != null) params.offset = filters.offset;
       }
-      const { data } = await api.get<SourcesListResponse>('/sources', { params });
+      const { data } = await api.get<SourcesListResponse>('/sources', { params, signal });
       return data;
     },
     staleTime: 15_000,
@@ -106,8 +107,8 @@ export function useSources(filters?: SourceFilters) {
 export function useRssSourceHealth(enabled = true) {
   return useQuery({
     queryKey: queryKeys.rssSourceHealth(),
-    queryFn: async (): Promise<RssSourceHealthResponse> => {
-      const { data } = await api.get<RssSourceHealthResponse>('/sources/rss/health');
+    queryFn: async ({ signal }): Promise<RssSourceHealthResponse> => {
+      const { data } = await api.get<RssSourceHealthResponse>('/sources/rss/health', { signal });
       return data;
     },
     enabled,

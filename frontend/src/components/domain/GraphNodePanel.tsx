@@ -1,6 +1,8 @@
+import { memo, useCallback, useMemo } from 'react';
 import { Network, Tag } from 'lucide-react';
 import { NODE_TYPE_COLORS, RELATION_COLORS } from '@/lib/constants';
 import type { GraphNodeItem, GraphEdgeItem } from '@/api/hooks/useGraph';
+import { OffscreenList } from '@/components/ui/OffscreenList';
 
 interface GraphNodePanelProps {
   node: GraphNodeItem;
@@ -9,11 +11,91 @@ interface GraphNodePanelProps {
   onNavigateNode?: (nodeId: string) => void;
 }
 
-export function GraphNodePanel({ node, edges, allNodes, onNavigateNode }: GraphNodePanelProps) {
-  const nodeMap = new Map(allNodes.map((n) => [n.node_id, n]));
+function getOutgoingEdgeKey(edge: GraphEdgeItem, index: number) {
+  return `${edge.target}-${edge.relation}-${index}`;
+}
 
-  const outgoing = edges.filter((e) => e.source === node.node_id);
-  const incoming = edges.filter((e) => e.target === node.node_id);
+function getIncomingEdgeKey(edge: GraphEdgeItem, index: number) {
+  return `${edge.source}-${edge.relation}-${index}`;
+}
+
+export const GraphNodePanel = memo(function GraphNodePanel({
+  node,
+  edges,
+  allNodes,
+  onNavigateNode,
+}: GraphNodePanelProps) {
+  const nodeMap = useMemo(
+    () => new Map(allNodes.map((n) => [n.node_id, n])),
+    [allNodes],
+  );
+
+  const { outgoing, incoming } = useMemo(() => {
+    const out: GraphEdgeItem[] = [];
+    const inc: GraphEdgeItem[] = [];
+    for (const e of edges) {
+      if (e.source === node.node_id) out.push(e);
+      if (e.target === node.node_id) inc.push(e);
+    }
+    return { outgoing: out, incoming: inc };
+  }, [edges, node.node_id]);
+
+  const renderOutgoingEdge = useCallback(
+    (edge: GraphEdgeItem) => {
+      const target = nodeMap.get(edge.target);
+      return (
+        <button
+          type="button"
+          onClick={() => onNavigateNode?.(edge.target)}
+          className="flex w-full items-center gap-2 rounded border border-border bg-background px-3 py-2 text-xs hover:bg-secondary/50"
+        >
+          <span
+            className="rounded px-1.5 py-0.5 text-[10px]"
+            style={{
+              backgroundColor: `${RELATION_COLORS[edge.relation] ?? '#6b7280'}20`,
+              color: RELATION_COLORS[edge.relation] ?? '#6b7280',
+            }}
+          >
+            {edge.relation}
+          </span>
+          <Tag className="h-3 w-3 text-muted-foreground" />
+          <span className="text-foreground">{target?.name ?? edge.target}</span>
+          <span className="ml-auto text-muted-foreground">
+            {(edge.confidence * 100).toFixed(0)}%
+          </span>
+        </button>
+      );
+    },
+    [nodeMap, onNavigateNode],
+  );
+
+  const renderIncomingEdge = useCallback(
+    (edge: GraphEdgeItem) => {
+      const source = nodeMap.get(edge.source);
+      return (
+        <button
+          type="button"
+          onClick={() => onNavigateNode?.(edge.source)}
+          className="flex w-full items-center gap-2 rounded border border-border bg-background px-3 py-2 text-xs hover:bg-secondary/50"
+        >
+          <span className="text-foreground">{source?.name ?? edge.source}</span>
+          <span
+            className="rounded px-1.5 py-0.5 text-[10px]"
+            style={{
+              backgroundColor: `${RELATION_COLORS[edge.relation] ?? '#6b7280'}20`,
+              color: RELATION_COLORS[edge.relation] ?? '#6b7280',
+            }}
+          >
+            {edge.relation}
+          </span>
+          <span className="ml-auto text-muted-foreground">
+            {(edge.confidence * 100).toFixed(0)}%
+          </span>
+        </button>
+      );
+    },
+    [nodeMap, onNavigateNode],
+  );
 
   return (
     <div className="space-y-4">
@@ -53,34 +135,13 @@ export function GraphNodePanel({ node, edges, allNodes, onNavigateNode }: GraphN
           <div className="mb-2 text-xs font-medium text-muted-foreground">
             Outgoing ({outgoing.length})
           </div>
-          <div className="space-y-1">
-            {outgoing.map((edge) => {
-              const target = nodeMap.get(edge.target);
-              return (
-                <button
-                  key={`${edge.target}-${edge.relation}`}
-                  type="button"
-                  onClick={() => onNavigateNode?.(edge.target)}
-                  className="flex w-full items-center gap-2 rounded border border-border bg-background px-3 py-2 text-xs hover:bg-secondary/50"
-                >
-                  <span
-                    className="rounded px-1.5 py-0.5 text-[10px]"
-                    style={{
-                      backgroundColor: `${RELATION_COLORS[edge.relation] ?? '#6b7280'}20`,
-                      color: RELATION_COLORS[edge.relation] ?? '#6b7280',
-                    }}
-                  >
-                    {edge.relation}
-                  </span>
-                  <Tag className="h-3 w-3 text-muted-foreground" />
-                  <span className="text-foreground">{target?.name ?? edge.target}</span>
-                  <span className="ml-auto text-muted-foreground">
-                    {(edge.confidence * 100).toFixed(0)}%
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+          <OffscreenList
+            items={outgoing}
+            estimateSize={38}
+            gap={4}
+            getItemKey={getOutgoingEdgeKey}
+            renderItem={renderOutgoingEdge}
+          />
         </div>
       )}
 
@@ -90,33 +151,13 @@ export function GraphNodePanel({ node, edges, allNodes, onNavigateNode }: GraphN
           <div className="mb-2 text-xs font-medium text-muted-foreground">
             Incoming ({incoming.length})
           </div>
-          <div className="space-y-1">
-            {incoming.map((edge) => {
-              const source = nodeMap.get(edge.source);
-              return (
-                <button
-                  key={`${edge.source}-${edge.relation}`}
-                  type="button"
-                  onClick={() => onNavigateNode?.(edge.source)}
-                  className="flex w-full items-center gap-2 rounded border border-border bg-background px-3 py-2 text-xs hover:bg-secondary/50"
-                >
-                  <span className="text-foreground">{source?.name ?? edge.source}</span>
-                  <span
-                    className="rounded px-1.5 py-0.5 text-[10px]"
-                    style={{
-                      backgroundColor: `${RELATION_COLORS[edge.relation] ?? '#6b7280'}20`,
-                      color: RELATION_COLORS[edge.relation] ?? '#6b7280',
-                    }}
-                  >
-                    {edge.relation}
-                  </span>
-                  <span className="ml-auto text-muted-foreground">
-                    {(edge.confidence * 100).toFixed(0)}%
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+          <OffscreenList
+            items={incoming}
+            estimateSize={38}
+            gap={4}
+            getItemKey={getIncomingEdgeKey}
+            renderItem={renderIncomingEdge}
+          />
         </div>
       )}
 
@@ -125,4 +166,4 @@ export function GraphNodePanel({ node, edges, allNodes, onNavigateNode }: GraphN
       )}
     </div>
   );
-}
+});

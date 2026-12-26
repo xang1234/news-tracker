@@ -1,5 +1,7 @@
+import { memo, useCallback, useMemo } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { OffscreenList } from '@/components/ui/OffscreenList';
 
 interface BasketMember {
   concept_id: string;
@@ -17,7 +19,7 @@ interface BasketColumnsProps {
   onMemberClick?: (conceptId: string) => void;
 }
 
-function MemberCard({
+const MemberCard = memo(function MemberCard({
   member,
   onClick,
 }: {
@@ -79,11 +81,30 @@ function MemberCard({
       </div>
     </div>
   );
+});
+
+function getMemberKey(member: BasketMember) {
+  return member.concept_id;
 }
 
-export function BasketColumns({ members, onMemberClick }: BasketColumnsProps) {
-  const beneficiaries = members.filter((m) => m.role === 'beneficiary');
-  const atRisk = members.filter((m) => m.role === 'at_risk');
+export const BasketColumns = memo(function BasketColumns({
+  members,
+  onMemberClick,
+}: BasketColumnsProps) {
+  const { beneficiaries, atRisk } = useMemo(() => {
+    const ben: BasketMember[] = [];
+    const risk: BasketMember[] = [];
+    for (const m of members) {
+      if (m.role === 'beneficiary') ben.push(m);
+      else if (m.role === 'at_risk') risk.push(m);
+    }
+    return { beneficiaries: ben, atRisk: risk };
+  }, [members]);
+
+  const renderMember = useCallback(
+    (m: BasketMember) => <MemberCard member={m} onClick={onMemberClick} />,
+    [onMemberClick],
+  );
 
   return (
     <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -93,17 +114,19 @@ export function BasketColumns({ members, onMemberClick }: BasketColumnsProps) {
           <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
           Beneficiaries
         </div>
-        <div className="space-y-2">
-          {beneficiaries.length > 0 ? (
-            beneficiaries.map((m) => (
-              <MemberCard key={m.concept_id} member={m} onClick={onMemberClick} />
-            ))
-          ) : (
-            <div className="rounded-lg border border-border bg-card p-4 text-center text-sm text-muted-foreground">
-              No beneficiaries
-            </div>
-          )}
-        </div>
+        {beneficiaries.length > 0 ? (
+          <OffscreenList
+            items={beneficiaries}
+            estimateSize={92}
+            gap={8}
+            getItemKey={getMemberKey}
+            renderItem={renderMember}
+          />
+        ) : (
+          <div className="rounded-lg border border-border bg-card p-4 text-center text-sm text-muted-foreground">
+            No beneficiaries
+          </div>
+        )}
       </div>
 
       {/* At Risk column */}
@@ -112,21 +135,23 @@ export function BasketColumns({ members, onMemberClick }: BasketColumnsProps) {
           <span className="inline-block h-2 w-2 rounded-full bg-red-500" />
           At Risk
         </div>
-        <div className="space-y-2">
-          {atRisk.length > 0 ? (
-            atRisk.map((m) => (
-              <MemberCard key={m.concept_id} member={m} onClick={onMemberClick} />
-            ))
-          ) : (
-            <div className="rounded-lg border border-border bg-card p-4 text-center text-sm text-muted-foreground">
-              No at-risk companies
-            </div>
-          )}
-        </div>
+        {atRisk.length > 0 ? (
+          <OffscreenList
+            items={atRisk}
+            estimateSize={92}
+            gap={8}
+            getItemKey={getMemberKey}
+            renderItem={renderMember}
+          />
+        ) : (
+          <div className="rounded-lg border border-border bg-card p-4 text-center text-sm text-muted-foreground">
+            No at-risk companies
+          </div>
+        )}
       </div>
     </div>
   );
-}
+});
 
 export function BasketColumnsSkeleton() {
   return (

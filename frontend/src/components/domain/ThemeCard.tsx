@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Link } from 'react-router-dom';
 import { FileText, Tag } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -14,7 +15,7 @@ interface ThemeCardProps {
 const MAX_KEYWORDS = 6;
 const MAX_TICKERS = 5;
 
-export function ThemeCard({ theme, score, tier }: ThemeCardProps) {
+export const ThemeCard = memo(function ThemeCard({ theme, score, tier }: ThemeCardProps) {
   const lifecycleColor = LIFECYCLE_COLORS[theme.lifecycle_stage] ?? 'bg-slate-500/20 text-slate-400';
   const keywordOverflow = theme.top_keywords.length - MAX_KEYWORDS;
   const tickerOverflow = theme.top_tickers.length - MAX_TICKERS;
@@ -99,7 +100,7 @@ export function ThemeCard({ theme, score, tier }: ThemeCardProps) {
       </div>
     </Link>
   );
-}
+});
 
 export function ThemeCardSkeleton() {
   return (
