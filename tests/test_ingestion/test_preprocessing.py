@@ -194,44 +194,6 @@ class TestTickerExtractor:
 
         assert extractor.extract("Watching $coin closely") == ["COIN"]
 
-    def test_punctuation_and_word_boundary_aliases(self):
-        """Token-indexed company lookup preserves punctuation and word-boundary parity."""
-        extractor = TickerExtractor(enable_fuzzy=False)
-
-        # Punctuated multi-word alias from COMPANY_TO_TICKER ("c.c. wei" -> TSM)
-        assert extractor.extract("TSMC CEO C.C. Wei discussed 2nm ramps.") == ["TSM"]
-        assert extractor.extract("CEO C.C.   Wei spoke at the conference.") == ["TSM"]
-
-        # Word boundary around dots and underscores
-        assert extractor.extract("Visit nvidia.com for investor updates.") == ["NVDA"]
-        assert extractor.extract("Variable nvidia_corp is an internal identifier.") == []
-
-        # Punctuation between multi-word alias parts must not match
-        assert extractor.extract("Taiwan, semiconductor supply chain update.") == []
-        assert extractor.extract("Taiwan   Semiconductor reported earnings.") == ["TSM"]
-
-    def test_large_security_master_scale(self):
-        """Token-indexed matcher scales cleanly to 11,000+ tickers / 22,000+ aliases."""
-        tickers = {"NVDA", "TSM"}
-        company_map = {"nvidia": "NVDA", "c.c. wei": "TSM"}
-        for i in range(11_000):
-            a = chr(65 + (i % 26))
-            b = chr(65 + ((i // 26) % 26))
-            c = chr(65 + ((i // 676) % 26))
-            d = chr(65 + ((i // 17576) % 26))
-            sym = f"{a}{b}{c}{d}"
-            tickers.add(sym)
-            company_map[f"acmecorp{i} holdings"] = sym
-            company_map[f"synsemi{i}"] = sym
-
-        extractor = TickerExtractor(tickers=tickers, company_map=company_map)
-        found = extractor.extract(
-            "Analyst cited C.C. Wei alongside acmecorp10999 holdings and synsemi42."
-        )
-        assert "TSM" in found
-        assert company_map["acmecorp10999 holdings"] in found
-        assert company_map["synsemi42"] in found
-
 
 class TestPreprocessor:
     """Tests for Preprocessor."""
@@ -414,7 +376,7 @@ _PARITY_TEXTS = [
 
 
 class TestTickerExtractorMatchesMain:
-    """The token index must find exactly what main's per-alias regex scan found."""
+    """Fuzzy cdist and the keyword alternation find exactly what main found."""
 
     def _maps(self):
         company_map = {
@@ -471,33 +433,6 @@ class TestTickerExtractorMatchesMain:
             for text in _PARITY_TEXTS + [t.upper() for t in _PARITY_TEXTS]:
                 assert extractor.extract(text) == _reference_extract(extractor, text), text
 
-    def test_randomized_texts_over_large_map(self):
-        import random
-
-        rng = random.Random(99)
-        company_map, tickers = self._maps()
-        vocab = [w for alias in company_map for w in alias.split()] + [
-            ".",
-            ",",
-            "&",
-            "-",
-            "  ",
-            "\n",
-            "\u0131",
-            "\u017f",
-            "corp",
-            "lamb",
-            "x_",
-            "inc",
-        ]
-        for i in range(400):
-            company_map[f"{rng.choice(vocab)} {rng.choice(vocab)}"] = f"R{i}"
-            tickers.add(f"R{i}")
-        extractor = TickerExtractor(company_map=company_map, tickers=tickers)
-        for _ in range(300):
-            text = "".join(rng.choice([" ", "", "  "]) + rng.choice(vocab) for _ in range(30))
-            assert extractor.extract(text) == _reference_extract(extractor, text), text
-
     def test_relevance_keywords_match_main(self):
         import re
 
@@ -512,7 +447,7 @@ class TestTickerExtractorMatchesMain:
 
 
 class TestSpamDetectorMatchesMain:
-    """Precompiled promo scan and Counter-based repetition flag what main flagged."""
+    """The Counter-based repetition check flags exactly what main flagged."""
 
     def test_promo_and_repetition_signals(self, sample_document):
         import re

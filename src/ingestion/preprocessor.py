@@ -41,30 +41,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _case_twin_re() -> re.Pattern[str]:
-    """Match chars that re.IGNORECASE equates with a *different* lowercase char.
-
-    'nvıdıa' (dotless ı) and 'ſmci' (long s) match the aliases 'nvidia' and
-    'smci' under re.IGNORECASE, but not as plain lowercase tokens. Falls back
-    to any non-ASCII char if this Python's re keeps the table elsewhere.
-    """
-    from re import _compiler
-
-    extra = getattr(_compiler, "_EXTRA_CASES", None) or getattr(
-        _compiler, "_ignorecase_fixes", None
-    )
-    if not extra:
-        return re.compile(r"[^\x00-\x7f]")
-    twins = {c for key, equivalents in extra.items() for c in (key, *equivalents)}
-    return re.compile("[" + "".join(re.escape(chr(c)) for c in sorted(twins) if c > 127) + "]")
-
-
-def _alias_regex(alias: str) -> re.Pattern[str]:
-    """The \\b-bounded, case-insensitive regex an alias matches as."""
-    escaped = re.escape(alias).replace(r"\ ", r"\s+")
-    return re.compile(rf"\b{escaped}\b", re.IGNORECASE)
-
-
 @dataclass
 class SpamSignal:
     """A single spam detection signal with score and reason."""
@@ -116,14 +92,6 @@ class SpamDetector:
             r"\bguaranteed\s+(gains?|profits?|returns?)\b",
             r"\b\d+%\s+guaranteed\b",
         ]
-        self._compiled_promo_patterns = [
-            (pattern, re.compile(pattern, re.IGNORECASE)) for pattern in self.promo_patterns
-        ]
-        self._promo_re = re.compile(
-            "|".join(f"(?:{p})" for p in self.promo_patterns),
-            re.IGNORECASE,
-        )
-        self._default_user_re = re.compile(r"^[a-z]+\d{6,}$")
 
     def detect(self, doc: NormalizedDocument) -> tuple[float, list[SpamSignal]]:
         """
@@ -184,26 +152,22 @@ class SpamDetector:
         if content.isupper() and len(content) > 20:
             signals.append(SpamSignal(0.15, "ALL CAPS content"))
 
-        # Promotional patterns (single combined scan; identify matching pattern only on hit)
-        if self._promo_re.search(content) is not None:
-            for pattern, compiled in self._compiled_promo_patterns:
-                if compiled.search(content) is not None:
-                    signals.append(SpamSignal(0.4, f"Promotional pattern: {pattern}"))
-                    break  # One promotional signal is enough
+        # Promotional patterns
+        for pattern in self.promo_patterns:
+            if re.search(pattern, content, re.IGNORECASE):
+                signals.append(SpamSignal(0.4, f"Promotional pattern: {pattern}"))
+                break  # One promotional signal is enough
 
         # Excessive URLs
         url_count = len(doc.urls_mentioned)
         if url_count > 3:
             signals.append(SpamSignal(0.2, f"Many URLs ({url_count})"))
 
-        # Repetitive content (same word repeated many times).
-        # At least 11 words requires >= 21 chars (11 1-char words + 10 spaces).
-        if len(content) >= 21:
-            words = content.lower().split()
-            if len(words) > 10:
-                top_count = Counter(words).most_common(1)[0][1]
-                if (top_count / len(words)) > 0.3:
-                    signals.append(SpamSignal(0.2, "Repetitive content"))
+        # Repetitive content (same word repeated many times). Counter is one pass;
+        # words.count() per distinct word was quadratic on long documents.
+        words = content.lower().split()
+        if len(words) > 10 and Counter(words).most_common(1)[0][1] / len(words) > 0.3:
+            signals.append(SpamSignal(0.2, "Repetitive content"))
 
         return signals
 
@@ -215,11 +179,11 @@ class SpamDetector:
         username = doc.author_name.lower()
 
         # Default Twitter username pattern: word + 6+ numbers
-        if self._default_user_re.match(username):
+        if re.match(r"^[a-z]+\d{6,}$", username):
             signals.append(SpamSignal(0.3, "Default username pattern"))
 
         # Crypto/trading guru patterns
-        if any(x in username for x in ("crypto_", "trading_", "forex_", "_signals")):
+        if any(x in username for x in ["crypto_", "trading_", "forex_", "_signals"]):
             signals.append(SpamSignal(0.2, "Suspicious username keywords"))
 
         return signals
@@ -266,14 +230,12 @@ class BotDetector:
         prob = sum(signals) / len(signals)
         return max(0.0, min(1.0, prob))
 
-    _DEFAULT_USERNAME_RE = re.compile(r"^[A-Za-z]+\d{6,}$")
-
     def _twitter_signals(self, doc: NormalizedDocument) -> list[float]:
         """Twitter-specific bot signals."""
         signals = []
 
         # Default username pattern
-        if self._DEFAULT_USERNAME_RE.match(doc.author_name):
+        if re.match(r"^[A-Za-z]+\d{6,}$", doc.author_name):
             signals.append(0.6)
 
         # Very low engagement ratio (followers but no engagement)
@@ -310,13 +272,7 @@ class TickerExtractor:
     3. Fuzzy matching for variations (NVIDIA Corp -> NVDA)
     """
 
-    _SYMBOL_SPLIT_RE = re.compile(r"([.-])")
-    _NUMERIC_CONTEXT_RE = re.compile(r"[\+\-]?\d+(\.\d+)?\s*%|\$\s*\d")
-    _TOKEN_RE = re.compile(r"\w+|[^\w\s]+")
-    _WORD_RE = re.compile(r"\w+")
-    _PHRASE_RE = re.compile(r"\w+(?: \w+)+")
     _FUZZY_WORD_RE = re.compile(r"[a-zA-Z]{4,}")
-    _CASE_TWIN_RE = _case_twin_re()
 
     def __init__(
         self,
@@ -386,36 +342,20 @@ class TickerExtractor:
             else None
         )
 
-        # Company aliases. Each alias regex is \b-bounded, so every \w+ run in
-        # an alias must appear in the text as a whole token: index aliases by
-        # token instead of running one regex per alias over every text.
-        self._aliases: list[tuple[str, str]] = []  # (alias, ticker), longest first
-        self._word_aliases: dict[str, set[str]] = {}  # one-word alias -> tickers
-        self._phrase_aliases: dict[str, list[tuple[list[str], str]]] = {}  # by first word
-        self._anchored_aliases: dict[str, list[tuple[re.Pattern[str], str]]] = {}
-        self._unanchored_aliases: list[tuple[re.Pattern[str], str]] = []
-        self._alias_patterns: list[tuple[re.Pattern[str], str]] | None = None
+        # Compile company lookup regexes (kept for curated/small maps).
+        # This avoids substring matches like "lam" in "lamb".
+        self._company_patterns: list[tuple[re.Pattern[str], str]] = []
         if self.enable_company_lookup and self.company_map:
             # Longest first reduces accidental matches on shorter aliases.
             for company, ticker in sorted(
                 self.company_map.items(), key=lambda kv: len(kv[0]), reverse=True
             ):
-                alias = company.strip().lower()
-                if not alias or ticker not in self.tickers:
+                company_norm = company.strip().lower()
+                if not company_norm:
                     continue
-                self._aliases.append((alias, ticker))
-                runs = self._WORD_RE.findall(alias)
-                if not runs or self._CASE_TWIN_RE.search(alias):
-                    self._unanchored_aliases.append((_alias_regex(alias), ticker))
-                elif self._WORD_RE.fullmatch(alias):
-                    self._word_aliases.setdefault(alias, set()).add(ticker)
-                elif self._PHRASE_RE.fullmatch(alias):
-                    words = alias.split(" ")
-                    self._phrase_aliases.setdefault(words[0], []).append((words, ticker))
-                else:  # punctuation or irregular spacing, e.g. "c.c. wei", "at&t"
-                    self._anchored_aliases.setdefault(max(runs, key=len), []).append(
-                        (_alias_regex(alias), ticker)
-                    )
+                escaped = re.escape(company_norm).replace(r"\ ", r"\s+")
+                pattern = re.compile(rf"\b{escaped}\b", re.IGNORECASE)
+                self._company_patterns.append((pattern, ticker))
 
         # Fuzzy candidates: single-word aliases of small curated maps.
         self._fuzzy_companies: list[tuple[str, str]] = []
@@ -425,13 +365,13 @@ class TickerExtractor:
                 if ticker in self.tickers and company_norm and " " not in company_norm:
                     self._fuzzy_companies.append((company_norm, ticker))
 
-    @classmethod
-    def _normalize_symbol(cls, raw: str) -> str:
+    @staticmethod
+    def _normalize_symbol(raw: str) -> str:
         raw = raw.strip()
         if not raw:
             return ""
         # Normalize segments while preserving separators like "." and "-"
-        parts = cls._SYMBOL_SPLIT_RE.split(raw)
+        parts = re.split(r"([.-])", raw)
         return "".join(p.upper() if p not in {".", "-"} else p for p in parts)
 
     def _has_market_context(self, text: str, start: int, end: int) -> bool:
@@ -447,7 +387,7 @@ class TickerExtractor:
         if self._market_context_re.search(snippet) is not None:
             return True
         # Simple numeric/price context (+5%, -2.3%, $123, 123%)
-        return self._NUMERIC_CONTEXT_RE.search(snippet) is not None
+        return bool(re.search(r"[\+\-]?\d+(\.\d+)?\s*%|\$\s*\d", snippet))
 
     def extract(self, text: str) -> list[str]:
         """
@@ -504,15 +444,11 @@ class TickerExtractor:
         # 5) Company name / alias lookup (curated lists)
         text_lower = text.lower()
         if self.enable_company_lookup:
-            if self._CASE_TWIN_RE.search(text_lower) is None:
-                self._lookup_aliases(text_lower, tickers_found)
-            else:
-                # Rare: a char re.IGNORECASE equates with another; scan alias by alias.
-                if self._alias_patterns is None:
-                    self._alias_patterns = [(_alias_regex(a), t) for a, t in self._aliases]
-                for pattern, ticker in self._alias_patterns:
-                    if ticker not in tickers_found and pattern.search(text_lower) is not None:
-                        tickers_found.add(ticker)
+            for pattern, ticker in self._company_patterns:
+                if ticker in tickers_found:
+                    continue
+                if pattern.search(text_lower) is not None and ticker in self.tickers:
+                    tickers_found.add(ticker)
 
         # 6) Fuzzy matching for variations (best for small curated maps)
         if self.enable_fuzzy and len(tickers_found) < 3:
@@ -535,31 +471,6 @@ class TickerExtractor:
                         tickers_found.add(ticker)
 
         return sorted(tickers_found)
-
-    def _lookup_aliases(self, text_lower: str, tickers_found: set[str]) -> None:
-        """Add tickers of aliases found in text_lower, via its \\w+ tokens."""
-        tokens = self._TOKEN_RE.findall(text_lower)
-        token_set = set(tokens)
-        for word in token_set & self._word_aliases.keys():
-            tickers_found |= self._word_aliases[word]
-
-        # Punctuation is its own token, so consecutive word tokens were separated
-        # by whitespace only, which is what an alias's \s+ matches.
-        first_words = token_set & self._phrase_aliases.keys()
-        if first_words:
-            for i, token in enumerate(tokens):
-                if token in first_words:
-                    for words, ticker in self._phrase_aliases[token]:
-                        if tokens[i : i + len(words)] == words:
-                            tickers_found.add(ticker)
-
-        for anchor in token_set & self._anchored_aliases.keys():
-            for pattern, ticker in self._anchored_aliases[anchor]:
-                if ticker not in tickers_found and pattern.search(text_lower) is not None:
-                    tickers_found.add(ticker)
-        for pattern, ticker in self._unanchored_aliases:
-            if ticker not in tickers_found and pattern.search(text_lower) is not None:
-                tickers_found.add(ticker)
 
     def is_semiconductor_relevant(self, text: str) -> bool:
         """
