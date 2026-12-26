@@ -42,8 +42,8 @@ export interface PathExplanationResponse {
 export function useThemeBasket(themeId?: string) {
   return useQuery({
     queryKey: queryKeys.baskets(themeId ?? ''),
-    queryFn: async (): Promise<BasketResponse> => {
-      const { data } = await api.get<BasketResponse>(`/intel/baskets/${themeId}`);
+    queryFn: async ({ signal }): Promise<BasketResponse> => {
+      const { data } = await api.get<BasketResponse>(`/intel/baskets/${themeId}`, { signal });
       return data;
     },
     enabled: !!themeId,
@@ -55,9 +55,10 @@ export function useThemeBasket(themeId?: string) {
 export function useBasketPaths(themeId?: string, conceptId?: string) {
   return useQuery({
     queryKey: queryKeys.basketPaths(themeId ?? '', conceptId ?? ''),
-    queryFn: async (): Promise<PathExplanationResponse> => {
+    queryFn: async ({ signal }): Promise<PathExplanationResponse> => {
       const { data } = await api.get<PathExplanationResponse>(
         `/intel/baskets/${themeId}/paths/${conceptId}`,
+        { signal },
       );
       return data;
     },

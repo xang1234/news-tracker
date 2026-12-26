@@ -3,6 +3,7 @@ Semantic search endpoint for finding similar documents.
 """
 
 import time
+from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -19,7 +20,6 @@ from src.api.models import (
 from src.api.rate_limit import limiter
 from src.config.settings import get_settings
 from src.vectorstore.base import VectorSearchFilter
-from src.vectorstore.manager import VectorStoreManager
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -58,7 +58,7 @@ async def search_similar(
     request: Request,
     body: SearchRequest,
     api_key: str = Depends(verify_api_key),
-    manager: VectorStoreManager = Depends(get_vector_store_manager),
+    manager: Any = Depends(get_vector_store_manager),
 ) -> SearchResponse:
     """
     Search for documents similar to query text.

@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   ComposedChart,
   Area,
@@ -16,7 +17,20 @@ interface ThemeMetricsChartProps {
   metrics: ThemeMetricsItem[];
 }
 
-export function ThemeMetricsChart({ metrics }: ThemeMetricsChartProps) {
+const CHART_MARGIN = { top: 10, right: 10, left: 0, bottom: 0 };
+const AXIS_TICK = { fontSize: 11, fill: 'hsl(var(--muted-foreground))' };
+const TOOLTIP_CONTENT_STYLE = {
+  backgroundColor: 'hsl(var(--card))',
+  border: '1px solid hsl(var(--border))',
+  borderRadius: '0.5rem',
+  fontSize: 12,
+  color: 'hsl(var(--foreground))',
+};
+const LEGEND_WRAPPER_STYLE = { fontSize: 12 };
+
+export const ThemeMetricsChart = memo(function ThemeMetricsChart({
+  metrics,
+}: ThemeMetricsChartProps) {
   if (metrics.length === 0) {
     return (
       <div className="flex items-center justify-center py-12 text-sm text-muted-foreground">
@@ -27,34 +41,13 @@ export function ThemeMetricsChart({ metrics }: ThemeMetricsChartProps) {
 
   return (
     <ResponsiveContainer width="100%" height={350}>
-      <ComposedChart data={metrics} margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
+      <ComposedChart data={metrics} margin={CHART_MARGIN}>
         <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
-        <XAxis
-          dataKey="date"
-          tick={{ fontSize: 11, fill: 'hsl(var(--muted-foreground))' }}
-          tickLine={false}
-        />
-        <YAxis
-          yAxisId="left"
-          tick={{ fontSize: 11, fill: 'hsl(var(--muted-foreground))' }}
-          tickLine={false}
-        />
-        <YAxis
-          yAxisId="right"
-          orientation="right"
-          tick={{ fontSize: 11, fill: 'hsl(var(--muted-foreground))' }}
-          tickLine={false}
-        />
-        <Tooltip
-          contentStyle={{
-            backgroundColor: 'hsl(var(--card))',
-            border: '1px solid hsl(var(--border))',
-            borderRadius: '0.5rem',
-            fontSize: 12,
-            color: 'hsl(var(--foreground))',
-          }}
-        />
-        <Legend wrapperStyle={{ fontSize: 12 }} />
+        <XAxis dataKey="date" tick={AXIS_TICK} tickLine={false} />
+        <YAxis yAxisId="left" tick={AXIS_TICK} tickLine={false} />
+        <YAxis yAxisId="right" orientation="right" tick={AXIS_TICK} tickLine={false} />
+        <Tooltip contentStyle={TOOLTIP_CONTENT_STYLE} />
+        <Legend wrapperStyle={LEGEND_WRAPPER_STYLE} />
         <Area
           yAxisId="left"
           type="monotone"
@@ -83,4 +76,6 @@ export function ThemeMetricsChart({ metrics }: ThemeMetricsChartProps) {
       </ComposedChart>
     </ResponsiveContainer>
   );
-}
+});
+
+export default ThemeMetricsChart;

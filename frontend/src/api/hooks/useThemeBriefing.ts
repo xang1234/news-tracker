@@ -42,8 +42,8 @@ export function useThemeBriefing(themeId?: string) {
   return useQuery({
     queryKey: queryKeys.themeBriefing(themeId ?? ''),
     enabled: !!themeId,
-    queryFn: async (): Promise<ThemeBriefingResponse> => {
-      const { data } = await api.get<ThemeBriefingResponse>(`/themes/${themeId}/briefing`);
+    queryFn: async ({ signal }): Promise<ThemeBriefingResponse> => {
+      const { data } = await api.get<ThemeBriefingResponse>(`/themes/${themeId}/briefing`, { signal });
       return data;
     },
     staleTime: 60_000,

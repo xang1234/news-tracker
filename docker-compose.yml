@@ -162,6 +162,11 @@ services:
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/news_tracker
       REDIS_URL: redis://redis:6379/0
       TWITTER_XUI_CONFIG_PATH: /home/appuser/.config/xui-reader/config.toml
+      # Match the cpus limit: torch (NER coref) otherwise starts one thread per VM CPU.
+      OMP_NUM_THREADS: "1"
+      # Preprocessing runs in a worker thread; without this glibc gives that thread
+      # its own malloc arena (+~40 MB RSS), which tips mem_limit into swap.
+      MALLOC_ARENA_MAX: "1"
     command: ["worker"]
     volumes: *xui-state
     healthcheck:
@@ -237,25 +242,19 @@ services:
       redis:
         condition: service_healthy
 
-  # Frontend (Vite dev server)
+  # Frontend: production build served by `vite preview`, which proxies /api and /ws like the dev server.
+  # Vite dev server with HMR: docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build frontend
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      target: prod
     container_name: news-tracker-frontend
     restart: unless-stopped
     ports:
       - "5151:5151"
     environment:
       VITE_API_BASE_URL: http://news-tracker-api:8001
-    volumes:
-      - ./frontend/src:/app/src
-      - ./frontend/public:/app/public
-      - ./frontend/index.html:/app/index.html
-      - ./frontend/vite.config.ts:/app/vite.config.ts
-      - ./frontend/tsconfig.json:/app/tsconfig.json
-      - ./frontend/tsconfig.app.json:/app/tsconfig.app.json
-      - ./frontend/tsconfig.node.json:/app/tsconfig.node.json
     depends_on:
       news-tracker-api:
         condition: service_healthy

@@ -1,23 +1,6 @@
-import { lazy, Suspense } from 'react';
+import type { ComponentType } from 'react';
 import { createBrowserRouter, Navigate, RouterProvider } from 'react-router-dom';
 import { DashboardShell } from '@/components/layout/DashboardShell';
-
-// Lazy-loaded pages — each becomes a separate chunk
-const Dashboard = lazy(() => import('@/pages/Dashboard'));
-const SearchPage = lazy(() => import('@/pages/Search'));
-const CatalystsPage = lazy(() => import('@/pages/Catalysts'));
-const DocumentExplorer = lazy(() => import('@/pages/Documents'));
-const DocumentDetail = lazy(() => import('@/pages/DocumentDetail'));
-const PlaygroundPage = lazy(() => import('@/pages/PlaygroundPage'));
-const ThemeExplorer = lazy(() => import('@/pages/Themes'));
-const ThemeDetail = lazy(() => import('@/pages/ThemeDetail'));
-const AlertCenter = lazy(() => import('@/pages/Alerts'));
-const GraphViewer = lazy(() => import('@/pages/Graph'));
-const EntityExplorer = lazy(() => import('@/pages/Entities'));
-const EntityDetailPage = lazy(() => import('@/pages/EntityDetail'));
-const SettingsPage = lazy(() => import('@/pages/Settings'));
-const EvidencePage = lazy(() => import('@/pages/EvidencePage'));
-const DivergencePage = lazy(() => import('@/pages/DivergencePage'));
 
 function PageLoader() {
   return (
@@ -27,129 +10,77 @@ function PageLoader() {
   );
 }
 
+// Route-level `lazy` instead of React.lazy + <Suspense>: the router loads the chunk before
+// it commits the route, so nothing suspends and React's 300 ms fallback throttle never
+// holds a loaded page back. DashboardShell shows progress while a navigation waits.
+const page = (load: () => Promise<{ default: ComponentType }>) => ({
+  lazy: () => load().then((m) => ({ Component: m.default })),
+  hydrateFallbackElement: <PageLoader />,
+});
+
 const router = createBrowserRouter([
   {
     element: <DashboardShell />,
     children: [
       {
         index: true,
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <Dashboard />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/Dashboard')),
       },
       {
         path: 'catalysts',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <CatalystsPage />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/Catalysts')),
       },
       {
         path: 'evidence',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <EvidencePage />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/EvidencePage')),
       },
       {
         path: 'divergence',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <DivergencePage />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/DivergencePage')),
       },
       {
         path: 'search',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <SearchPage />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/Search')),
       },
       {
         path: 'documents',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <DocumentExplorer />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/Documents')),
       },
       {
         path: 'documents/:documentId',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <DocumentDetail />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/DocumentDetail')),
       },
       {
         path: 'playground',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <PlaygroundPage />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/PlaygroundPage')),
       },
       {
         path: 'playground/:tab',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <PlaygroundPage />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/PlaygroundPage')),
       },
       {
         path: 'themes',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <ThemeExplorer />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/Themes')),
       },
       {
         path: 'themes/:themeId',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <ThemeDetail />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/ThemeDetail')),
       },
       {
         path: 'alerts',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <AlertCenter />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/Alerts')),
       },
       {
         path: 'graph',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <GraphViewer />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/Graph')),
       },
       {
         path: 'entities',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <EntityExplorer />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/Entities')),
       },
       {
         path: 'entities/:type/:normalized',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <EntityDetailPage />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/EntityDetail')),
       },
       {
         path: 'securities',
@@ -157,11 +88,7 @@ const router = createBrowserRouter([
       },
       {
         path: 'settings',
-        element: (
-          <Suspense fallback={<PageLoader />}>
-            <SettingsPage />
-          </Suspense>
-        ),
+        ...page(() => import('@/pages/Settings')),
       },
       {
         path: '*',

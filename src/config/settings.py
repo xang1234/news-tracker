@@ -32,6 +32,24 @@ class Settings(BaseSettings):
     redis_stream_name: str = "raw_documents"
     redis_consumer_group: str = "processing_workers"
     redis_max_stream_length: int = 100_000  # Trim old messages
+    redis_socket_connect_timeout: float = Field(
+        default=5.0,
+        ge=0.5,
+        le=120.0,
+        description="Redis TCP connect timeout in seconds",
+    )
+    redis_socket_timeout: float = Field(
+        default=5.0,
+        ge=0.5,
+        le=120.0,
+        description="Redis socket read/write timeout in seconds",
+    )
+    queue_socket_timeout: float = Field(
+        default=15.0,
+        ge=1.0,
+        le=300.0,
+        description="Redis socket timeout for blocking stream queue consumers in seconds",
+    )
 
     # PostgreSQL
     database_url: PostgresDsn = Field(
@@ -39,6 +57,12 @@ class Settings(BaseSettings):
     )
     db_pool_min_size: int = 5
     db_pool_max_size: int = 20
+    db_connect_timeout: float = Field(
+        default=5.0,
+        ge=0.5,
+        le=120.0,
+        description="PostgreSQL connection timeout in seconds",
+    )
 
     # Twitter API v2
     twitter_bearer_token: str | None = None

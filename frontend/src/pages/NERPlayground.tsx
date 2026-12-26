@@ -6,29 +6,31 @@ import {
   PlaygroundLatency,
   PlaygroundError,
 } from '@/components/domain/PlaygroundShell';
-import {
-  EntityHighlighter,
-  ENTITY_LEGEND,
-} from '@/components/domain/EntityHighlighter';
+import { EntityHighlighter } from '@/components/domain/EntityHighlighter';
+import { ENTITY_LEGEND } from '@/components/domain/entityHighlighterLegend';
 import { useNERMutation, type NERResponse } from '@/api/hooks/usePlayground';
 import { SAMPLE_NER } from '@/lib/sampleTexts';
 import { cn } from '@/lib/utils';
 
 export default function NERPlayground() {
   const [text, setText] = useState('');
+  const [analyzedText, setAnalyzedText] = useState('');
   const mutation = useNERMutation();
 
   const loadSample = () => setText(SAMPLE_NER);
 
   const analyze = () => {
     if (!text.trim()) return;
-    mutation.mutate([text]);
+    const submittedText = text;
+    mutation.mutate([submittedText], {
+      onSuccess: () => {
+        setAnalyzedText(submittedText);
+      },
+    });
   };
 
   const data: NERResponse | undefined = mutation.data;
   const result = data?.results[0];
-  // Use the text that was actually analyzed (in case user edits after analyzing)
-  const analyzedText = text;
 
   return (
     <>

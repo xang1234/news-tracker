@@ -55,3 +55,13 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: oklch(0.554 0.046 257.417);
 }
+
+/*
+ * OffscreenList: each direct child is a list item. Items outside the viewport
+ * skip layout and paint but stay in the DOM and the accessibility tree.
+ * `auto` keeps an item's last rendered height once it has been on screen.
+ */
+.offscreen-list > * {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto var(--offscreen-item-size, 120px);
+}

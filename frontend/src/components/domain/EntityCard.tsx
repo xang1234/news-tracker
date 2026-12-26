@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Hash } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { timeAgo } from '@/lib/formatters';
@@ -23,7 +24,7 @@ interface EntityCardProps {
   onClick?: () => void;
 }
 
-export function EntityCard({
+export const EntityCard = memo(function EntityCard({
   type,
   normalized,
   mention_count,
@@ -61,7 +62,7 @@ export function EntityCard({
       </div>
     </div>
   );
-}
+});
 
 export function EntityCardSkeleton() {
   return (

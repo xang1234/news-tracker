@@ -14,14 +14,18 @@ Query and claims share the model, so their vectors are comparable.
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 
 from src.claims.repository import ClaimRepository
-from src.embedding.service import EmbeddingService, ModelType
+from src.embedding.config import ModelType
 from src.retrieval.config import ClaimRetrievalConfig
 from src.retrieval.repository import ClaimRetrievalRepository
 from src.retrieval.schemas import ClaimRetrievalFilter, RetrievedClaim
 from src.retrieval.text import claim_embedding_text
 from src.storage.database import Database
+
+if TYPE_CHECKING:
+    from src.embedding.service import EmbeddingService
 
 logger = logging.getLogger(__name__)
 

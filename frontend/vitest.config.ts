@@ -13,5 +13,7 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./src/test/setup.ts'],
+    // Above RTL's asyncUtilTimeout (setup.ts), so a slow wait fails with its own assertion.
+    testTimeout: 15_000,
   },
 });

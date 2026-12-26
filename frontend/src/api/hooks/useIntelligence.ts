@@ -31,8 +31,8 @@ export interface IntelHealthResponse {
 export function useIntelHealth() {
   return useQuery({
     queryKey: queryKeys.intelHealth(),
-    queryFn: async (): Promise<IntelHealthResponse> => {
-      const { data } = await api.get<IntelHealthResponse>('/intel/health');
+    queryFn: async ({ signal }): Promise<IntelHealthResponse> => {
+      const { data } = await api.get<IntelHealthResponse>('/intel/health', { signal });
       return data;
     },
     staleTime: 60_000,
