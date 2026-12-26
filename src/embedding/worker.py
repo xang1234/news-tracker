@@ -9,6 +9,7 @@ Runs as a standalone service that:
 """
 
 import asyncio
+import math
 import time
 from typing import Any
 
@@ -140,8 +141,10 @@ class EmbeddingWorker:
         logger.info("Starting embedding worker")
 
         while self._running:
+            started = math.inf  # a failed connect is never a healthy run
             try:
                 await self._connect_dependencies()
+                started = time.monotonic()
                 await self._process_loop()
                 if not self._running:
                     break
@@ -149,6 +152,7 @@ class EmbeddingWorker:
                 logger.info("Embedding worker cancelled")
                 break
             except Exception as e:
+                backoff.reset_after_healthy_run(started)
                 if backoff.attempt >= settings.worker_max_consecutive_failures:
                     logger.error(
                         "Embedding worker exceeded max consecutive failures",
