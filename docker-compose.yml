@@ -162,6 +162,11 @@ services:
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/news_tracker
       REDIS_URL: redis://redis:6379/0
       TWITTER_XUI_CONFIG_PATH: /home/appuser/.config/xui-reader/config.toml
+      # Match the cpus limit: torch (NER coref) otherwise starts one thread per VM CPU.
+      OMP_NUM_THREADS: "1"
+      # Preprocessing runs in a worker thread; without this glibc gives that thread
+      # its own malloc arena (+~40 MB RSS), which tips mem_limit into swap.
+      MALLOC_ARENA_MAX: "1"
     command: ["worker"]
     volumes: *xui-state
     healthcheck:
