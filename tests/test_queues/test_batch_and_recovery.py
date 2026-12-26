@@ -273,3 +273,26 @@ async def test_consume_batches_runs_the_batch_under_a_message_trace_context(monk
 
     assert seen == "tp-b"
     assert otel_context.get_value("tp") is None  # detached once the batch is done
+
+
+@pytest.mark.asyncio
+async def test_consume_batches_block_never_outlasts_socket_timeout() -> None:
+    """Like consume(): an idle BLOCK must return before the client read timeout fires."""
+    q = _TestQueue("redis://unused", queue_config=QueueConfig(), socket_timeout=1.0)
+    q._redis = AsyncMock()
+    q._redis.xautoclaim.return_value = ["0-0", [], []]
+    q._consumer_name = "batch_worker_01"
+    q._stream_config = q._get_stream_config()
+    blocks: list[int] = []
+
+    async def xreadgroup(**kwargs):
+        blocks.append(kwargs["block"])
+        if len(blocks) > 1:
+            raise asyncio.CancelledError  # a clean stop
+        return []
+
+    q._redis.xreadgroup = xreadgroup
+    async for _ in q.consume_batches(batch_size=4, batch_timeout=5.0, block_ms=5000):
+        pass
+
+    assert blocks[0] == 500

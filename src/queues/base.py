@@ -423,7 +423,11 @@ class BaseRedisQueue(ABC, Generic[T]):
             try:
                 if batch and (len(batch) >= batch_size or time.monotonic() >= deadline):
                     ready, batch = batch, []
-                    token = otel_context.attach(trace_ctx) if trace_ctx is not None else None
+                    token = None
+                    if trace_ctx is not None:
+                        from opentelemetry import context as otel_context
+
+                        token = otel_context.attach(trace_ctx)
                     trace_ctx = None
                     try:
                         yield ready
@@ -440,13 +444,17 @@ class BaseRedisQueue(ABC, Generic[T]):
                             deadline = time.monotonic() + batch_timeout
                         batch.append(job)
                         if is_tracing_enabled():  # _reclaim_pending attached its context
+                            from opentelemetry import context as otel_context
+
                             trace_ctx = otel_context.get_current()
                     if len(batch) >= batch_size:
                         continue
 
-                block = block_ms
+                # As in consume(): the reply is read under socket_timeout, so a
+                # BLOCK that long would turn an idle poll into redis.TimeoutError.
+                block = min(block_ms, int(self._socket_timeout * 500))
                 if batch:
-                    block = max(1, int((deadline - time.monotonic()) * 1000))
+                    block = min(block, max(1, int((deadline - time.monotonic()) * 1000)))
                 messages = await self.redis.xreadgroup(
                     groupname=self.stream_config.consumer_group,
                     consumername=self._consumer_name,
