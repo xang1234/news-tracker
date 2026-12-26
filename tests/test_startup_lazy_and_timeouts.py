@@ -35,6 +35,25 @@ def _run_fresh_python(
     )
 
 
+def _make_test_queue_class() -> type:
+    from src.queues.base import BaseRedisQueue, StreamConfig
+
+    class _TestQueue(BaseRedisQueue[str]):
+        def _parse_job(self, message_id: str, fields: dict[str, str]) -> str:
+            return fields["data"]
+
+        def _get_stream_config(self) -> StreamConfig:
+            return StreamConfig("s", "g", "s:dlq")
+
+        def _get_consumer_prefix(self) -> str:
+            return "t"
+
+        def _set_job_retry_count(self, job: str, retry_count: int) -> None:
+            return None
+
+    return _TestQueue
+
+
 class TestLazyImports:
     """Confirm heavy ML/observability/rate-limit libs stay out of sys.modules on cold import."""
 
@@ -48,6 +67,8 @@ class TestLazyImports:
             "from src.services.processing_service import ProcessingService",
             "from src.embedding.config import EmbeddingConfig, ModelType",
             "from src.sentiment.config import SentimentConfig",
+            "from src.embedding.service import EmbeddingService",
+            "from src.sentiment.service import SentimentService",
             "from src.inference.runtime import gpu_available, RuntimeSelection; gpu_available()",
             (
                 "from src.observability.tracing import is_tracing_enabled, add_trace_context; "
@@ -65,6 +86,25 @@ class TestLazyImports:
         )
         proc = _run_fresh_python(code)
         assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+
+    @pytest.mark.parametrize(
+        ("devices", "expected"),
+        [((), False), (("/dev/nvidiactl",), True), (("/dev/dxg",), True)],
+    )
+    def test_gpu_available_device_precheck_on_linux(
+        self, devices: tuple[str, ...], expected: bool
+    ) -> None:
+        """Linux skips the torch import only when no GPU device node exists (WSL2: /dev/dxg)."""
+        from src.inference import runtime
+
+        modules = {k: v for k, v in sys.modules.items() if k != "torch"}
+        with (
+            patch.dict(sys.modules, modules, clear=True),
+            patch.object(runtime.sys, "platform", "linux"),
+            patch.object(runtime.os.path, "exists", side_effect=lambda p: p in devices),
+            patch.object(runtime, "torch_cuda_available", return_value=True),
+        ):
+            assert runtime.gpu_available() is expected
 
     def test_api_models_does_not_boot_fastapi_app(self) -> None:
         code = (
@@ -183,25 +223,10 @@ class TestBoundedTimeoutsAndLifespan:
 
     @pytest.mark.asyncio
     async def test_base_redis_queue_passes_bounded_timeouts(self) -> None:
-        from src.queues.base import BaseRedisQueue, StreamConfig
-
-        class _TestQueue(BaseRedisQueue[str]):
-            def _parse_job(self, message_id: str, fields: dict[str, str]) -> str:
-                return fields["data"]
-
-            def _get_stream_config(self) -> StreamConfig:
-                return StreamConfig("s", "g", "s:dlq")
-
-            def _get_consumer_prefix(self) -> str:
-                return "t"
-
-            def _set_job_retry_count(self, job: str, retry_count: int) -> None:
-                return None
-
         mock_redis = AsyncMock()
         mock_redis.xgroup_create = AsyncMock()
         with patch("src.queues.base.redis.from_url", return_value=mock_redis) as mock_from_url:
-            q = _TestQueue(
+            q = _make_test_queue_class()(
                 "redis://127.0.0.1:6379/0",
                 socket_connect_timeout=3.0,
                 socket_timeout=12.0,
@@ -215,6 +240,45 @@ class TestBoundedTimeoutsAndLifespan:
             socket_connect_timeout=3.0,
             socket_timeout=12.0,
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("socket_timeout", "block_ms", "expected_block"),
+        [(1.0, 5000, 500), (15.0, 5000, 5000)],
+    )
+    async def test_idle_xreadgroup_block_never_outlasts_socket_timeout(
+        self, socket_timeout: float, block_ms: int, expected_block: int
+    ) -> None:
+        """An idle XREADGROUP BLOCK must return before the client read timeout fires.
+
+        redis-py 7.x reads command replies under ``socket_timeout``; a BLOCK at
+        least that long raises ``redis.TimeoutError`` (not ``ConnectionError``)
+        on every idle poll (measured live).
+        """
+        import redis.asyncio as aioredis
+
+        q = _make_test_queue_class()("redis://unused", socket_timeout=socket_timeout)
+        q._redis = AsyncMock()
+        q._redis.xautoclaim.return_value = ["0-0", [], []]
+        q._consumer_name = "t-1"
+        q._stream_config = q._get_stream_config()
+        blocks: list[int] = []
+
+        async def _xreadgroup(**kwargs: object) -> list[object]:
+            blocks.append(int(kwargs["block"]))  # type: ignore[call-overload]
+            if len(blocks) > 1:
+                raise asyncio.CancelledError  # consume() treats this as a clean stop
+            if blocks[-1] >= socket_timeout * 1000:
+                raise aioredis.TimeoutError("Timeout reading from redis")
+            return []
+
+        q._redis.xreadgroup = _xreadgroup
+        with patch("src.queues.base.asyncio.sleep", new=AsyncMock()) as backoff_sleep:
+            async for _ in q.consume(count=1, block_ms=block_ms):
+                pass
+
+        backoff_sleep.assert_not_awaited()
+        assert blocks[0] == expected_block
 
     @pytest.mark.asyncio
     async def test_app_services_redis_clients_pass_bounded_timeouts(self) -> None:

@@ -318,7 +318,9 @@ class BaseRedisQueue(ABC, Generic[T]):
                     consumername=self._consumer_name,
                     streams={self.stream_config.stream_name: ">"},
                     count=count,
-                    block=block_ms,
+                    # The reply is read under socket_timeout; a BLOCK that long turns an
+                    # idle poll into redis.TimeoutError. Half leaves the server room to answer.
+                    block=min(block_ms, int(self._socket_timeout * 500)),
                 )
 
                 # Successful read — reset backoff

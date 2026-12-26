@@ -106,7 +106,10 @@ def gpu_available() -> bool:
     if "torch" not in sys.modules:
         if sys.platform == "darwin":
             return False
-        if sys.platform.startswith("linux") and not os.path.exists("/dev/nvidiactl"):
+        # /dev/dxg: WSL2 exposes the GPU through DirectX, not the NVIDIA device nodes.
+        if sys.platform.startswith("linux") and not any(
+            os.path.exists(dev) for dev in ("/dev/nvidiactl", "/dev/dxg")
+        ):
             return False
     return torch_cuda_available()
 
