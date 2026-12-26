@@ -18,6 +18,7 @@ decomposition so downstream review logic can see which tier resolved.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -89,11 +90,21 @@ class EntityResolver:
         fuzzy_threshold: float = 0.4,
         fuzzy_limit: int = 5,
         fallback_gate: FallbackGate | None = None,
+        cache_ttl_seconds: float = 5.0,
+        cache_max_size: int = 4096,
     ) -> None:
         self._repo = concept_repo
         self._fuzzy_threshold = fuzzy_threshold
         self._fuzzy_limit = fuzzy_limit
         self._fallback_gate = fallback_gate
+        # Tiers 1-3 outcome per (mention, concept_type): a hot entity is
+        # resolved once per TTL, not once per claim. Concept and alias edits
+        # come from other processes (API, CLI), so they can't invalidate this
+        # cache; they show up after at most cache_ttl_seconds. 5s keeps the
+        # whole hot-entity win (a batch's claims share one resolve).
+        self._cache_ttl_seconds = cache_ttl_seconds
+        self._cache_max_size = cache_max_size
+        self._cache: dict[tuple[str, str | None], tuple[float, ResolverResult]] = {}
 
     async def resolve(
         self,
@@ -110,6 +121,10 @@ class EntityResolver:
         successful resolution. If no tier resolves and a fallback gate
         is configured, evaluates whether LLM fallback is warranted.
 
+        Tiers 1-3 are cached for ``cache_ttl_seconds``; the gate always runs
+        fresh because it depends on the passage and the run budget. Cached
+        results are shared: callers must not mutate them.
+
         Args:
             mention: Raw text mention to resolve.
             concept_type: Optional filter (e.g., "issuer", "technology").
@@ -125,18 +140,16 @@ class EntityResolver:
         if not mention:
             return ResolverResult(mention=mention)
 
-        # Tier 1: Exact lookup (ticker or concept_id)
-        result = await self._resolve_exact(mention, concept_type)
-        if result.resolved:
-            return result
-
-        # Tier 2: Alias dictionary (case-insensitive)
-        result = await self._resolve_alias(mention)
-        if result.resolved:
-            return result
-
-        # Tier 3: Fuzzy matching (pg_trgm similarity)
-        result = await self._resolve_fuzzy(mention, concept_type)
+        key = (mention, concept_type)
+        now = time.monotonic()
+        cached = self._cache.get(key)
+        if cached is not None and cached[0] > now:
+            result = cached[1]
+        else:
+            result = await self._resolve_deterministic(mention, concept_type)
+            if len(self._cache) >= self._cache_max_size:
+                self._cache.pop(next(iter(self._cache)))  # drop the oldest entry
+            self._cache[key] = (now + self._cache_ttl_seconds, result)
         if result.resolved:
             return result
 
@@ -152,6 +165,23 @@ class EntityResolver:
 
         logger.debug("Unresolved mention: %r", mention)
         return ResolverResult(mention=mention)
+
+    async def _resolve_deterministic(
+        self, mention: str, concept_type: str | None
+    ) -> ResolverResult:
+        """Tiers 1-3: the first resolved result, else the unresolved fuzzy one."""
+        # Tier 1: Exact lookup (ticker or concept_id)
+        result = await self._resolve_exact(mention, concept_type)
+        if result.resolved:
+            return result
+
+        # Tier 2: Alias dictionary (case-insensitive)
+        result = await self._resolve_alias(mention)
+        if result.resolved:
+            return result
+
+        # Tier 3: Fuzzy matching (pg_trgm similarity)
+        return await self._resolve_fuzzy(mention, concept_type)
 
     async def resolve_batch(
         self,

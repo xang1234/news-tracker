@@ -85,3 +85,25 @@ class NarrativeQueue(BaseRedisQueue[NarrativeJob]):
             theme_similarity,
         )
         return str(message_id)
+
+    async def publish_batch(self, jobs: list[tuple[str, str, float]]) -> list[str]:
+        """Publish (document_id, theme_id, theme_similarity) jobs in one pipeline."""
+        if not jobs:
+            return []
+        queued_at = str(time.time())
+        trace_fields = self._trace_fields()
+        pipe = self.redis.pipeline(transaction=False)
+        for document_id, theme_id, theme_similarity in jobs:
+            pipe.xadd(
+                name=self.stream_config.stream_name,
+                fields={
+                    "document_id": document_id,
+                    "theme_id": theme_id,
+                    "theme_similarity": f"{theme_similarity:.6f}",
+                    "queued_at": queued_at,
+                    **trace_fields,
+                },
+                maxlen=self.stream_config.max_stream_length,
+                approximate=True,
+            )
+        return [str(message_id) for message_id in await pipe.execute()]

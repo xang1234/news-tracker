@@ -301,6 +301,215 @@ class GraphRepository:
         )
         return True
 
+    # ------------------------------------------------------------------
+    # Set-based variants for GraphSyncService: one statement per phase.
+    # Each writes exactly what its per-row counterpart above would write.
+    # ------------------------------------------------------------------
+
+    async def ensure_nodes_batch(self, node_ids: list[str]) -> None:
+        """Create missing nodes as ``CausalGraph.ensure_node`` would; leave existing ones."""
+        if not node_ids:
+            return
+        await self._db.execute(
+            """
+            INSERT INTO causal_nodes (node_id, node_type, name, metadata)
+            SELECT n, 'ticker', n, '{}'::jsonb
+            FROM unnest($1::text[]) AS n
+            ON CONFLICT (node_id) DO NOTHING
+            """,
+            sorted(set(node_ids)),
+        )
+
+    async def list_legacy_edge_triples_batch(
+        self,
+        triples: list[tuple[str, str, str]],
+    ) -> set[tuple[str, str, str]]:
+        """Return the triples that have an active legacy support row."""
+        if not triples:
+            return set()
+        unique = sorted(set(triples))
+        rows = await self._db.fetch(
+            """
+            SELECT DISTINCT ces.source, ces.target, ces.relation
+            FROM causal_edge_supports ces
+            JOIN unnest($1::text[], $2::text[], $3::text[]) AS v(source, target, relation)
+              ON ces.source = v.source AND ces.target = v.target AND ces.relation = v.relation
+            WHERE ces.active = TRUE AND ces.origin_kind = 'legacy'
+            """,
+            [t[0] for t in unique],
+            [t[1] for t in unique],
+            [t[2] for t in unique],
+        )
+        return {(row["source"], row["target"], row["relation"]) for row in rows}
+
+    async def upsert_edge_supports_batch(self, supports: list[dict[str, Any]]) -> None:
+        """Bulk ``upsert_edge_support``. A repeated key keeps its last row, as sequential
+        upserts would; rows are written in key order so concurrent writers lock alike."""
+        if not supports:
+            return
+        by_key = {(s["source"], s["target"], s["relation"], s["support_key"]): s for s in supports}
+        rows = [by_key[key] for key in sorted(by_key)]
+        await self._db.execute(
+            """
+            INSERT INTO causal_edge_supports (
+                source, target, relation, support_key, origin_kind,
+                confidence, source_doc_ids, active, metadata
+            )
+            SELECT
+                v.source, v.target, v.relation, v.support_key, v.origin_kind, v.confidence,
+                ARRAY(
+                    SELECT d FROM jsonb_array_elements_text(v.doc_ids) WITH ORDINALITY AS t(d, i)
+                    ORDER BY i
+                ),
+                v.active, v.metadata
+            FROM unnest(
+                $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+                $6::real[], $7::jsonb[], $8::boolean[], $9::jsonb[]
+            ) AS v(
+                source, target, relation, support_key, origin_kind,
+                confidence, doc_ids, active, metadata
+            )
+            ON CONFLICT (source, target, relation, support_key) DO UPDATE
+                SET origin_kind = EXCLUDED.origin_kind,
+                    confidence = EXCLUDED.confidence,
+                    source_doc_ids = EXCLUDED.source_doc_ids,
+                    active = EXCLUDED.active,
+                    metadata = EXCLUDED.metadata,
+                    updated_at = NOW()
+            """,
+            [r["source"] for r in rows],
+            [r["target"] for r in rows],
+            [r["relation"] for r in rows],
+            [r["support_key"] for r in rows],
+            [r["origin_kind"] for r in rows],
+            [float(r["confidence"]) for r in rows],
+            [json.dumps(r["source_doc_ids"] or []) for r in rows],
+            [r["active"] for r in rows],
+            [json.dumps(r["metadata"] or {}) for r in rows],
+        )
+
+    async def deactivate_edge_supports_batch(
+        self,
+        items: list[tuple[str, str, str, str]],
+    ) -> int:
+        """Bulk ``deactivate_edge_support``; returns how many active rows were deactivated."""
+        if not items:
+            return 0
+        unique = sorted(set(items))
+        count = await self._db.fetchval(
+            """
+            WITH updated AS (
+                UPDATE causal_edge_supports ces
+                SET active = FALSE,
+                    updated_at = NOW()
+                FROM unnest($1::text[], $2::text[], $3::text[], $4::text[])
+                     AS v(source, target, relation, support_key)
+                WHERE ces.source = v.source
+                  AND ces.target = v.target
+                  AND ces.relation = v.relation
+                  AND ces.support_key = v.support_key
+                  AND ces.active = TRUE
+                RETURNING 1
+            )
+            SELECT COUNT(*)::int FROM updated
+            """,
+            [i[0] for i in unique],
+            [i[1] for i in unique],
+            [i[2] for i in unique],
+            [i[3] for i in unique],
+        )
+        return int(count or 0)
+
+    async def refresh_edges_batch(self, triples: list[tuple[str, str, str]]) -> None:
+        """Set-based ``refresh_edge`` for many triples, byte-for-byte the same rows.
+
+        Lineage ids sort with ``COLLATE "C"``, Python's codepoint order rather than
+        the database locale's. Each support's confidence enters the metadata JSON
+        as the text ``json.dumps`` gives the widened float4: shortest float8 digits
+        (which needs ``extra_float_digits > 0``, so callers pin it in their
+        transaction) and ``1.0`` rather than ``1`` for whole values.
+        """
+        if not triples:
+            return
+        unique = sorted(set(triples))
+        await self._db.execute(
+            """
+            WITH affected(source, target, relation) AS (
+                SELECT * FROM unnest($1::text[], $2::text[], $3::text[])
+            ),
+            active_supports AS MATERIALIZED (
+                SELECT ces.*
+                FROM causal_edge_supports ces
+                JOIN affected a
+                  ON a.source = ces.source AND a.target = ces.target AND a.relation = ces.relation
+                WHERE ces.active = TRUE
+            ),
+            agg AS (
+                SELECT
+                    source, target, relation,
+                    MAX(confidence) AS confidence,
+                    jsonb_build_object(
+                        'support_count', COUNT(*),
+                        'support_keys', to_jsonb(array_agg(support_key ORDER BY support_key)),
+                        'origin_kinds', to_jsonb(
+                            array_agg(
+                                DISTINCT origin_kind COLLATE "C" ORDER BY origin_kind COLLATE "C"
+                            )
+                        ),
+                        'supports', jsonb_agg(
+                            jsonb_build_object(
+                                'support_key', support_key,
+                                'origin_kind', origin_kind,
+                                'active', active,
+                                'confidence', CASE
+                                    WHEN confidence = trunc(confidence)
+                                    THEN to_jsonb(confidence::numeric(2, 1))
+                                    ELSE to_jsonb(confidence::float8)
+                                END,
+                                'source_doc_ids', to_jsonb(source_doc_ids),
+                                'metadata', metadata
+                            )
+                            ORDER BY support_key
+                        )
+                    ) AS metadata
+                FROM active_supports
+                GROUP BY source, target, relation
+            ),
+            docs AS (
+                SELECT
+                    s.source, s.target, s.relation,
+                    array_agg(DISTINCT d COLLATE "C" ORDER BY d COLLATE "C") AS source_doc_ids
+                FROM active_supports s, unnest(s.source_doc_ids) AS d
+                WHERE d <> ''
+                GROUP BY s.source, s.target, s.relation
+            ),
+            upserted AS (
+                INSERT INTO causal_edges (
+                    source, target, relation, confidence, source_doc_ids, metadata
+                )
+                SELECT g.source, g.target, g.relation, g.confidence,
+                       COALESCE(d.source_doc_ids, '{}'), g.metadata
+                FROM agg g
+                LEFT JOIN docs d
+                  ON d.source = g.source AND d.target = g.target AND d.relation = g.relation
+                ON CONFLICT (source, target, relation) DO UPDATE
+                    SET confidence = EXCLUDED.confidence,
+                        source_doc_ids = EXCLUDED.source_doc_ids,
+                        metadata = EXCLUDED.metadata
+            )
+            DELETE FROM causal_edges ce
+            USING affected a
+            WHERE ce.source = a.source AND ce.target = a.target AND ce.relation = a.relation
+              AND NOT EXISTS (
+                  SELECT 1 FROM agg g
+                  WHERE g.source = a.source AND g.target = a.target AND g.relation = a.relation
+              )
+            """,
+            [t[0] for t in unique],
+            [t[1] for t in unique],
+            [t[2] for t in unique],
+        )
+
     async def get_edge(self, source: str, target: str, relation: str) -> CausalEdge | None:
         """Get a specific edge, or None if not found."""
         row = await self._db.fetchrow(

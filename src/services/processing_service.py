@@ -409,28 +409,15 @@ class ProcessingService:
         logger.info("Processing service cleaned up")
 
     async def _process_loop(self) -> None:
-        """Main processing loop."""
-        batch: list[tuple[str, NormalizedDocument]] = []
-        batch_start = time.monotonic()
-
-        async for msg in self._queue.consume(
-            count=self._batch_size,
+        """Main processing loop: full batches, or partial ones after 5s."""
+        async for msgs in self._queue.consume_batches(
+            batch_size=self._batch_size,
+            batch_timeout=5.0,
             block_ms=5000,
         ):
+            await self._process_batch([(msg.message_id, msg.document) for msg in msgs])
             if not self._running:
                 break
-
-            batch.append((msg.message_id, msg.document))
-
-            # Process batch when full or timeout
-            if len(batch) >= self._batch_size or (time.monotonic() - batch_start) > 5.0:
-                await self._process_batch(batch)
-                batch = []
-                batch_start = time.monotonic()
-
-        # Process remaining documents
-        if batch:
-            await self._process_batch(batch)
 
     async def _process_batch(
         self,
@@ -451,6 +438,7 @@ class ProcessingService:
         filtered = 0
         duplicates = 0
         errors = 0
+        ack_ids: list[str] = []
 
         for msg_id, doc in batch:
             try:
@@ -485,7 +473,7 @@ class ProcessingService:
                     self._metrics.spam_filtered.labels(
                         platform=doc.platform,
                     ).inc()
-                    await self._queue.ack(msg_id)
+                    ack_ids.append(msg_id)
                     continue
 
                 # Stage 2/3: Shared deduplication + transactional storage
@@ -519,7 +507,7 @@ class ProcessingService:
                     self._metrics.duplicates_detected.labels(
                         platform=doc.platform,
                     ).inc()
-                    await self._queue.ack(msg_id)
+                    ack_ids.append(msg_id)
                     continue
 
                 # Stage 4: Queue for embedding generation
@@ -554,12 +542,10 @@ class ProcessingService:
                 self._metrics.documents_stored.labels(
                     platform=doc.platform,
                 ).inc()
-
-                # Acknowledge successful processing
-                await self._queue.ack(msg_id)
+                ack_ids.append(msg_id)
 
             except Exception as e:
-                # Catch any unexpected errors (e.g., from queue.ack/nack themselves)
+                # Catch any unexpected errors (e.g., from queue.nack itself)
                 errors += 1
                 logger.error(
                     "Unexpected error processing document",
@@ -571,6 +557,15 @@ class ProcessingService:
                     type(e).__name__,
                     is_adapter=False,
                 )
+
+        # Acknowledge every finished message with one XACK. Unacked messages
+        # stay pending and are redelivered (then caught as duplicates).
+        try:
+            await self._queue.ack_batch(ack_ids)
+        except Exception as e:
+            errors += 1
+            logger.error("Failed to acknowledge batch", count=len(ack_ids), error=str(e))
+            self._metrics.record_error("unknown", type(e).__name__, is_adapter=False)
 
         # Update metrics
         elapsed = time.monotonic() - start_time

@@ -285,8 +285,9 @@ class BaseRedisQueue(ABC, Generic[T]):
         """
         Consume messages from the queue.
 
-        Uses XAUTOCLAIM to first reclaim idle pending messages, then reads
-        new messages with XREADGROUP. This ensures:
+        Uses XAUTOCLAIM to reclaim idle pending messages (on start, after a
+        reconnect, and then every ``reclaim_interval_seconds``), and reads new
+        messages with XREADGROUP. This ensures:
         1. Messages orphaned by crashed workers are recovered
         2. Messages exceeding max delivery attempts go to DLQ
         3. New messages are processed after pending recovery
@@ -305,12 +306,17 @@ class BaseRedisQueue(ABC, Generic[T]):
             base_delay=self._queue_config.backoff_base_delay,
             max_delay=self._queue_config.backoff_max_delay,
         )
+        last_reclaim: float | None = None
 
         while True:
             try:
-                # Step 1: Reclaim idle pending messages FIRST (fairness + recovery)
-                async for job in self._reclaim_pending(count):
-                    yield job
+                # Step 1: Reclaim idle pending messages FIRST (fairness + recovery).
+                # Messages only become reclaimable after idle_timeout_ms, so
+                # running XAUTOCLAIM before every read just costs a round trip.
+                if self._reclaim_due(last_reclaim):
+                    last_reclaim = time.monotonic()
+                    async for job in self._reclaim_pending(count):
+                        yield job
 
                 # Step 2: Read new messages (existing behavior)
                 messages = await self.redis.xreadgroup(
@@ -367,10 +373,132 @@ class BaseRedisQueue(ABC, Generic[T]):
                 logger.warning(f"Redis connection lost, reconnecting in {delay:.1f}s: {e}")
                 await asyncio.sleep(delay)
                 await self._reconnect()
+                last_reclaim = None
             except Exception as e:
                 delay = backoff.next_delay()
                 logger.error(f"Error consuming messages, retrying in {delay:.1f}s: {e}")
                 await asyncio.sleep(delay)
+
+    async def consume_batches(
+        self,
+        batch_size: int = 32,
+        batch_timeout: float = 5.0,
+        block_ms: int = 5000,
+    ) -> AsyncIterator[list[T]]:
+        """
+        Consume messages as batches of up to ``batch_size`` jobs.
+
+        A partial batch is yielded ``batch_timeout`` seconds after its first
+        job arrived even if the stream goes quiet: XREADGROUP only blocks for
+        the time left on that deadline. (A worker that buffers jobs from
+        ``consume()`` can only flush when another message arrives.)
+
+        Reclaim, DLQ and reconnect behave as in ``consume()``. Every yielded
+        job is pending in Redis until the caller acks it, so jobs buffered
+        across a dropped connection are still delivered at least once.
+
+        Args:
+            batch_size: Maximum jobs per batch
+            batch_timeout: Seconds a partial batch may wait before it is yielded
+            block_ms: How long to block for new messages while no batch is open
+
+        Yields:
+            Non-empty lists of job objects of type T
+        """
+        if self._consumer_name is None:
+            raise RuntimeError("Not connected. Call connect() first.")
+
+        backoff = ExponentialBackoff(
+            base_delay=self._queue_config.backoff_base_delay,
+            max_delay=self._queue_config.backoff_max_delay,
+        )
+        last_reclaim: float | None = None
+        batch: list[T] = []
+        deadline = 0.0
+        # ponytail: a batch runs under its last job's trace context, as the old
+        # consume()-and-buffer loops did; span links if every parent must show.
+        trace_ctx = None
+
+        while True:
+            try:
+                if batch and (len(batch) >= batch_size or time.monotonic() >= deadline):
+                    ready, batch = batch, []
+                    token = None
+                    if trace_ctx is not None:
+                        from opentelemetry import context as otel_context
+
+                        token = otel_context.attach(trace_ctx)
+                    trace_ctx = None
+                    try:
+                        yield ready
+                    finally:
+                        if token is not None:
+                            otel_context.detach(token)
+
+                if self._reclaim_due(last_reclaim):
+                    last_reclaim = time.monotonic()
+                    async for job in self._reclaim_pending(batch_size - len(batch)):
+                        if any(j.message_id == job.message_id for j in batch):  # type: ignore[attr-defined]
+                            continue  # still in this batch: idle past the timeout mid-reconnect
+                        if not batch:
+                            deadline = time.monotonic() + batch_timeout
+                        batch.append(job)
+                        if is_tracing_enabled():  # _reclaim_pending attached its context
+                            from opentelemetry import context as otel_context
+
+                            trace_ctx = otel_context.get_current()
+                    if len(batch) >= batch_size:
+                        continue
+
+                # As in consume(): the reply is read under socket_timeout, so a
+                # BLOCK that long would turn an idle poll into redis.TimeoutError.
+                block = min(block_ms, int(self._socket_timeout * 500))
+                if batch:
+                    block = min(block, max(1, int((deadline - time.monotonic()) * 1000)))
+                messages = await self.redis.xreadgroup(
+                    groupname=self.stream_config.consumer_group,
+                    consumername=self._consumer_name,
+                    streams={self.stream_config.stream_name: ">"},
+                    count=batch_size - len(batch),
+                    block=block,
+                )
+                backoff.reset()
+
+                for _stream_name, msg_list in messages or []:
+                    for msg_id, fields in msg_list:
+                        try:
+                            job = self._parse_job(msg_id, fields)
+                        except Exception as e:
+                            logger.error(f"Failed to parse message {msg_id}: {e}")
+                            await self._move_to_dlq(msg_id, fields, str(e))
+                            await self.ack(msg_id)
+                            continue
+                        self._set_job_retry_count(job, 0)
+                        if not batch:
+                            deadline = time.monotonic() + batch_timeout
+                        batch.append(job)
+                        if is_tracing_enabled():
+                            trace_ctx = extract_trace_context(fields)
+
+            except asyncio.CancelledError:
+                logger.info("Consumer cancelled, stopping gracefully")
+                break
+            except redis.ConnectionError as e:
+                delay = backoff.next_delay()
+                logger.warning(f"Redis connection lost, reconnecting in {delay:.1f}s: {e}")
+                await asyncio.sleep(delay)
+                await self._reconnect()
+                last_reclaim = None
+            except Exception as e:
+                delay = backoff.next_delay()
+                logger.error(f"Error consuming messages, retrying in {delay:.1f}s: {e}")
+                await asyncio.sleep(delay)
+
+    def _reclaim_due(self, last_reclaim: float | None) -> bool:
+        """True on the first pass, after a reconnect, and every reclaim interval."""
+        if last_reclaim is None:
+            return True
+        return time.monotonic() - last_reclaim >= self._queue_config.reclaim_interval_seconds
 
     async def _reclaim_pending(self, count: int) -> AsyncIterator[T]:
         """
@@ -523,6 +651,24 @@ class BaseRedisQueue(ABC, Generic[T]):
             message_id,
         )
         logger.debug(f"Acknowledged message {message_id}")
+
+    async def ack_batch(self, message_ids: list[str]) -> None:
+        """Acknowledge several messages with one variadic XACK.
+
+        If the connection dropped, reconnect and send the same XACK once more
+        (acking is idempotent), so a lost connection doesn't turn the whole
+        batch into redeliveries. A second failure raises; the messages stay
+        pending and are reclaimed, as before.
+        """
+        if not message_ids:
+            return
+        args = (self.stream_config.stream_name, self.stream_config.consumer_group, *message_ids)
+        try:
+            await self.redis.xack(*args)
+        except redis.ConnectionError as e:
+            logger.warning(f"XACK of {len(message_ids)} messages lost its connection: {e}")
+            await self._reconnect()
+            await self.redis.xack(*args)
 
     async def nack(
         self,

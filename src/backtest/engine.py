@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -249,22 +251,23 @@ class BacktestEngine:
             trading_days = self._trading_days(start_date, end_date)
             daily_results: list[DailyBacktestResult] = []
 
-            for i, day in enumerate(trading_days):
-                if i > 0 and i % 50 == 0:
-                    logger.info(
-                        "Backtest progress: day %d/%d (%s)",
-                        i,
-                        len(trading_days),
-                        day,
-                    )
+            async with self._replay_windows(trading_days):
+                for i, day in enumerate(trading_days):
+                    if i > 0 and i % 50 == 0:
+                        logger.info(
+                            "Backtest progress: day %d/%d (%s)",
+                            i,
+                            len(trading_days),
+                            day,
+                        )
 
-                result = await self._process_day(
-                    day,
-                    strategy,
-                    top_n,
-                    horizon,
-                )
-                daily_results.append(result)
+                    result = await self._process_day(
+                        day,
+                        strategy,
+                        top_n,
+                        horizon,
+                    )
+                    daily_results.append(result)
 
             # Step 3: Compute metrics
             metrics = BacktestMetrics.compute(
@@ -317,6 +320,28 @@ class BacktestEngine:
             except Exception:
                 logger.exception("Failed to mark backtest run as failed")
             raise
+
+    @asynccontextmanager
+    async def _replay_windows(self, trading_days: list[date]) -> AsyncIterator[None]:
+        """Bulk-load the theme metrics and cached prices the replay will read.
+
+        Each window answers the same per-day queries ``_process_day`` already
+        makes, from one read instead of one per theme or ticker, and falls back
+        to the database for anything outside it, so results do not change.
+        """
+        if not trading_days:
+            yield
+            return
+        first, last = trading_days[0], trading_days[-1]
+        horizons = self._config.default_forward_horizons
+        max_horizon = max(horizons) if horizons else 20
+        async with (
+            self._pit.metrics_window(
+                first - timedelta(days=self._config.backtest_lookback_days), last
+            ),
+            self._price_feed.cache_window(first, last + timedelta(days=max_horizon * 2)),
+        ):
+            yield
 
     async def _process_day(
         self,

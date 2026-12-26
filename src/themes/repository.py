@@ -390,6 +390,89 @@ class ThemeRepository:
 
     # ── Vector Search ─────────────────────────────────────────
 
+    async def nearest_centroids(
+        self, embeddings: list[np.ndarray], k: int
+    ) -> tuple[list[str], np.ndarray]:
+        """The union of each embedding's ``k`` nearest live themes, with centroids.
+
+        One statement: a pgvector HNSW index search per embedding, so the
+        work and the result are bounded by ``len(embeddings) * k`` rows
+        however many themes exist.
+
+        Returns:
+            Theme ids and their centroids as one float32 matrix (row-aligned).
+        """
+        if not embeddings:
+            return [], np.empty((0, 0), dtype=np.float32)
+        async with self._db.transaction() as conn:
+            # The planner prices a per-row HNSW scan above a seq scan + sort,
+            # which costs O(themes) per embedding (2.7s vs 0.13s for 64
+            # embeddings over 10k themes). SET LOCAL ends with this statement.
+            await conn.execute("SET LOCAL enable_seqscan = off")
+            rows = await conn.fetch(
+                """
+                WITH e AS MATERIALIZED (
+                    SELECT v::vector AS embedding FROM unnest($1::text[]) AS v
+                )
+                SELECT DISTINCT n.theme_id, n.centroid::text AS centroid
+                FROM e
+                CROSS JOIN LATERAL (
+                    SELECT theme_id, centroid
+                    FROM themes
+                    WHERE deleted_at IS NULL
+                    ORDER BY centroid <=> e.embedding
+                    LIMIT $2
+                ) AS n
+                ORDER BY n.theme_id
+                """,
+                [_centroid_to_pgvector(embedding) for embedding in embeddings],
+                k,
+            )
+        if not rows:
+            return [], np.empty((0, 0), dtype=np.float32)
+        # One C-level parse of every "[x,y,...]" literal (not a float object per value).
+        flat = np.fromstring(
+            ",".join(row["centroid"][1:-1] for row in rows), dtype=np.float32, sep=","
+        )
+        return [row["theme_id"] for row in rows], flat.reshape(len(rows), -1)
+
+    async def apply_assignments(
+        self, updates: list[tuple[str, float, np.ndarray, int]], *, conn: Any = None
+    ) -> None:
+        """Fold EMA updates into each theme's *current* centroid, in one statement.
+
+        ``k`` sequential EMA steps from centroid ``c`` give ``decay * c + delta``
+        with ``decay = (1 - lr) ** k``. Applying that to the row's value at
+        write time (not to a value read earlier) means concurrent workers'
+        updates compose instead of overwriting each other, like the atomic
+        ``document_count`` increment.
+
+        Args:
+            updates: (theme_id, decay, delta, documents_added) per theme.
+            conn: Run inside this transaction's connection.
+        """
+        if not updates:
+            return
+        # Lock rows in theme_id order so concurrent workers cannot deadlock.
+        updates = sorted(updates, key=lambda u: u[0])
+        sql = """
+            UPDATE themes AS t
+            SET centroid = t.centroid * v.decay::vector + v.delta::vector,
+                document_count = t.document_count + v.added
+            FROM unnest($1::text[], $2::text[], $3::text[], $4::int[])
+                AS v(theme_id, decay, delta, added)
+            WHERE t.theme_id = v.theme_id
+        """
+        await (conn or self._db).execute(
+            sql,
+            [theme_id for theme_id, _, _, _ in updates],
+            [_centroid_to_pgvector(np.full(len(delta), decay)) for _, decay, delta, _ in updates],
+            [_centroid_to_pgvector(delta) for _, _, delta, _ in updates],
+            [added for _, _, _, added in updates],
+        )
+        for theme_id, _, _, _ in updates:
+            self._centroid_cache.invalidate(theme_id)
+
     async def find_similar(
         self,
         centroid: np.ndarray,
@@ -638,6 +721,18 @@ class ThemeRepository:
         rows = await self._db.fetch(sql, theme_ids, start, end)
         return {row["theme_id"]: _row_to_metrics(row) for row in rows}
 
+    async def get_all_metrics_range(self, start: date, end: date) -> list[ThemeMetrics]:
+        """``get_metrics_range`` for every theme in one query, ordered by theme then date."""
+        sql = """
+            SELECT *
+            FROM theme_metrics
+            WHERE date >= $1
+              AND date <= $2
+            ORDER BY theme_id, date ASC
+        """
+        rows = await self._db.fetch(sql, start, end)
+        return [_row_to_metrics(row) for row in rows]
+
 
 # ── Helpers (module-level for testability) ──────────────────
 
@@ -675,7 +770,7 @@ def _centroid_to_pgvector(centroid: np.ndarray) -> str:
     Returns:
         String like "[0.1,0.2,...]".
     """
-    return f"[{','.join(str(float(x)) for x in centroid)}]"
+    return f"[{','.join(map(str, np.asarray(centroid, dtype=np.float64).tolist()))}]"
 
 
 def _row_to_theme(row: Any) -> Theme:
