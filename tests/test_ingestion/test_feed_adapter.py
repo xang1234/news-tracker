@@ -726,7 +726,13 @@ async def test_yielded_entries_and_content_are_released_before_the_cycle_ends() 
     del raw
 
     assert (await anext(raw_entries))["feed"].slug == "second"
-    gc.collect()
+    # The cycle is still open. Poll briefly: the worker thread that parsed the feed
+    # can hold its result in its frame for a moment after handing it over.
+    for _ in range(100):
+        gc.collect()
+        if content() is None and entry() is None:
+            break
+        await asyncio.sleep(0.02)
     assert content() is None
     assert entry() is None
     await raw_entries.aclose()
