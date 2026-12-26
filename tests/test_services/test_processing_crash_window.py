@@ -45,3 +45,34 @@ async def test_cancel_mid_batch_keeps_stages_4_to_6_of_stored_docs() -> None:
     svc._embedding_queue.publish.assert_awaited_once_with("news_0")
     svc._sentiment_queue.publish.assert_awaited_once_with("news_0")
     assert svc._extract_and_persist_claims.await_args.args[0].id == "news_0"
+
+
+@pytest.mark.asyncio
+async def test_redis_error_in_dedup_leaves_the_message_pending() -> None:
+    """A Redis timeout must not dead-letter the doc: XAUTOCLAIM redelivers it."""
+    import redis.asyncio as aioredis
+
+    svc = ProcessingService.__new__(ProcessingService)
+    svc._preprocessor = SimpleNamespace(process=lambda doc: doc)
+    svc._queue = AsyncMock()
+    svc._metrics = MagicMock()
+    svc._repository = object()
+    svc._embedding_queue = None
+    svc._sentiment_queue = None
+    svc._claim_extraction_enabled = False
+
+    async def store_if_unique(doc, *, repository):
+        if doc.id == "news_0":
+            raise aioredis.TimeoutError("Timeout reading from socket")
+        raise RuntimeError("bad document")
+
+    svc._deduplicator = SimpleNamespace(store_if_unique=store_if_unique, stats={"index_size": 0})
+    batch = [
+        (f"m{i}", SimpleNamespace(id=f"news_{i}", platform="news", should_filter=False))
+        for i in range(2)
+    ]
+
+    await svc._process_batch(batch)
+
+    svc._queue.nack.assert_awaited_once_with("m1", "bad document")  # non-Redis errors still DLQ
+    assert "m0" not in svc._queue.ack_batch.await_args.args[0]

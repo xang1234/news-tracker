@@ -373,3 +373,37 @@ async def test_silent_redis_fails_fast_instead_of_hanging() -> None:
     finally:
         await dedup.close()
         server.close()
+
+
+async def test_redelivery_finishes_a_doc_that_committed_but_was_never_indexed(
+    duplicate_documents,
+) -> None:
+    """Redis timed out after the DB commit: the redelivered doc is stored, not a duplicate."""
+    import redis.asyncio as aioredis
+
+    redis_client = FakeRedis()
+    repository = FakeRepository()
+    dedup = SharedDeduplicator(FakeDatabase(), redis_client=redis_client, threshold=0.5)
+    doc = duplicate_documents[0]
+    index = dedup._index_signature
+
+    async def index_times_out(document_id: str, signature: list[int]) -> None:
+        raise aioredis.TimeoutError("Timeout reading from socket")
+
+    dedup._index_signature = index_times_out
+    with pytest.raises(aioredis.TimeoutError):
+        await dedup.store_if_unique(doc, repository=repository)
+    assert doc.id in repository.documents  # committed, but in no LSH bucket
+    dedup._index_signature = index
+
+    result = await dedup.store_if_unique(doc, repository=repository)
+
+    assert result.is_duplicate is False
+    assert result.stored is True
+    buckets = dedup._bucket_keys(dedup.create_signature(doc.content))
+    assert all(doc.id in redis_client.sets[key] for key in buckets)
+    # A different document with the same content is still an exact duplicate.
+    copy = await dedup.store_if_unique(
+        doc.model_copy(update={"id": "news_1_copy"}), repository=repository
+    )
+    assert copy.is_duplicate is True

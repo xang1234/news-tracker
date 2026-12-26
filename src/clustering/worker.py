@@ -115,8 +115,6 @@ class ClusteringWorker:
             str(settings.redis_url),
             encoding="utf-8",
             decode_responses=True,
-            socket_connect_timeout=settings.redis_socket_connect_timeout,
-            socket_timeout=settings.redis_socket_timeout,
         )
 
         # Create repositories

@@ -488,7 +488,10 @@ class SharedDeduplicator:
                     exact_fingerprint,
                     conn=conn,
                 )
-                if exact_match is not None:
+                # A match on this doc's own id is not a duplicate: an earlier
+                # delivery committed it, then failed before indexing it (e.g. a
+                # Redis timeout) and was left pending. Finish that delivery.
+                if exact_match is not None and str(exact_match["document_id"]) != doc.id:
                     self._duplicates_found += 1
                     return SharedDuplicateResult(
                         is_duplicate=True,
@@ -497,29 +500,30 @@ class SharedDeduplicator:
                         similar_doc_ids=[str(exact_match["document_id"])],
                     )
 
-                candidate_rows = await repository.fetch_dedup_signatures(
-                    sorted(candidate_ids),
-                    conn=conn,
-                )
-                near_match = self._find_nearest_match(signature, candidate_rows)
-                if near_match is not None:
-                    self._duplicates_found += 1
-                    return SharedDuplicateResult(
-                        is_duplicate=True,
-                        canonical_document_id=near_match["canonical_document_id"],
-                        duplicate_type="near",
-                        similar_doc_ids=[near_match["document_id"]],
-                        similarity_score=near_match["similarity_score"],
+                if exact_match is None:
+                    candidate_rows = await repository.fetch_dedup_signatures(
+                        sorted(candidate_ids),
+                        conn=conn,
                     )
+                    near_match = self._find_nearest_match(signature, candidate_rows)
+                    if near_match is not None:
+                        self._duplicates_found += 1
+                        return SharedDuplicateResult(
+                            is_duplicate=True,
+                            canonical_document_id=near_match["canonical_document_id"],
+                            duplicate_type="near",
+                            similar_doc_ids=[near_match["document_id"]],
+                            similarity_score=near_match["similarity_score"],
+                        )
 
-                await repository.insert(doc, conn=conn)
-                await repository.upsert_dedup_signature(
-                    document_id=doc.id,
-                    canonical_document_id=doc.id,
-                    exact_fingerprint=exact_fingerprint,
-                    minhash_signature=self.serialize_signature(signature),
-                    conn=conn,
-                )
+                    await repository.insert(doc, conn=conn)
+                    await repository.upsert_dedup_signature(
+                        document_id=doc.id,
+                        canonical_document_id=doc.id,
+                        exact_fingerprint=exact_fingerprint,
+                        minhash_signature=self.serialize_signature(signature),
+                        conn=conn,
+                    )
             await self._index_signature(doc.id, signature)
             self._indexed_documents += 1
             return SharedDuplicateResult(is_duplicate=False, stored=True)
