@@ -22,7 +22,6 @@ the same document is idempotent.
 
 from __future__ import annotations
 
-import bisect
 import logging
 import re
 from typing import Any
@@ -77,22 +76,6 @@ _VERB_TO_PREDICATE: list[tuple[re.Pattern[str], str]] = [
     (_COMPETE_VERBS, "competes_with"),
     (_PARTNER_VERBS, "depends_on"),
 ]
-
-# Single-pass combined verb regex (patterns are mutually disjoint) so each
-# co-occurrence window union is scanned once instead of four times.
-_COMBINED_COOCCURRENCE_VERBS = re.compile(
-    r"\b(?:"
-    r"(?P<supplies_to>suppl(?:y|ies|ied|ying)|provid(?:e|es|ed|ing)|manufactur(?:e|es|ed|ing)|fabricat(?:e|es|ed|ing)|produc(?:e|es|ed|ing))|"
-    r"(?P<customer_of>us(?:e|es|ed|ing)|adopt(?:s|ed|ing)?|purchas(?:e|es|ed|ing)|bu(?:y|ys|ying|ought)|order(?:s|ed|ing)?|sourc(?:e|es|ed|ing))|"
-    r"(?P<competes_with>compet(?:e|es|ed|ing)|rival(?:s|ed|ing)?|challeng(?:e|es|ed|ing)|undercut(?:s|ting)?|displac(?:e|es|ed|ing))|"
-    r"(?P<depends_on>partner(?:s|ed|ing)?|collaborat(?:e|es|ed|ing)|joint(?:ly)?|co-develop(?:s|ed|ing)?)"
-    r")\b",
-    re.IGNORECASE,
-)
-
-# Max length of any single co-occurrence verb (e.g. "manufacturing" = 13 chars)
-_MAX_VERB_LEN = 16
-_WORD_CHAR_RE = re.compile(r"\w")
 
 # The narrative lane's predicate vocabulary — the union of event-derived and
 # co-occurrence predicates above. Exposed as the single source of truth so the
@@ -222,9 +205,9 @@ def extract_claims_from_cooccurrence(
     Returns:
         List of ``EvidenceClaim`` objects (may be empty).
     """
-    # Collect company/ticker entities with their text positions and original order
-    company_entities: list[tuple[int, int, str, str]] = []
-    for orig_idx, ent in enumerate(entities):
+    # Collect company/ticker entities with their text positions
+    company_entities: list[tuple[str, int]] = []
+    for ent in entities:
         ent_type = (ent.get("type") or ent.get("entity_type") or "").upper()
         if ent_type not in ("COMPANY", "TICKER", "ORG"):
             continue
@@ -232,147 +215,90 @@ def extract_claims_from_cooccurrence(
         if not text:
             continue
         start = ent.get("start", 0) or 0
-        company_entities.append((start, orig_idx, text, text.lower()))
+        company_entities.append((text, start))
 
     n = len(company_entities)
     if n < 2:
         return []
 
-    # Sort by start position (stable on orig_idx) so inner loop breaks at > _COOCCURRENCE_WINDOW
-    company_entities.sort(key=lambda item: (item[0], item[1]))
+    # Entity pairs within the window, found from a position sort instead of
+    # testing all n^2 pairs, then visited in list order (i < j): the first
+    # pair to claim a (pair, predicate) decides the claim's text and span.
+    by_pos = sorted(range(n), key=lambda k: company_entities[k][1])
+    close_pairs: list[tuple[int, int]] = []
+    for a, i in enumerate(by_pos):
+        pos_i = company_entities[i][1]
+        for j in by_pos[a + 1 :]:
+            if company_entities[j][1] - pos_i > _COOCCURRENCE_WINDOW:
+                break
+            close_pairs.append((i, j) if i < j else (j, i))
+    close_pairs.sort()
 
-    clen = len(content)
-
-    # Build merged windows covering all entities that have at least one neighbor within 300 chars
-    merged_windows: list[tuple[int, int]] = []
-    for i in range(n - 1):
-        pos_a = company_entities[i][0]
-        if company_entities[i + 1][0] - pos_a > _COOCCURRENCE_WINDOW:
-            continue
-        w_start = max(0, pos_a)
-        w_end = min(pos_a + _COOCCURRENCE_WINDOW, clen)
-        if w_start >= w_end:
-            continue
-        if merged_windows and w_start <= merged_windows[-1][1]:
-            if w_end > merged_windows[-1][1]:
-                merged_windows[-1] = (merged_windows[-1][0], w_end)
-        else:
-            merged_windows.append((w_start, w_end))
-
-    if not merged_windows:
-        return []
-
-    # Pre-scan verbs once across the merged entity windows
-    verb_starts_by_pred: dict[str, list[int]] = {pred: [] for _, pred in _VERB_TO_PREDICATE}
-    verb_ends_by_pred: dict[str, list[int]] = {pred: [] for _, pred in _VERB_TO_PREDICATE}
-    for w_start, w_end in merged_windows:
-        for match in _COMBINED_COOCCURRENCE_VERBS.finditer(content, w_start, w_end):
-            pred = match.lastgroup
-            if pred is not None:
-                verb_starts_by_pred[pred].append(match.start())
-                verb_ends_by_pred[pred].append(match.end())
-
-    verb_index: list[tuple[re.Pattern[str], str, list[int], list[int]]] = [
-        (pattern, pred, verb_starts_by_pred[pred], verb_ends_by_pred[pred])
-        for pattern, pred in _VERB_TO_PREDICATE
-    ]
+    lowered = [text.lower() for text, _ in company_entities]
+    # window_start -> (window_end, window_text, predicates whose verbs it contains)
+    windows: dict[int, tuple[int, str, list[str]]] = {}
 
     claims: list[EvidenceClaim] = []
     seen_pairs: set[tuple[str, str, str]] = set()
 
-    for i in range(n - 1):
-        pos_a, orig_a, entity_a, low_a = company_entities[i]
-        if company_entities[i + 1][0] - pos_a > _COOCCURRENCE_WINDOW:
+    for i, j in close_pairs:
+        (entity_a, pos_a), (entity_b, pos_b) = company_entities[i], company_entities[j]
+        low_a, low_b = lowered[i], lowered[j]
+        if low_a == low_b:
             continue
 
-        # Since entities are sorted by start, min(pos_a, pos_b) == pos_a for every j > i,
-        # so the window [pos_a, window_end) and its matching predicates are identical for all j.
-        window_start = pos_a
-        window_end = min(pos_a + _COOCCURRENCE_WINDOW, clen)
+        # Extract text window covering both entities and surrounding context.
+        # Extends to the full co-occurrence window so verbs appearing just
+        # after the later entity are still captured.
+        window_start = min(pos_a, pos_b)
+        window = windows.get(window_start)
+        if window is None:
+            window_end = min(window_start + _COOCCURRENCE_WINDOW, len(content))
+            window_text = content[window_start:window_end]
+            # Scan for supply-chain verbs
+            predicates = [
+                pred for pattern, pred in _VERB_TO_PREDICATE if pattern.search(window_text)
+            ]
+            window = windows[window_start] = (window_end, window_text, predicates)
+        window_end, window_text, predicates = window
 
-        # Check mid-word boundary slices only when window_start or window_end splits a \w token
-        # (preserves 100% parity with baseline's content[window_start:window_end] slicing).
-        start_slice = (
-            content[window_start : min(window_start + _MAX_VERB_LEN, window_end)]
-            if window_start > 0
-            and window_start < clen
-            and _WORD_CHAR_RE.match(content[window_start - 1]) is not None
-            and _WORD_CHAR_RE.match(content[window_start]) is not None
-            else None
-        )
-        end_slice = (
-            content[max(window_start, window_end - _MAX_VERB_LEN) : window_end]
-            if 0 < window_end < clen
-            and _WORD_CHAR_RE.match(content[window_end - 1]) is not None
-            and _WORD_CHAR_RE.match(content[window_end]) is not None
-            else None
-        )
-
-        matched_predicates: list[str] = []
-        for pattern, predicate, v_starts, v_ends in verb_index:
-            has_verb = False
-            if v_starts:
-                idx = bisect.bisect_left(v_starts, window_start)
-                if idx < len(v_starts) and v_starts[idx] < window_end and v_ends[idx] <= window_end:
-                    has_verb = True
-            if not has_verb and start_slice is not None and pattern.search(start_slice) is not None:
-                has_verb = True
-            if not has_verb and end_slice is not None and pattern.search(end_slice) is not None:
-                has_verb = True
-            if has_verb:
-                matched_predicates.append(predicate)
-
-        if not matched_predicates:
-            continue
-
-        source_snippet = content[window_start : min(window_start + 200, window_end)]
-
-        for j in range(i + 1, n):
-            pos_b, orig_b, entity_b, low_b = company_entities[j]
-            if pos_b - pos_a > _COOCCURRENCE_WINDOW:
-                break
-            if low_a == low_b:
+        for predicate in predicates:
+            # Normalize order so (A,B) and (B,A) are treated as the same pair
+            pair_key = (min(low_a, low_b), max(low_a, low_b), predicate)
+            if pair_key in seen_pairs:
                 continue
+            seen_pairs.add(pair_key)
 
-            sub_text, obj_text = (entity_a, entity_b) if orig_a < orig_b else (entity_b, entity_a)
-            pair_lo, pair_hi = (low_a, low_b) if low_a < low_b else (low_b, low_a)
+            claim_key = make_claim_key(
+                LANE_NARRATIVE,
+                doc_id,
+                entity_a,
+                predicate,
+                entity_b,
+            )
+            claim_id = make_claim_id(claim_key)
 
-            for predicate in matched_predicates:
-                pair_key = (pair_lo, pair_hi, predicate)
-                if pair_key in seen_pairs:
-                    continue
-                seen_pairs.add(pair_key)
-
-                claim_key = make_claim_key(
-                    LANE_NARRATIVE,
-                    doc_id,
-                    sub_text,
-                    predicate,
-                    obj_text,
+            claims.append(
+                EvidenceClaim(
+                    claim_id=claim_id,
+                    claim_key=claim_key,
+                    lane=LANE_NARRATIVE,
+                    run_id=run_id,
+                    source_id=doc_id,
+                    source_type="document",
+                    source_span_start=window_start,
+                    source_span_end=window_end,
+                    source_text=window_text[:200],
+                    subject_text=entity_a,
+                    predicate=predicate,
+                    object_text=entity_b,
+                    confidence=0.45,
+                    extraction_method="rule",
+                    source_published_at=published_at,
+                    metadata={"detection": "cooccurrence"},
                 )
-                claim_id = make_claim_id(claim_key)
-
-                claims.append(
-                    EvidenceClaim(
-                        claim_id=claim_id,
-                        claim_key=claim_key,
-                        lane=LANE_NARRATIVE,
-                        run_id=run_id,
-                        source_id=doc_id,
-                        source_type="document",
-                        source_span_start=window_start,
-                        source_span_end=window_end,
-                        source_text=source_snippet,
-                        subject_text=sub_text,
-                        predicate=predicate,
-                        object_text=obj_text,
-                        confidence=0.45,
-                        extraction_method="rule",
-                        source_published_at=published_at,
-                        metadata={"detection": "cooccurrence"},
-                    )
-                )
-                break  # one predicate per entity pair
+            )
+            break  # one predicate per entity pair
 
     return claims
 

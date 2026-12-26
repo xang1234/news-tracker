@@ -1,20 +1,20 @@
 """
 Keyword Extraction Service using TextRank algorithm.
 
-Provides keyword extraction for financial news content using the pure-Rust
-``rapid_textrank.BaseTextRank`` engine by default (zero spaCy pipeline overhead
-and zero spaCy StringStore memory growth), with graceful compatibility if a
-custom spaCy pipeline is explicitly injected onto ``self._nlp``.
+Provides keyword extraction for financial news content using the rapid-textrank
+library with spaCy integration. Follows the established NER service pattern
+with lazy initialization and graceful error handling.
 
 Architecture:
-- Lazy initialization on first extract() call
-- Pure-Rust BaseTextRank fast path (no spaCy/JSON round-trip)
+- Lazy model loading (spaCy + rapid_textrank pipeline loaded on first extract())
+- spaCy pipeline component integration for efficient tokenization
 - Graceful degradation (returns empty list on errors)
 - Configurable via environment variables (KEYWORDS_*)
 """
 
 import contextlib
 import logging
+import threading
 from typing import Any
 
 from src.keywords.config import KeywordsConfig
@@ -22,14 +22,24 @@ from src.keywords.schemas import ExtractedKeyword
 
 logger = logging.getLogger(__name__)
 
+_SPACY_MISSING_HINT = (
+    "No spaCy model available. Download with: python -m spacy download en_core_web_sm"
+)
+
+
+def _memory_zone(nlp: Any) -> contextlib.AbstractContextManager:
+    """spaCy's memory_zone() (3.8+), or a no-op on older spaCy."""
+    zone = getattr(nlp, "memory_zone", None)
+    return zone() if callable(zone) else contextlib.nullcontext()
+
 
 class KeywordsService:
     """
     Keyword extraction service using TextRank algorithm.
 
     Extracts important keywords and phrases from text using the
-    rapid-textrank library, which implements the TextRank algorithm for
-    unsupervised keyword extraction.
+    rapid-textrank library as a spaCy pipeline component, which implements
+    the TextRank algorithm for unsupervised keyword extraction.
 
     Usage:
         >>> service = KeywordsService()
@@ -41,8 +51,9 @@ class KeywordsService:
         3. Nvidia (score: 0.095)
 
     Note:
-        The extractor is loaded lazily on first extract() call to avoid
-        startup overhead when keyword extraction is disabled.
+        The spaCy model and TextRank pipeline are loaded lazily on first
+        extract() call to avoid memory overhead when keywords extraction
+        is disabled.
     """
 
     def __init__(
@@ -57,74 +68,61 @@ class KeywordsService:
         """
         self.config = config or KeywordsConfig()
         self._nlp: Any = None
-        self._extractor: Any = None
         self._initialized = False
+        # spaCy memory zones swap vocab-global state, so only one thread may be
+        # inside one (or running the pipeline at all) at a time.
+        self._nlp_lock = threading.Lock()
 
     @property
     def is_initialized(self) -> bool:
-        """Check if the keyword extractor is loaded."""
+        """Check if the spaCy pipeline is loaded."""
         return self._initialized
 
     def _initialize(self) -> None:
         """
-        Initialize the pure-Rust rapid_textrank BaseTextRank extractor.
+        Load the spaCy model and add rapid_textrank pipeline component.
 
         This is called lazily on first extract() call.
         """
         if self._initialized:
             return
 
-        if self._nlp is not None:
-            self._initialized = True
-            return
-
         try:
-            from rapid_textrank import BaseTextRank
+            import rapid_textrank.spacy_component  # noqa: F401 - registers the pipeline factory
+            import spacy
         except ImportError as e:
             logger.error(
-                "rapid-textrank is required for keyword extraction. "
-                "Install with: pip install rapid-textrank"
+                "spacy and rapid-textrank[spacy] are required for keyword extraction. "
+                "Install with: pip install rapid-textrank[spacy]"
             )
             raise ImportError(
-                "rapid-textrank is required for keyword extraction. "
-                "Install with: pip install rapid-textrank"
+                "spacy and rapid-textrank[spacy] are required for keyword extraction. "
+                "Install with: pip install rapid-textrank[spacy]"
             ) from e
 
-        self._extractor = BaseTextRank(
-            top_n=self.config.top_n,
-            language=self.config.language,
-        )
-        self._initialized = True
-        logger.info("Keywords service initialized with rapid_textrank BaseTextRank")
-
-    def _phrases_to_keywords(self, phrases: Any) -> list[ExtractedKeyword]:
-        """Convert rapid_textrank Phrase objects into ExtractedKeyword items."""
-        keywords: list[ExtractedKeyword] = []
-        rank = 0
-        for phrase in phrases[: self.config.top_n]:
-            if phrase.score < self.config.min_score:
-                continue
-
-            rank += 1
-            lemma = getattr(phrase, "lemma", None) or phrase.text.lower()
-            count = getattr(phrase, "count", 1)
-
-            keywords.append(
-                ExtractedKeyword(
-                    text=str(phrase.text),
-                    score=float(phrase.score),
-                    rank=rank,
-                    lemma=str(lemma),
-                    count=int(count),
-                    metadata={"algorithm": "rapid_textrank"},
+        # Load spaCy model
+        try:
+            logger.info(f"Loading spaCy model: {self.config.spacy_model}")
+            self._nlp = spacy.load(self.config.spacy_model)
+        except OSError as e:
+            # Only attempt fallback if configured model isn't already en_core_web_sm
+            if self.config.spacy_model != "en_core_web_sm":
+                logger.warning(
+                    f"Model {self.config.spacy_model} not found, falling back to en_core_web_sm"
                 )
-            )
-        return keywords
+                try:
+                    self._nlp = spacy.load("en_core_web_sm")
+                except OSError as fallback_error:
+                    logger.error(_SPACY_MISSING_HINT)
+                    raise ImportError(_SPACY_MISSING_HINT) from fallback_error
+            else:
+                logger.error(_SPACY_MISSING_HINT)
+                raise ImportError(_SPACY_MISSING_HINT) from e
 
-    def _spacy_memory_zone(self):
-        """Return spaCy's memory_zone() context manager when available."""
-        memory_zone = getattr(self._nlp, "memory_zone", None)
-        return memory_zone() if callable(memory_zone) else contextlib.nullcontext()
+        # Add rapid_textrank to the pipeline
+        self._nlp.add_pipe("rapid_textrank")
+        self._initialized = True
+        logger.info("Keywords service initialized with spaCy pipeline")
 
     def extract_sync(self, text: str) -> list[ExtractedKeyword]:
         """
@@ -153,13 +151,37 @@ class KeywordsService:
             logger.debug(f"Text truncated to {self.config.max_text_length} chars")
 
         try:
-            if self._nlp is not None:
-                with self._spacy_memory_zone():
-                    doc = self._nlp(text)
-                    keywords = self._phrases_to_keywords(doc._.phrases)
-            else:
-                result = self._extractor.extract_keywords(text)
-                keywords = self._phrases_to_keywords(result.phrases)
+            # Process text through spaCy pipeline with rapid_textrank. The memory
+            # zone frees the strings this doc adds to the vocab, which otherwise
+            # grows without bound; phrases are plain Python objects, safe after it.
+            with self._nlp_lock, _memory_zone(self._nlp):
+                doc = self._nlp(text)
+
+                # Extract phrases from doc extension attribute
+                phrases = doc._.phrases[: self.config.top_n]
+
+            # Convert Phrase objects to ExtractedKeyword
+            keywords: list[ExtractedKeyword] = []
+            for rank, phrase in enumerate(phrases, start=1):
+                # Filter by minimum score
+                if phrase.score < self.config.min_score:
+                    continue
+
+                # Get lemma - may be available as attribute or text fallback
+                lemma = getattr(phrase, "lemma", None) or phrase.text.lower()
+                # Get count - may be available as attribute or default to 1
+                count = getattr(phrase, "count", 1)
+
+                keywords.append(
+                    ExtractedKeyword(
+                        text=phrase.text,
+                        score=phrase.score,
+                        rank=rank,
+                        lemma=lemma,
+                        count=count,
+                        metadata={"algorithm": "rapid_textrank"},
+                    )
+                )
 
             logger.debug(f"Extracted {len(keywords)} keywords from text")
             return keywords
@@ -173,7 +195,7 @@ class KeywordsService:
         Extract keywords from text (async wrapper).
 
         Note: TextRank processing is CPU-bound, so this is a simple
-        wrapper around extract_sync. For batch processing, use
+        wrapper around extract_sync. For true parallelism, use
         extract_batch with multiple texts.
 
         Args:
@@ -204,26 +226,9 @@ class KeywordsService:
             except ImportError:
                 return [[] for _ in texts]
 
-        if self._nlp is not None:
-            results: list[list[ExtractedKeyword]] = [[] for _ in texts]
-            non_empty: list[tuple[int, str]] = []
-            max_len = self.config.max_text_length
-            for idx, text in enumerate(texts):
-                if not text or (isinstance(text, str) and not text.strip()):
-                    continue
-                non_empty.append((idx, text[:max_len] if len(text) > max_len else text))
+        results: list[list[ExtractedKeyword]] = []
+        for text in texts:
+            keywords = self.extract_sync(text)
+            results.append(keywords)
 
-            if non_empty:
-                try:
-                    with self._spacy_memory_zone():
-                        for (idx, _), doc in zip(
-                            non_empty,
-                            self._nlp.pipe(t for _, t in non_empty),
-                            strict=True,
-                        ):
-                            results[idx] = self._phrases_to_keywords(doc._.phrases)
-                except Exception as e:
-                    logger.warning(f"Batch keyword extraction failed: {e}")
-            return results
-
-        return [self.extract_sync(text) for text in texts]
+        return results

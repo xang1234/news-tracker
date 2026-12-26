@@ -16,6 +16,7 @@ Architecture:
 import contextlib
 import logging
 import re
+import threading
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -33,6 +34,18 @@ if TYPE_CHECKING:
     from src.embedding.service import EmbeddingService
 
 logger = logging.getLogger(__name__)
+
+# Pipes whose output NER never reads: the EntityRuler patterns match only
+# LOWER/TEXT/LIKE_NUM, and NER's features (NORM/PREFIX/SUFFIX/SHAPE) are not
+# touched by these. The parser stays: NER refuses entities that cross the
+# sentence boundaries it sets.
+_UNUSED_PIPES = ["tagger", "attribute_ruler", "lemmatizer"]
+
+
+def _memory_zone(nlp: Any) -> contextlib.AbstractContextManager:
+    """spaCy's memory_zone() (3.8+), or a no-op on older spaCy."""
+    zone = getattr(nlp, "memory_zone", None)
+    return zone() if callable(zone) else contextlib.nullcontext()
 
 
 class NERService:
@@ -88,6 +101,10 @@ class NERService:
         self._coref_model: Any = None
         self._embedding_service = embedding_service
         self._initialized = False
+        # A memory zone frees the strings each doc adds to the vocab, which
+        # otherwise grows without bound. Zones swap vocab-global state, so only
+        # one thread may run the pipeline at a time.
+        self._nlp_lock = threading.Lock()
 
         # Build company name lookup (lowercase -> normalized name, ticker)
         self._company_lookup: dict[str, tuple[str, str]] = {}
@@ -105,16 +122,6 @@ class NERService:
         """Check if embedding service is available for semantic linking."""
         return self._embedding_service is not None
 
-    # Pipeline components unused by NERService (EntityRuler + statistical NER only
-    # need tok2vec/tokenizer; none of the JSONL patterns reference POS/LEMMA/DEP).
-    _DISABLED_SPACY_PIPES = ["tagger", "parser", "attribute_ruler", "lemmatizer"]
-    _CASHTAG_RE = re.compile(r"\$([A-Za-z]{1,5})\b")
-
-    def _memory_zone(self):
-        """Return spaCy's memory_zone() context manager when available."""
-        memory_zone = getattr(self._nlp, "memory_zone", None)
-        return memory_zone() if callable(memory_zone) else contextlib.nullcontext()
-
     def _initialize(self) -> None:
         """
         Load spaCy model and configure pipeline.
@@ -129,17 +136,17 @@ class NERService:
         except ImportError as e:
             raise ImportError("spaCy is required for NER. Install with: pip install spacy") from e
 
-        # Try to load the configured model with unused pipes disabled
+        # Try to load the configured model
         model_name = self.config.spacy_model
         try:
             logger.info(f"Loading spaCy model: {model_name}")
-            self._nlp = spacy.load(model_name, disable=self._DISABLED_SPACY_PIPES)
+            self._nlp = spacy.load(model_name, disable=_UNUSED_PIPES)
         except OSError:
             # Try fallback model
             fallback = self.config.fallback_model
             logger.warning(f"Model '{model_name}' not found, trying fallback: {fallback}")
             try:
-                self._nlp = spacy.load(fallback, disable=self._DISABLED_SPACY_PIPES)
+                self._nlp = spacy.load(fallback, disable=_UNUSED_PIPES)
             except OSError as e:
                 raise OSError(
                     f"Neither '{model_name}' nor '{fallback}' could be loaded. "
@@ -321,10 +328,11 @@ class NERService:
         if self._coref_model is not None and len(text) >= self.config.coref_min_length:
             working_text = self._resolve_text(text)
 
-        # Process with spaCy inside memory_zone() to prevent unbounded StringStore/Vocab growth.
-        # All returned FinancialEntity fields are copied to plain Python strings before exiting.
-        with self._memory_zone():
+        # Process with spaCy; entities are copied out before the zone frees the doc
+        with self._nlp_lock, _memory_zone(self._nlp):
             doc = self._nlp(working_text)
+
+            # Extract entities from spaCy NER + EntityRuler
             entities = self._extract_from_doc(doc, working_text)
 
         # Add cashtag entities (pattern-based)
@@ -390,32 +398,22 @@ class NERService:
                 for t in batch
             ]
 
-            # Resolve coreferences for long texts in a single batched predict() call
-            working_batch = list(batch)
-            if self._coref_model is not None:
-                long_indices = [
-                    idx for idx, t in enumerate(batch) if len(t) >= self.config.coref_min_length
-                ]
-                if long_indices:
-                    long_texts = [batch[idx] for idx in long_indices]
-                    try:
-                        preds = self._coref_model.predict(texts=long_texts)
-                        for idx, orig_text, pred in zip(
-                            long_indices, long_texts, preds, strict=True
-                        ):
-                            if pred:
-                                working_batch[idx] = self._apply_coref_clusters(orig_text, pred)
-                    except Exception as e:
-                        logger.warning(f"Batch coreference resolution failed: {e}")
+            # Resolve coreferences for long texts before NER
+            working_batch = []
+            for t in batch:
+                if self._coref_model is not None and len(t) >= self.config.coref_min_length:
+                    working_batch.append(self._resolve_text(t))
+                else:
+                    working_batch.append(t)
 
-            # Process batch with spaCy pipe inside memory_zone() to release StringStore entries
-            with self._memory_zone():
-                batch_doc_entities = [
+            # Process batch with spaCy pipe; entities are copied out before the zone ends
+            with self._nlp_lock, _memory_zone(self._nlp):
+                doc_entities = [
                     self._extract_from_doc(doc, text)
                     for doc, text in zip(self._nlp.pipe(working_batch), working_batch, strict=True)
                 ]
 
-            for entities, text in zip(batch_doc_entities, working_batch, strict=True):
+            for entities, text in zip(doc_entities, working_batch, strict=True):
                 entities.extend(self._extract_cashtags(text))
 
                 entities.extend(self._fuzzy_match_companies(text, entities))
@@ -641,48 +639,77 @@ class NERService:
     def _extract_cashtags(self, text: str) -> list[FinancialEntity]:
         """Extract $TICKER cashtags from text."""
         entities: list[FinancialEntity] = []
-        seen_tickers: set[str] = set()
 
-        for match in self._CASHTAG_RE.finditer(text):
-            ticker = match.group(1).upper()
-            if ticker in SEMICONDUCTOR_TICKERS and ticker not in seen_tickers:
-                seen_tickers.add(ticker)
-                entities.append(
-                    FinancialEntity(
-                        text=match.group(0),
-                        type="TICKER",
-                        normalized=ticker,
-                        start=match.start(),
-                        end=match.end(),
-                        confidence=1.0,
-                        metadata={"source": "cashtag"},
+        # Match $TICKER pattern (1-5 uppercase letters)
+        pattern = r"\$([A-Z]{1,5})\b"
+
+        for match in re.finditer(pattern, text.upper()):
+            ticker = match.group(1)
+            if ticker in SEMICONDUCTOR_TICKERS:
+                # Find the actual position in original text
+                # (case-insensitive search)
+                for m in re.finditer(rf"\$({ticker})\b", text, re.IGNORECASE):
+                    entities.append(
+                        FinancialEntity(
+                            text=m.group(0),
+                            type="TICKER",
+                            normalized=ticker,
+                            start=m.start(),
+                            end=m.end(),
+                            confidence=1.0,
+                            metadata={"source": "cashtag"},
+                        )
                     )
-                )
+                    break  # Only match first occurrence
 
         return entities
 
     def _fuzzy_match_companies(
         self, text: str, existing_entities: list[FinancialEntity]
     ) -> list[FinancialEntity]:
-        """Find company names via exact lookup and batched rapidfuzz.process.cdist."""
+        """Find company names via exact lookup, else fuzzy matching.
+
+        Scores every (company, word) pair in one rapidfuzz cdist call instead
+        of a Python loop per company, then emits entities in the same order,
+        duplicates included, as a company-by-company, word-by-word scan.
+        """
         entities: list[FinancialEntity] = []
         text_lower = text.lower()
+        threshold = self.config.fuzzy_threshold
 
-        # Precompute lookup sets once instead of O(E) scan per company
+        # Get spans already covered by entities
         covered_spans = {(e.start, e.end) for e in existing_entities}
-        existing_normalized = {e.normalized for e in existing_entities}
-        existing_tickers = {
-            e.metadata["ticker"] for e in existing_entities if "ticker" in e.metadata
-        }
+        found_normalized = {e.normalized for e in existing_entities}
+        found_tickers = {e.metadata.get("ticker") for e in existing_entities}
 
-        missing_companies: list[tuple[str, str, str]] = []
+        # Companies not found yet, with their exact-match position (-1 if none)
+        pending = [
+            (company_name, normalized, ticker, text_lower.find(company_name))
+            for company_name, (normalized, ticker) in self._company_lookup.items()
+            if normalized not in found_normalized and ticker not in found_tickers
+        ]
 
-        # Pass 1: exact substring lookup
-        for company_name, (normalized, ticker) in self._company_lookup.items():
-            if normalized in existing_normalized or ticker in existing_tickers:
-                continue
+        words = text_lower.split()
+        candidates = list(dict.fromkeys(w for w in words if len(w) >= 4))
+        fuzzy_names = [name for name, _, _, idx in pending if idx == -1]
+        scores = (
+            rf_process.cdist(
+                fuzzy_names,
+                candidates,
+                scorer=fuzz.ratio,
+                # cdist rejects cutoffs outside 0-100; the >= threshold test below decides
+                score_cutoff=min(max(threshold, 0), 100),
+                dtype=np.float64,
+            )
+            if fuzzy_names and candidates
+            else None
+        )
+        column = {word: col for col, word in enumerate(candidates)}
+        word_spans: dict[str, list[tuple[int, int]]] = {}
+        fuzzy_row = -1
 
-            idx = text_lower.find(company_name)
+        for company_name, normalized, ticker, idx in pending:
+            # Try exact match first
             if idx != -1:
                 end_idx = idx + len(company_name)
                 if (idx, end_idx) not in covered_spans:
@@ -699,56 +726,37 @@ class NERService:
                     )
                 continue
 
-            missing_companies.append((company_name, normalized, ticker))
-
-        # Pass 2: batched fuzzy match over unique >=4-char whitespace tokens
-        if not missing_companies:
-            return entities
-
-        unique_words = list(dict.fromkeys(word for word in text_lower.split() if len(word) >= 4))
-        if not unique_words:
-            return entities
-
-        threshold = self.config.fuzzy_threshold
-        company_names = [c for c, _, _ in missing_companies]
-        scores = rf_process.cdist(
-            company_names,
-            unique_words,
-            scorer=fuzz.ratio,
-            score_cutoff=threshold,
-            dtype=np.float64,
-        )
-
-        # Cache word -> first uncovered span lookup for matched words only
-        word_spans_cache: dict[str, list[tuple[int, int]]] = {}
-        row_max = scores.max(axis=1)
-        for row_idx in np.flatnonzero(row_max >= threshold):
-            _company_name, normalized, ticker = missing_companies[int(row_idx)]
-            row_scores = scores[int(row_idx)]
-            for col_idx in np.flatnonzero(row_scores >= threshold):
-                word = unique_words[int(col_idx)]
-                score = float(row_scores[int(col_idx)])
-                spans = word_spans_cache.get(word)
-                if spans is None:
-                    spans = [
-                        (m.start(), m.end())
-                        for m in re.finditer(rf"\b{re.escape(word)}\b", text_lower)
-                    ]
-                    word_spans_cache[word] = spans
-                for start, end in spans:
-                    if (start, end) not in covered_spans:
-                        entities.append(
-                            FinancialEntity(
-                                text=text[start:end],
-                                type="COMPANY",
-                                normalized=normalized,
-                                start=start,
-                                end=end,
-                                confidence=score / 100.0,
-                                metadata={"ticker": ticker, "source": "fuzzy"},
+            # Fuzzy match for variations
+            fuzzy_row += 1
+            if scores is None or scores[fuzzy_row].max() < threshold:
+                continue
+            row = scores[fuzzy_row]
+            for word in words:
+                if len(word) < 4:
+                    continue
+                score = float(row[column[word]])
+                if score >= threshold:
+                    # Find word position in original text
+                    spans = word_spans.get(word)
+                    if spans is None:
+                        spans = [
+                            m.span() for m in re.finditer(rf"\b{re.escape(word)}\b", text_lower)
+                        ]
+                        word_spans[word] = spans
+                    for start, end in spans:
+                        if (start, end) not in covered_spans:
+                            entities.append(
+                                FinancialEntity(
+                                    text=text[start:end],
+                                    type="COMPANY",
+                                    normalized=normalized,
+                                    start=start,
+                                    end=end,
+                                    confidence=score / 100.0,
+                                    metadata={"ticker": ticker, "source": "fuzzy"},
+                                )
                             )
-                        )
-                        break
+                            break
 
         return entities
 

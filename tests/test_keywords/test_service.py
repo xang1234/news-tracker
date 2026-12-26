@@ -274,17 +274,61 @@ class TestKeywordsService:
             assert "algorithm" in kw.metadata
             assert kw.metadata["algorithm"] == "rapid_textrank"
 
-    def test_default_path_uses_pure_rust_without_spacy(self):
-        """Default fast path uses Pure Rust BaseTextRank without loading spaCy."""
-        service = KeywordsService()
-        filing = (
-            "Nvidia announced HBM3E memory architecture for Blackwell data center GPUs. "
-            "TSMC expanded CoWoS advanced packaging capacity for AI accelerator wafers. "
-        ) * 400  # >50KB, truncated to max_text_length
-        keywords = service.extract_sync(filing)
 
-        assert service.is_initialized
-        assert service._nlp is None
-        assert len(keywords) > 0
-        assert len(keywords) <= service.config.top_n
-        assert [kw.rank for kw in keywords] == list(range(1, len(keywords) + 1))
+_KEYWORD_TEXTS = [
+    "Nvidia announced new GPU architecture with HBM3E memory support for data center chips.",
+    "TSMC expanded CoWoS advanced packaging capacity. Analysts expect AI accelerator demand.",
+    "Micron Technology raised guidance; DRAM and NAND pricing improved across the quarter.",
+    "Item 7. Management's Discussion and Analysis of Financial Condition and Results.",
+]
+
+
+class TestKeywordsMatchesMain:
+    """The memory zone and its lock leave main's keywords unchanged."""
+
+    def test_memory_zone_matches_zone_free_pipeline_and_does_not_leak(self, monkeypatch):
+        import contextlib
+
+        import src.keywords.service as keywords_module
+
+        texts = _KEYWORD_TEXTS * 2  # second pass runs after zones were freed
+        reference = KeywordsService()
+        with monkeypatch.context() as m:
+            m.setattr(keywords_module, "_memory_zone", lambda nlp: contextlib.nullcontext())
+            expected = [reference.extract_sync(t) for t in texts]
+
+        service = KeywordsService()
+        assert [service.extract_sync(t) for t in texts] == expected
+        before = len(service._nlp.vocab.strings)
+        for i in range(100):
+            service.extract_sync(f"Novel token_{i} widget_{i * 7} ships to customer_{i}.")
+        assert len(service._nlp.vocab.strings) == before
+
+    async def test_batch_isolates_a_failing_document(self):
+        service = KeywordsService()
+        expected = service.extract_sync(_KEYWORD_TEXTS[0])
+        nlp = service._nlp
+
+        class FailsOnBoom:
+            def __call__(self, text):
+                if "boom" in text:
+                    raise RuntimeError("boom")
+                return nlp(text)
+
+            def memory_zone(self):
+                return nlp.memory_zone()
+
+        service._nlp = FailsOnBoom()
+        results = await service.extract_batch([_KEYWORD_TEXTS[0], "boom goes the doc", "x y"])
+        assert results[0] == expected
+        assert expected
+        assert results[1] == []
+
+    def test_concurrent_extract_matches_sequential(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        service = KeywordsService()
+        texts = _KEYWORD_TEXTS * 6
+        expected = [service.extract_sync(t) for t in texts]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            assert list(pool.map(service.extract_sync, texts)) == expected

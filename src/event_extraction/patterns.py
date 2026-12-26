@@ -176,97 +176,6 @@ def _build_patterns() -> dict[str, list[re.Pattern[str]]]:
     return compiled
 
 
-# Mandatory literal stem/keyword anchor for each pattern in `_build_patterns()`.
-# Pre-scanning for the anchor in C lets `PatternExtractor` restrict each heavy
-# backtracking regex to merged local windows `[pos - _ANCHOR_PRE_MARGIN, pos + _ANCHOR_POST_MARGIN]`.
-# Margins safely exceed every pattern's max prefix (<= 96 chars) and suffix (<= 145 chars).
-_ANCHOR_PRE_MARGIN = 120
-_ANCHOR_POST_MARGIN = 180
-
-_PATTERN_ANCHORS: dict[str, list[str]] = {
-    "capacity_expansion": [
-        r"\bexpand",
-        r"\bnew\s+(?:fab|fabrication|plant|factory|facility|foundry)",
-        r"\binvest",
-        r"\b(?:increas|ramp|boost|scale|doubl|tripl)",
-        r"\bannounc",
-        r"\bcapacity\b",
-        r"\bplans?\s+to\s+add\b",
-        r"\b(?:production|manufacturing)\s+lines?",
-        r"\bcapacity\b",
-        r"\bwafer\s+starts?\b",
-    ],
-    "capacity_constraint": [
-        r"\b(?:shortage|constraint|bottleneck|deficit|undersupply|tight)",
-        r"\b(?:shortage|constraint|bottleneck|production\s+issue|capacity\s+limit)",
-        r"lead\s+times?\b",
-        r"\b(?:halt|suspend|cut|reduc)",
-        r"\b(?:allocat|ration)",
-        r"\byield\s+(?:issue|problem|challenge)",
-        r"\bunable\s+to\s+meet\b",
-        r"demand\s+(?:exceed|outstrip|outpac)",
-        r"\bcapacity\b",
-        r"limited\s+(?:availability|supply)\b",
-    ],
-    "product_launch": [
-        r"\b(?:launch|introduc|unveil|releas|debut|roll)",
-        r"\bannounc",
-        r"\bproduction\s+of\b",
-        r"\b(?:sampl|tap)",
-        r"\benter",
-        r"\bship",
-        r"\b(?:available|for\s+order)\b",
-        r"\b(?:reveal|preview)",
-        r"\bvolume\s+shipments?\s+of\b",
-        r"\bto\s+market\b",
-    ],
-    "product_delay": [
-        r"\b(?:delay|postpon|push)",
-        r"\b(?:delay|postpon|push)",
-        r"\b(?:pushed|moved|shifted|rescheduled)\s+(?:to|until)\b",
-        r"\b(?:launch|release|shipment|rollout)\s+(?:delay|postpon|push)",
-        r"\b(?:production|manufacturing)\s+(?:setback|delay|issue|problem|snag)",
-        r"\bbehind\s+schedule\b",
-        r"\bslip",
-        r"\b(?:date|timeline)\s+(?:push|delay)",
-        r"\btimeline\s+(?:extended|pushed|slipped)\b",
-        r"\b(?:won't|will\s+not)\s+(?:ship|launch|release)\b",
-    ],
-    "price_change": [
-        r"\bprices?",
-        r"\b(?:prices?|pricing|cost|asp)\b",
-        r"\bprices?",
-        r"\b(?:prices?|pricing|cost|asp)\b",
-        r"%\s+price\b",
-        r"(?:asp|average\s+selling\s+price)\s+",
-        r"\bpricing\s+power\b",
-        r"cost\s+per\s+(?:wafer|chip|unit|die)\b",
-        r"\b(?:pricing|price)\s+(?:guidance|forecast|outlook)\b",
-        r"\b(?:premium|higher)\s+(?:pricing|prices?)\s+for\b",
-    ],
-    "guidance_change": [
-        r"\b(?:guidance|forecast|outlook|estimate|target|expectation)",
-        r"\bexpect",
-        r"\b(?:guid|project|forecast)",
-        r"\b(?:estimates?|expectations?|forecasts?)\b",
-        r"\b(?:upside|downside|positive|negative|earnings)\s+(?:surprise|beat|miss)\b",
-        r"\b(?:came\s+in|was|were)\s+(?:at|above|below)\b",
-        r"\boutlook\b",
-        r"\bwarn",
-        r"\b(?:q[1-4]|quarterly|annual)\s+(?:revenue|earnings|results|profit|sales)",
-        r"\bmargins?\b",
-    ],
-}
-
-
-def _build_anchors() -> dict[str, list[re.Pattern[str]]]:
-    """Compile anchor pre-scan patterns corresponding 1:1 with `_build_patterns()`."""
-    return {
-        event_type: [re.compile(anchor, re.IGNORECASE) for anchor in anchors]
-        for event_type, anchors in _PATTERN_ANCHORS.items()
-    }
-
-
 class PatternExtractor:
     """
     Regex-based event extractor for semiconductor financial text.
@@ -287,7 +196,6 @@ class PatternExtractor:
         self._config = config or EventExtractionConfig()
         self._normalizer = normalizer or TimeNormalizer()
         self._patterns: dict[str, list[re.Pattern[str]]] | None = None
-        self._anchors: dict[str, list[re.Pattern[str]]] | None = None
         self._ticker_extractor = None
 
     @property
@@ -295,7 +203,6 @@ class PatternExtractor:
         """Lazy-compile patterns on first access."""
         if self._patterns is None:
             self._patterns = _build_patterns()
-            self._anchors = _build_anchors()
         return self._patterns
 
     def _get_ticker_extractor(self):
@@ -322,59 +229,34 @@ class PatternExtractor:
 
         events: list[EventRecord] = []
         seen_spans: set[tuple[int, int]] = set()
-        tlen = len(text)
-        max_events = self._config.max_events_per_doc
-        min_confidence = self._config.min_confidence
 
-        patterns_by_type = self.patterns
-        anchors_by_type = self._anchors
-        assert anchors_by_type is not None
+        for event_type, compiled_patterns in self.patterns.items():
+            for pattern in compiled_patterns:
+                for match in pattern.finditer(text):
+                    span = (match.start(), match.end())
 
-        for event_type, compiled_patterns in patterns_by_type.items():
-            compiled_anchors = anchors_by_type[event_type]
-            for pattern, anchor in zip(compiled_patterns, compiled_anchors, strict=True):
-                # Pre-scan for the mandatory literal stem and build merged local windows
-                windows: list[tuple[int, int]] = []
-                for am in anchor.finditer(text):
-                    w_start = max(0, am.start() - _ANCHOR_PRE_MARGIN)
-                    w_end = min(tlen, am.end() + _ANCHOR_POST_MARGIN)
-                    if windows and w_start <= windows[-1][1]:
-                        windows[-1] = (windows[-1][0], max(windows[-1][1], w_end))
-                    else:
-                        windows.append((w_start, w_end))
+                    # Skip overlapping matches
+                    if self._overlaps(span, seen_spans):
+                        continue
 
-                if not windows:
-                    continue
+                    event = self._match_to_event(
+                        match=match,
+                        event_type=event_type,
+                        doc_id=doc.id,
+                        full_text=text,
+                        doc_tickers=doc.tickers_mentioned,
+                    )
 
-                for w_start, w_end in windows:
-                    for match in pattern.finditer(text, w_start, w_end):
-                        span = (match.start(), match.end())
+                    if event.confidence >= self._config.min_confidence:
+                        events.append(event)
+                        seen_spans.add(span)
 
-                        # Skip overlapping matches
-                        if self._overlaps(span, seen_spans):
-                            continue
-
-                        event = self._match_to_event(
-                            match=match,
-                            event_type=event_type,
-                            doc_id=doc.id,
-                            full_text=text,
-                            doc_tickers=doc.tickers_mentioned,
-                        )
-
-                        if event.confidence >= min_confidence:
-                            events.append(event)
-                            seen_spans.add(span)
-
-                        if len(events) >= max_events:
-                            break
-
-                    if len(events) >= max_events:
+                    if len(events) >= self._config.max_events_per_doc:
                         break
 
-                if len(events) >= max_events:
+                if len(events) >= self._config.max_events_per_doc:
                     break
-            if len(events) >= max_events:
+            if len(events) >= self._config.max_events_per_doc:
                 break
 
         events.sort(key=lambda e: e.span_start)
@@ -438,10 +320,7 @@ class PatternExtractor:
 
         try:
             extractor = self._get_ticker_extractor()
-            if hasattr(extractor, "extract_exact"):
-                context_tickers = extractor.extract_exact(context)
-            else:
-                context_tickers = extractor.extract(context)
+            context_tickers = extractor.extract(context)
         except Exception:
             context_tickers = []
 

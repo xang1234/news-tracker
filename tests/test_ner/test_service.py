@@ -742,59 +742,148 @@ class TestIntegration:
         assert avg_ms < 500, f"Extraction too slow: {avg_ms:.1f}ms average"
 
 
-class TestNEROptimizationsAndMemoryZone:
-    """Regression tests for batched coref, trimmed spaCy pipe, and memory_zone() leak fix."""
+def _reference_fuzzy_match(service, text, existing_entities):
+    """origin/main's per-company, per-word _fuzzy_match_companies loop."""
+    import re
 
-    @pytest.mark.asyncio
-    async def test_batch_coref_calls_predict_once_for_all_long_texts(
-        self, mock_ner_service_with_coref
-    ):
-        """extract_batch should batch all long texts into a single coref predict() call."""
-        mock_ner_service_with_coref.config.coref_min_length = 40
-        spy = MagicMock(wraps=mock_ner_service_with_coref._coref_model.predict)
-        mock_ner_service_with_coref._coref_model.predict = spy
+    from rapidfuzz import fuzz
 
-        texts = [
-            "Nvidia is great.",  # short -> skipped
-            "Samsung announced new HBM capacity. The Korean chipmaker expects strong demand.",
-            (
-                "Nvidia unveiled the Blackwell architecture. "
-                "The company claims it delivers 4x the performance of Hopper."
-            ),
+    entities = []
+    text_lower = text.lower()
+    covered = {(e.start, e.end) for e in existing_entities}
+    for company_name, (normalized, ticker) in service._company_lookup.items():
+        if any(
+            e.normalized == normalized or e.metadata.get("ticker") == ticker
+            for e in existing_entities
+        ):
+            continue
+        idx = text_lower.find(company_name)
+        if idx != -1:
+            end = idx + len(company_name)
+            if (idx, end) not in covered:
+                entities.append(
+                    FinancialEntity(
+                        text[idx:end],
+                        "COMPANY",
+                        normalized,
+                        idx,
+                        end,
+                        0.95,
+                        {"ticker": ticker, "source": "lookup"},
+                    )
+                )
+            continue
+        for word in text_lower.split():
+            if len(word) < 4:
+                continue
+            score = fuzz.ratio(company_name, word)
+            if score >= service.config.fuzzy_threshold:
+                for m in re.finditer(rf"\b{re.escape(word)}\b", text_lower):
+                    if (m.start(), m.end()) not in covered:
+                        entities.append(
+                            FinancialEntity(
+                                text[m.start() : m.end()],
+                                "COMPANY",
+                                normalized,
+                                m.start(),
+                                m.end(),
+                                score / 100.0,
+                                {"ticker": ticker, "source": "fuzzy"},
+                            )
+                        )
+                        break
+    return entities
+
+
+_NER_PARITY_TEXTS = [
+    "Nvidia announced the H100 GPU. TSMC supplies Apple. Samsung Electronics said so.",
+    "Broadcomm and broadcomm again; Qualcom, qualcom, Micronn. Nvidiaa? nvidiaa!",
+    "Taiwan Semiconductor Manufacturing Company plans $40 billion for 2nm. Intel. Corp.",
+    "$NVDA $nvda $AMD rallied 5% while $INTC fell. Applied Materials. Lam Research.",
+    "We met Apple. Inc said nothing. ASML. Holding NV ships EUV. SK Hynix HBM3E sold out.",
+    "AMD reported Q4 revenue of $5.6 billion, up 10% YoY with gross margin of 51%.",
+    "Micron Technology\n\nMicron   Technology expands Idaho fab. The company expects 15% growth.",
+]
+
+
+class TestNERMatchesMain:
+    """Memory zone, lock, trimmed pipes and cdist fuzzy matching keep main's output."""
+
+    def test_fuzzy_match_companies_matches_reference(self, mock_ner_service):
+        existing_sets = [
+            [],
+            [FinancialEntity("Nvidia", "COMPANY", "NVIDIA", 0, 6, 0.9, {"ticker": "NVDA"})],
+            [FinancialEntity("x", "METRIC", "x", 0, 9, 0.9, {})],
         ]
-        results = await mock_ner_service_with_coref.extract_batch(texts)
+        for threshold in (-5, 0, 60, 80, 85, 100, 101):
+            mock_ner_service.config.fuzzy_threshold = threshold
+            for text in _NER_PARITY_TEXTS + [t.upper() for t in _NER_PARITY_TEXTS]:
+                for existing in existing_sets:
+                    assert mock_ner_service._fuzzy_match_companies(
+                        text, existing
+                    ) == _reference_fuzzy_match(mock_ner_service, text, existing), text
 
-        assert len(results) == 3
-        spy.assert_called_once()
-        assert len(spy.call_args.kwargs["texts"]) == 2
+    async def test_real_pipeline_matches_full_pipeline_without_zone(self, monkeypatch):
+        """Trimmed pipes + memory zone give the full, zone-free pipeline's entities."""
+        import contextlib
 
-    def test_spacy_pipe_trimmed_and_stringstore_does_not_leak(self):
-        """Real spaCy pipeline disables unused pipes and keeps StringStore size flat."""
+        import src.ner.service as ner_module
+
         config = NERConfig(spacy_model="en_core_web_sm", enable_coreference=False)
+        texts = _NER_PARITY_TEXTS * 2  # second pass runs after zones were freed
+
+        reference = NERService(config=config)
+        with monkeypatch.context() as m:
+            m.setattr(ner_module, "_UNUSED_PIPES", [])
+            m.setattr(ner_module, "_memory_zone", lambda nlp: contextlib.nullcontext())
+            expected = [reference.extract_sync(t) for t in texts]
+            expected_batch = await reference.extract_batch(texts)
+            assert "tagger" in reference._nlp.pipe_names
+
         service = NERService(config=config)
+        assert [service.extract_sync(t) for t in texts] == expected
+        assert await service.extract_batch(texts) == expected_batch
+        assert "parser" in service._nlp.pipe_names
+        assert "tagger" not in service._nlp.pipe_names
 
-        # Warm up on 5 docs
-        for i in range(5):
-            service.extract_sync(f"Warmup doc {i}: Nvidia H100 warmup_tok_{i}")
+    def test_concurrent_extract_matches_sequential(self):
+        """Threads share one pipeline (PR #44 runs preprocessing via to_thread)."""
+        from concurrent.futures import ThreadPoolExecutor
 
-        # Verify unused pipes are disabled
-        for unused in ("tagger", "parser", "attribute_ruler", "lemmatizer"):
-            assert unused not in service._nlp.pipe_names
+        service = NERService(NERConfig(spacy_model="en_core_web_sm", enable_coreference=False))
+        texts = _NER_PARITY_TEXTS * 6
+        expected = [service.extract_sync(t) for t in texts]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            assert list(pool.map(service.extract_sync, texts)) == expected
 
-        strings_before = len(service._nlp.vocab.strings)
+    def test_stringstore_does_not_grow(self):
+        service = NERService(NERConfig(spacy_model="en_core_web_sm", enable_coreference=False))
+        service.extract_sync("Warmup: Nvidia H100 and TSMC CoWoS.")
+        before = len(service._nlp.vocab.strings)
         for i in range(200):
-            ents = service.extract_sync(
-                f"Update #{i}: @user_{i} reports $NVDA batch_{i:05d} "
-                f"cluster_xyz_{i * 13} TSMC CoWoS"
-            )
-            # Returned fields must be plain Python strings valid outside memory_zone
+            ents = service.extract_sync(f"Update {i}: @user_{i} saw $NVDA batch_{i:05d} TSMC")
             assert any(e.normalized == "TSMC" for e in ents)
-            assert any(e.normalized == "CoWoS" for e in ents)
-            for e in ents:
-                assert type(e.text) is str
-                assert type(e.normalized) is str
+        assert len(service._nlp.vocab.strings) == before
 
-        strings_after = len(service._nlp.vocab.strings)
-        assert strings_after == strings_before, (
-            f"spaCy StringStore leaked {strings_after - strings_before} strings across 200 docs"
-        )
+    async def test_batch_coref_failure_is_isolated_per_document(self, mock_ner_service_with_coref):
+        """One document's coref failure must not cost the others their resolution."""
+        bad = "Samsung announced new HBM capacity. The Korean chipmaker expects strong demand!"
+        good = "Samsung announced new HBM capacity. The Korean chipmaker expects strong demand."
+        model = mock_ner_service_with_coref._coref_model
+        real_predict = model.predict
+
+        def predict(texts):
+            if bad in texts:
+                raise RuntimeError("coref blew up")
+            return real_predict(texts)
+
+        model.predict = predict
+        mock_ner_service_with_coref.config.coref_min_length = 40
+        nlp = mock_ner_service_with_coref._nlp
+        seen: list[str] = []
+        real_pipe = nlp.pipe
+        nlp.pipe = lambda texts: real_pipe(seen.extend(texts) or texts)
+
+        await mock_ner_service_with_coref.extract_batch([bad, good])
+        resolved = "Samsung announced new HBM capacity. Samsung expects strong demand."
+        assert seen == [bad, resolved]

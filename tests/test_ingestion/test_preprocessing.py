@@ -210,13 +210,6 @@ class TestTickerExtractor:
         assert extractor.extract("Taiwan, semiconductor supply chain update.") == []
         assert extractor.extract("Taiwan   Semiconductor reported earnings.") == ["TSM"]
 
-    def test_extract_exact_skips_fuzzy_fallback(self):
-        """extract_exact should not trigger fuzzy matches on near-miss words."""
-        extractor = TickerExtractor(fuzzy_threshold=80)
-        # "free" fuzzy-matches "cree" (WOLF) at 75% and "lamp" matches "lam" (LRCX) at 85.7%
-        assert "LRCX" in extractor.extract("desk lamp lighting review")
-        assert extractor.extract_exact("desk lamp lighting review") == []
-
     def test_large_security_master_scale(self):
         """Token-indexed matcher scales cleanly to 11,000+ tickers / 22,000+ aliases."""
         tickers = {"NVDA", "TSM"}
@@ -360,3 +353,194 @@ class TestDeduplicator:
 
         # Index should have rotated
         assert dedup.stats["index_size"] < 10
+
+
+def _reference_extract(extractor: TickerExtractor, text: str) -> list[str]:
+    """origin/main's alias + fuzzy steps (one IGNORECASE regex per alias) on top of
+    the unchanged symbol steps 1-4."""
+    import re
+
+    from rapidfuzz import fuzz
+
+    symbols_only = TickerExtractor(
+        tickers=extractor.tickers,
+        company_map=extractor.company_map,
+        ambiguous_tickers=extractor.ambiguous_tickers,
+        enable_company_lookup=False,
+        enable_fuzzy=False,
+    )
+    found = set(symbols_only.extract(text))
+    if not text:
+        return []
+    text_lower = text.lower()
+    if extractor.enable_company_lookup:
+        for company, ticker in sorted(
+            extractor.company_map.items(), key=lambda kv: len(kv[0]), reverse=True
+        ):
+            alias = company.strip().lower()
+            if not alias or ticker in found:
+                continue
+            escaped = re.escape(alias).replace(r"\ ", r"\s+")
+            if (
+                re.search(rf"\b{escaped}\b", text_lower, re.IGNORECASE)
+                and ticker in extractor.tickers
+            ):
+                found.add(ticker)
+    if extractor.enable_fuzzy and len(found) < 3 and len(extractor.company_map) <= 250:
+        for company, ticker in extractor.company_map.items():
+            alias = company.strip().lower()
+            if ticker in found or ticker not in extractor.tickers or not alias or " " in alias:
+                continue
+            if any(
+                fuzz.ratio(alias, w) >= extractor.fuzzy_threshold
+                for w in re.findall(r"[a-zA-Z]{4,}", text_lower)
+            ):
+                found.add(ticker)
+    return sorted(found)
+
+
+_PARITY_TEXTS = [
+    "",
+    "Nvidia and TSMC (TSM) beat; $amd rallied, NASDAQ: INTC flat.",
+    "TSMC CEO C.C. Wei discussed 2nm. C.C.   Wei again; c.c.wei no.",
+    "Taiwan, semiconductor supply. Taiwan \n\t Semiconductor Manufacturing reported.",
+    "nvidia.com nvidia_corp lamb lamp desk lamps broadcomm qualcom",
+    "NV\u0130DIA and nv\u0131d\u0131a and \u017fmci and AMD\u2019s \u201cmicron\u201d",
+    "\u03bcm process; \u00b5m process; \u03c3\u03c2 greek; \u212aelvin KLA",
+    "at&t at & t AT&T Co. Ltd. alpha beta inc. alpha beta inc.x",
+    "Item 7.   " + "Revenue" + " " * 300 + "1,234,567" + " Applied Materials",
+    "ASML ships EUV to Samsung, SK Hynix and Intel; Micron HBM sold out.",
+]
+
+
+class TestTickerExtractorMatchesMain:
+    """The token index must find exactly what main's per-alias regex scan found."""
+
+    def _maps(self):
+        company_map = {
+            "c.c. wei": "TSM",
+            "at&t": "T",
+            "alpha beta inc.": "ZAB",
+            "co. ltd.": "ZCO",
+            "Applied   Materials": "AMAT",
+            "nvidia": "NVDA",
+            "NVIDIA": "NVDA",
+            "micron": "MU",
+            "taiwan semiconductor": "TSM",
+            "nv\u0131d\u0131a corp": "NVDA",
+            "\u03bcm": "ZMU",
+            "lam": "LRCX",
+            "smci": "SMCI",
+            "&&": "ZAND",
+            "kla": "KLAC",
+            "dup": "ZD1",
+            "Dup": "ZD2",
+            "unknown co": "NOPE",
+        }
+        tickers = {
+            "TSM",
+            "T",
+            "ZAB",
+            "ZCO",
+            "AMAT",
+            "NVDA",
+            "MU",
+            "ZMU",
+            "LRCX",
+            "SMCI",
+            "ZAND",
+            "KLAC",
+            "ZD1",
+            "ZD2",
+            "INTC",
+            "AMD",
+        }
+        return company_map, tickers
+
+    def test_curated_and_custom_maps(self):
+        company_map, tickers = self._maps()
+        extractors = [
+            TickerExtractor(),
+            TickerExtractor(enable_fuzzy=False),
+            TickerExtractor(company_map=company_map, tickers=tickers),
+            TickerExtractor(company_map=company_map, tickers=tickers, fuzzy_threshold=70),
+            TickerExtractor(company_map=company_map, tickers=tickers, fuzzy_threshold=150),
+            TickerExtractor(company_map=company_map, tickers=tickers, fuzzy_threshold=-5),
+        ]
+        for extractor in extractors:
+            for text in _PARITY_TEXTS + [t.upper() for t in _PARITY_TEXTS]:
+                assert extractor.extract(text) == _reference_extract(extractor, text), text
+
+    def test_randomized_texts_over_large_map(self):
+        import random
+
+        rng = random.Random(99)
+        company_map, tickers = self._maps()
+        vocab = [w for alias in company_map for w in alias.split()] + [
+            ".",
+            ",",
+            "&",
+            "-",
+            "  ",
+            "\n",
+            "\u0131",
+            "\u017f",
+            "corp",
+            "lamb",
+            "x_",
+            "inc",
+        ]
+        for i in range(400):
+            company_map[f"{rng.choice(vocab)} {rng.choice(vocab)}"] = f"R{i}"
+            tickers.add(f"R{i}")
+        extractor = TickerExtractor(company_map=company_map, tickers=tickers)
+        for _ in range(300):
+            text = "".join(rng.choice([" ", "", "  "]) + rng.choice(vocab) for _ in range(30))
+            assert extractor.extract(text) == _reference_extract(extractor, text), text
+
+    def test_relevance_keywords_match_main(self):
+        import re
+
+        keywords = {"HBM", "wafer", "c++", "", "fab"}
+        for kw in (None, keywords, {"HBM"}):
+            extractor = TickerExtractor(keywords=kw)
+            for text in _PARITY_TEXTS + ["HBM demand", "hbm demand", "fabs", "a c++ b"]:
+                ref = any(
+                    re.search(rf"\b{re.escape(k)}\b", text.lower()) for k in extractor.keywords
+                ) or bool(_reference_extract(extractor, text))
+                assert extractor.is_semiconductor_relevant(text) == ref, (kw, text)
+
+
+class TestSpamDetectorMatchesMain:
+    """Precompiled promo scan and Counter-based repetition flag what main flagged."""
+
+    def test_promo_and_repetition_signals(self, sample_document):
+        import re
+
+        detector = SpamDetector()
+        texts = _PARITY_TEXTS + [
+            "buy " * 11,
+            "buy " * 10,
+            "a b c d e f g h i j k",
+            "a a a a b c d e f g h",
+            "\u0130\u0130 \u0130 \u0130 \u0130 \u0130 \u0130 \u0130 \u0130 \u0130 \u0130",
+            "100% GUARANTEED returns, join my discord",
+            "Guaranteed gains!!! to the moon",
+        ]
+        for text in texts:
+            sample_document.content = text
+            _, signals = detector.detect(sample_document)
+            got = [
+                s.reason
+                for s in signals
+                if s.reason.startswith("Promotional") or s.reason == "Repetitive content"
+            ]
+            ref = []
+            for pattern in detector.promo_patterns:
+                if re.search(pattern, text, re.IGNORECASE):
+                    ref.append(f"Promotional pattern: {pattern}")
+                    break
+            words = text.lower().split()
+            if len(words) > 10 and max(words.count(w) / len(words) for w in set(words)) > 0.3:
+                ref.append("Repetitive content")
+            assert got == ref, text

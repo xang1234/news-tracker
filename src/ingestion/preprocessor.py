@@ -42,6 +42,30 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _case_twin_re() -> re.Pattern[str]:
+    """Match chars that re.IGNORECASE equates with a *different* lowercase char.
+
+    'nvıdıa' (dotless ı) and 'ſmci' (long s) match the aliases 'nvidia' and
+    'smci' under re.IGNORECASE, but not as plain lowercase tokens. Falls back
+    to any non-ASCII char if this Python's re keeps the table elsewhere.
+    """
+    from re import _compiler
+
+    extra = getattr(_compiler, "_EXTRA_CASES", None) or getattr(
+        _compiler, "_ignorecase_fixes", None
+    )
+    if not extra:
+        return re.compile(r"[^\x00-\x7f]")
+    twins = {c for key, equivalents in extra.items() for c in (key, *equivalents)}
+    return re.compile("[" + "".join(re.escape(chr(c)) for c in sorted(twins) if c > 127) + "]")
+
+
+def _alias_regex(alias: str) -> re.Pattern[str]:
+    """The \\b-bounded, case-insensitive regex an alias matches as."""
+    escaped = re.escape(alias).replace(r"\ ", r"\s+")
+    return re.compile(rf"\b{escaped}\b", re.IGNORECASE)
+
+
 @dataclass
 class SpamSignal:
     """A single spam detection signal with score and reason."""
@@ -290,10 +314,10 @@ class TickerExtractor:
     _SYMBOL_SPLIT_RE = re.compile(r"([.-])")
     _NUMERIC_CONTEXT_RE = re.compile(r"[\+\-]?\d+(\.\d+)?\s*%|\$\s*\d")
     _TOKEN_RE = re.compile(r"\w+|[^\w\s]+")
-    _WORD_RUN_RE = re.compile(r"\w+")
-    _SIMPLE_WORD_RE = re.compile(r"^\w+$")
-    _SIMPLE_PHRASE_RE = re.compile(r"^\w+(?: \w+)+$")
+    _WORD_RE = re.compile(r"\w+")
+    _PHRASE_RE = re.compile(r"\w+(?: \w+)+")
     _FUZZY_WORD_RE = re.compile(r"[a-zA-Z]{4,}")
+    _CASE_TWIN_RE = _case_twin_re()
 
     def __init__(
         self,
@@ -355,77 +379,52 @@ class TickerExtractor:
             re.IGNORECASE,
         )
 
-        # Pre-compiled single combined alternation for semiconductor relevance checks.
-        sorted_kws = sorted((k.lower() for k in self.keywords if k), key=len, reverse=True)
+        # One alternation instead of a regex per keyword: it matches wherever any
+        # keyword would, since a failed trailing \b backtracks into the others.
         self._keyword_re: re.Pattern[str] | None = (
-            re.compile(r"\b(?:" + "|".join(re.escape(k) for k in sorted_kws) + r")\b")
-            if sorted_kws
+            re.compile(r"\b(?:" + "|".join(re.escape(k) for k in self.keywords) + r")\b")
+            if self.keywords
             else None
         )
 
-        # Build O(len(text)) token-indexed company lookup that scales to 22k+ aliases
-        # while preserving exact \b...\b regex parity (including punctuation like "c.c. wei").
-        self._single_word_companies: dict[str, str] = {}
-        self._multi_word_by_first: dict[str, list[tuple[list[str], str]]] = {}
-        self._punct_by_anchor: dict[str, list[tuple[str, str, re.Pattern[str] | None]]] = {}
-        self._fallback_company_patterns: list[tuple[re.Pattern[str], str]] = []
-
+        # Company aliases. Each alias regex is \b-bounded, so every \w+ run in
+        # an alias must appear in the text as a whole token: index aliases by
+        # token instead of running one regex per alias over every text.
+        self._aliases: list[tuple[str, str]] = []  # (alias, ticker), longest first
+        self._word_aliases: dict[str, set[str]] = {}  # one-word alias -> tickers
+        self._phrase_aliases: dict[str, list[tuple[list[str], str]]] = {}  # by first word
+        self._anchored_aliases: dict[str, list[tuple[re.Pattern[str], str]]] = {}
+        self._unanchored_aliases: list[tuple[re.Pattern[str], str]] = []
+        self._alias_patterns: list[tuple[re.Pattern[str], str]] | None = None
         if self.enable_company_lookup and self.company_map:
+            # Longest first reduces accidental matches on shorter aliases.
             for company, ticker in sorted(
                 self.company_map.items(), key=lambda kv: len(kv[0]), reverse=True
             ):
-                if ticker not in self.tickers:
+                alias = company.strip().lower()
+                if not alias or ticker not in self.tickers:
                     continue
-                company_norm = company.strip().lower()
-                if not company_norm:
-                    continue
+                self._aliases.append((alias, ticker))
+                runs = self._WORD_RE.findall(alias)
+                if not runs or self._CASE_TWIN_RE.search(alias):
+                    self._unanchored_aliases.append((_alias_regex(alias), ticker))
+                elif self._WORD_RE.fullmatch(alias):
+                    self._word_aliases.setdefault(alias, set()).add(ticker)
+                elif self._PHRASE_RE.fullmatch(alias):
+                    words = alias.split(" ")
+                    self._phrase_aliases.setdefault(words[0], []).append((words, ticker))
+                else:  # punctuation or irregular spacing, e.g. "c.c. wei", "at&t"
+                    self._anchored_aliases.setdefault(max(runs, key=len), []).append(
+                        (_alias_regex(alias), ticker)
+                    )
 
-                if self._SIMPLE_WORD_RE.match(company_norm) is not None:
-                    existing = self._single_word_companies.get(company_norm)
-                    if existing is None:
-                        self._single_word_companies[company_norm] = ticker
-                    elif existing != ticker:
-                        self._punct_by_anchor.setdefault(company_norm, []).append(
-                            (company_norm, ticker, None)
-                        )
-                elif self._SIMPLE_PHRASE_RE.match(company_norm) is not None:
-                    parts = company_norm.split(" ")
-                    self._multi_word_by_first.setdefault(parts[0], []).append((parts, ticker))
-                else:
-                    # Punctuated or irregular-whitespace aliases (e.g. "c.c. wei", "at&t").
-                    # Index by the longest \w+ run; lazily compile exact \b...\b regex on hit.
-                    word_runs = self._WORD_RUN_RE.findall(company_norm)
-                    if word_runs:
-                        anchor = max(word_runs, key=len)
-                        self._punct_by_anchor.setdefault(anchor, []).append(
-                            (company_norm, ticker, None)
-                        )
-                    else:
-                        escaped = re.escape(company_norm).replace(r"\ ", r"\s+")
-                        self._fallback_company_patterns.append(
-                            (re.compile(rf"\b{escaped}\b"), ticker)
-                        )
-
-        self._single_word_keys: frozenset[str] = frozenset(self._single_word_companies)
-        self._multi_first_keys: frozenset[str] = frozenset(self._multi_word_by_first)
-        self._punct_anchor_keys: frozenset[str] = frozenset(self._punct_by_anchor)
-        self._has_company_index = bool(
-            self._single_word_keys
-            or self._multi_first_keys
-            or self._punct_anchor_keys
-            or self._fallback_company_patterns
-        )
-
-        # Precompute fuzzy candidate list once (mirrors baseline's single-token filter).
+        # Fuzzy candidates: single-word aliases of small curated maps.
         self._fuzzy_companies: list[tuple[str, str]] = []
-        if self.enable_fuzzy and self.company_map and len(self.company_map) <= 250:
+        if len(self.company_map) <= 250:
             for company, ticker in self.company_map.items():
-                if ticker not in self.tickers:
-                    continue
                 company_norm = company.strip().lower()
-                if not company_norm or " " in company_norm:
-                    continue
-                self._fuzzy_companies.append((company_norm, ticker))
+                if ticker in self.tickers and company_norm and " " not in company_norm:
+                    self._fuzzy_companies.append((company_norm, ticker))
 
     @classmethod
     def _normalize_symbol(cls, raw: str) -> str:
@@ -451,17 +450,12 @@ class TickerExtractor:
         # Simple numeric/price context (+5%, -2.3%, $123, 123%)
         return self._NUMERIC_CONTEXT_RE.search(snippet) is not None
 
-    def extract_exact(self, text: str) -> list[str]:
-        """Extract tickers using exact symbol/company matching without fuzzy fallback."""
-        return self.extract(text, allow_fuzzy=False)
-
-    def extract(self, text: str, *, allow_fuzzy: bool = True) -> list[str]:
+    def extract(self, text: str) -> list[str]:
         """
         Extract ticker symbols from text.
 
         Args:
             text: Text to search
-            allow_fuzzy: Whether to allow fuzzy fallback when enabled on this extractor
 
         Returns:
             List of unique ticker symbols
@@ -508,83 +502,65 @@ class TickerExtractor:
                 continue
             tickers_found.add(symbol)
 
-        # 5) Company name / alias lookup (O(len(text)) token-indexed exact match)
-        run_company = self.enable_company_lookup and self._has_company_index
-        run_fuzzy_eligible = allow_fuzzy and self.enable_fuzzy and bool(self._fuzzy_companies)
-        if not run_company and not (run_fuzzy_eligible and len(tickers_found) < 3):
-            return sorted(tickers_found)
-
+        # 5) Company name / alias lookup (curated lists)
         text_lower = text.lower()
-        if run_company:
-            tokens = self._TOKEN_RE.findall(text_lower)
-            if tokens:
-                token_set = set(tokens)
-
-                # Single-word aliases via C-speed set intersection
-                if self._single_word_keys:
-                    single_map = self._single_word_companies
-                    for tok in token_set & self._single_word_keys:
-                        tickers_found.add(single_map[tok])
-
-                # Multi-word aliases via first-word set intersection + token slice check.
-                # Punctuation is emitted as separate tokens, so consecutive \w+ tokens
-                # in `tokens` correspond strictly to whitespace-separated words.
-                if self._multi_first_keys:
-                    first_hits = token_set & self._multi_first_keys
-                    if first_hits:
-                        n_tok = len(tokens)
-                        multi_map = self._multi_word_by_first
-                        for i, tok in enumerate(tokens):
-                            if tok not in first_hits:
-                                continue
-                            for parts, ticker in multi_map[tok]:
-                                if ticker in tickers_found:
-                                    continue
-                                plen = len(parts)
-                                if i + plen <= n_tok and tokens[i : i + plen] == parts:
-                                    tickers_found.add(ticker)
-
-                # Punctuated / irregular-whitespace aliases (e.g. "c.c. wei") via anchor hit
-                if self._punct_anchor_keys:
-                    anchor_hits = token_set & self._punct_anchor_keys
-                    if anchor_hits:
-                        punct_map = self._punct_by_anchor
-                        for tok in anchor_hits:
-                            entries = punct_map[tok]
-                            for idx, (norm, ticker, compiled) in enumerate(entries):
-                                if ticker in tickers_found:
-                                    continue
-                                if compiled is None:
-                                    escaped = re.escape(norm).replace(r"\ ", r"\s+")
-                                    compiled = re.compile(rf"\b{escaped}\b")
-                                    entries[idx] = (norm, ticker, compiled)
-                                if compiled.search(text_lower) is not None:
-                                    tickers_found.add(ticker)
-
-            for pattern, ticker in self._fallback_company_patterns:
-                if ticker not in tickers_found and pattern.search(text_lower) is not None:
-                    tickers_found.add(ticker)
+        if self.enable_company_lookup:
+            if self._CASE_TWIN_RE.search(text_lower) is None:
+                self._lookup_aliases(text_lower, tickers_found)
+            else:
+                # Rare: a char re.IGNORECASE equates with another; scan alias by alias.
+                if self._alias_patterns is None:
+                    self._alias_patterns = [(_alias_regex(a), t) for a, t in self._aliases]
+                for pattern, ticker in self._alias_patterns:
+                    if ticker not in tickers_found and pattern.search(text_lower) is not None:
+                        tickers_found.add(ticker)
 
         # 6) Fuzzy matching for variations (best for small curated maps)
-        if run_fuzzy_eligible and len(tickers_found) < 3:
+        if self.enable_fuzzy and len(tickers_found) < 3:
             missing = [(c, t) for c, t in self._fuzzy_companies if t not in tickers_found]
-            if missing:
-                unique_words = list(set(self._FUZZY_WORD_RE.findall(text_lower)))
-                if unique_words:
-                    c_names = [c for c, _ in missing]
-                    scores = rf_process.cdist(
-                        c_names,
-                        unique_words,
-                        scorer=fuzz.ratio,
-                        score_cutoff=self.fuzzy_threshold,
-                        dtype=np.float64,
-                    )
-                    row_hits = scores.max(axis=1) >= self.fuzzy_threshold
-                    for hit, (_, ticker) in zip(row_hits, missing, strict=True):
-                        if hit:
-                            tickers_found.add(ticker)
+            words = list(set(self._FUZZY_WORD_RE.findall(text_lower)))
+            if missing and words:
+                # One C++ pass over every (company, word) pair; a row hits if any word does.
+                scores = rf_process.cdist(
+                    [c for c, _ in missing],
+                    words,
+                    scorer=fuzz.ratio,
+                    # cdist rejects cutoffs outside 0-100; the >= threshold test below decides
+                    score_cutoff=min(max(self.fuzzy_threshold, 0), 100),
+                    dtype=np.float64,
+                )
+                for hit, (_, ticker) in zip(
+                    scores.max(axis=1) >= self.fuzzy_threshold, missing, strict=True
+                ):
+                    if hit:
+                        tickers_found.add(ticker)
 
         return sorted(tickers_found)
+
+    def _lookup_aliases(self, text_lower: str, tickers_found: set[str]) -> None:
+        """Add tickers of aliases found in text_lower, via its \\w+ tokens."""
+        tokens = self._TOKEN_RE.findall(text_lower)
+        token_set = set(tokens)
+        for word in token_set & self._word_aliases.keys():
+            tickers_found |= self._word_aliases[word]
+
+        # Punctuation is its own token, so consecutive word tokens were separated
+        # by whitespace only, which is what an alias's \s+ matches.
+        first_words = token_set & self._phrase_aliases.keys()
+        if first_words:
+            for i, token in enumerate(tokens):
+                if token in first_words:
+                    for words, ticker in self._phrase_aliases[token]:
+                        if tokens[i : i + len(words)] == words:
+                            tickers_found.add(ticker)
+
+        for anchor in token_set & self._anchored_aliases.keys():
+            for pattern, ticker in self._anchored_aliases[anchor]:
+                if ticker not in tickers_found and pattern.search(text_lower) is not None:
+                    tickers_found.add(ticker)
+        for pattern, ticker in self._unanchored_aliases:
+            if ticker not in tickers_found and pattern.search(text_lower) is not None:
+                tickers_found.add(ticker)
 
     def is_semiconductor_relevant(self, text: str) -> bool:
         """
@@ -596,11 +572,10 @@ class TickerExtractor:
         Returns:
             True if text mentions semiconductor-related content
         """
-        if not text:
-            return False
+        text_lower = text.lower()
 
-        # Check for keywords via single pre-compiled word-boundary alternation
-        if self._keyword_re is not None and self._keyword_re.search(text.lower()) is not None:
+        # Check for keywords (using word boundaries to avoid false positives like "nic" in "nice")
+        if self._keyword_re is not None and self._keyword_re.search(text_lower) is not None:
             return True
 
         # Check for tickers
