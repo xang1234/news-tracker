@@ -10,6 +10,17 @@ import numpy as np
 from src.narrative.schemas import NarrativeRun, NarrativeRunBucket, NarrativeSignalState
 from src.storage.database import Database
 
+_NARRATIVE_RUN_COLUMNS_WITHOUT_CENTROID = (
+    "run_id, theme_id, status, label, started_at, last_document_at, "
+    "closed_at, doc_count, platform_first_seen, ticker_counts, "
+    "avg_sentiment, avg_authority, platform_count, "
+    "current_rate_per_hour, current_acceleration, conviction_score, "
+    "last_signal_at, metadata, created_at, updated_at"
+)
+_NARRATIVE_RUN_COLUMNS_WITHOUT_CENTROID_ALIASED = ", ".join(
+    f"nr.{col.strip()}" for col in _NARRATIVE_RUN_COLUMNS_WITHOUT_CENTROID.split(",")
+)
+
 
 class NarrativeRepository:
     """Repository for narrative runs, buckets, and signal state."""
@@ -17,9 +28,15 @@ class NarrativeRepository:
     def __init__(self, database: Database) -> None:
         self._db = database
 
-    async def get_by_id(self, run_id: str) -> NarrativeRun | None:
+    async def get_by_id(
+        self,
+        run_id: str,
+        *,
+        include_centroid: bool = True,
+    ) -> NarrativeRun | None:
+        columns = "*" if include_centroid else _NARRATIVE_RUN_COLUMNS_WITHOUT_CENTROID
         row = await self._db.fetchrow(
-            "SELECT * FROM narrative_runs WHERE run_id = $1",
+            f"SELECT {columns} FROM narrative_runs WHERE run_id = $1",
             run_id,
         )
         return _row_to_run(row) if row else None
@@ -50,11 +67,14 @@ class NarrativeRepository:
         theme_id: str,
         status: str | None = None,
         limit: int = 20,
+        *,
+        include_centroid: bool = True,
     ) -> list[NarrativeRun]:
+        columns = "*" if include_centroid else _NARRATIVE_RUN_COLUMNS_WITHOUT_CENTROID
         if status is None:
             rows = await self._db.fetch(
-                """
-                SELECT * FROM narrative_runs
+                f"""
+                SELECT {columns} FROM narrative_runs
                 WHERE theme_id = $1
                 ORDER BY updated_at DESC
                 LIMIT $2
@@ -64,8 +84,8 @@ class NarrativeRepository:
             )
         else:
             rows = await self._db.fetch(
-                """
-                SELECT * FROM narrative_runs
+                f"""
+                SELECT {columns} FROM narrative_runs
                 WHERE theme_id = $1 AND status = $2
                 ORDER BY updated_at DESC
                 LIMIT $3
@@ -76,10 +96,16 @@ class NarrativeRepository:
             )
         return [_row_to_run(row) for row in rows]
 
-    async def list_global_momentum(self, limit: int = 20) -> list[dict[str, Any]]:
+    async def list_global_momentum(
+        self,
+        limit: int = 20,
+        *,
+        include_centroid: bool = True,
+    ) -> list[dict[str, Any]]:
+        columns = "nr.*" if include_centroid else _NARRATIVE_RUN_COLUMNS_WITHOUT_CENTROID_ALIASED
         rows = await self._db.fetch(
-            """
-            SELECT nr.*, t.name AS theme_name
+            f"""
+            SELECT {columns}, t.name AS theme_name
             FROM narrative_runs nr
             JOIN themes t ON t.theme_id = nr.theme_id
             WHERE nr.status IN ('active', 'cooling')
@@ -103,9 +129,9 @@ class NarrativeRepository:
     ) -> list[dict[str, Any]]:
         rows = await self._db.fetch(
             """
-            SELECT d.id, d.platform, d.title, d.content, d.url, d.author_name,
-                   d.tickers, d.authority_score, d.sentiment, d.timestamp,
-                   nrd.similarity, nrd.assigned_at
+            SELECT d.id, d.platform, d.title, LEFT(d.content, 300) AS content_preview,
+                   d.url, d.author_name, d.tickers, d.authority_score, d.sentiment,
+                   d.timestamp, nrd.similarity, nrd.assigned_at
             FROM narrative_run_documents nrd
             JOIN documents d ON d.id = nrd.document_id
             WHERE nrd.run_id = $1
@@ -115,28 +141,48 @@ class NarrativeRepository:
             run_id,
             limit,
         )
-        items: list[dict[str, Any]] = []
-        for row in rows:
-            sentiment = row["sentiment"]
-            if isinstance(sentiment, str):
-                sentiment = json.loads(sentiment)
-            items.append(
-                {
-                    "document_id": row["id"],
-                    "platform": row["platform"],
-                    "title": row["title"],
-                    "content_preview": (row["content"] or "")[:300] or None,
-                    "url": row["url"],
-                    "author_name": row["author_name"],
-                    "tickers": row["tickers"] or [],
-                    "authority_score": row["authority_score"],
-                    "sentiment": sentiment,
-                    "timestamp": row["timestamp"],
-                    "similarity": row["similarity"],
-                    "assigned_at": row["assigned_at"],
-                }
+        return [_row_to_run_document(row) for row in rows]
+
+    async def get_run_documents_batch(
+        self,
+        run_ids: list[str],
+        limit_per_run: int = 8,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Fetch top recent documents per run in a single batched query.
+
+        Ranks ``narrative_run_documents`` before joining ``documents`` and
+        truncates ``content`` to 300 chars in SQL.
+        """
+        result: dict[str, list[dict[str, Any]]] = {rid: [] for rid in run_ids}
+        if not run_ids or limit_per_run <= 0:
+            return result
+
+        rows = await self._db.fetch(
+            """
+            WITH ranked_nrd AS (
+                SELECT run_id, document_id, similarity, assigned_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY run_id
+                           ORDER BY assigned_at DESC
+                       ) AS rn
+                FROM narrative_run_documents
+                WHERE run_id = ANY($1::text[])
             )
-        return items
+            SELECT r.run_id, d.id, d.platform, d.title,
+                   LEFT(d.content, 300) AS content_preview,
+                   d.url, d.author_name, d.tickers, d.authority_score,
+                   d.sentiment, d.timestamp, r.similarity, r.assigned_at
+            FROM ranked_nrd r
+            JOIN documents d ON d.id = r.document_id
+            WHERE r.rn <= $2
+            ORDER BY r.run_id, r.rn ASC
+            """,
+            run_ids,
+            limit_per_run,
+        )
+        for row in rows:
+            result.setdefault(row["run_id"], []).append(_row_to_run_document(row))
+        return result
 
     async def get_recent_buckets(
         self,
@@ -155,6 +201,43 @@ class NarrativeRepository:
         )
         buckets = [_row_to_bucket(row) for row in rows]
         return list(reversed(buckets))
+
+    async def get_recent_buckets_batch(
+        self,
+        run_ids: list[str],
+        limit_per_run: int = 12,
+    ) -> dict[str, list[NarrativeRunBucket]]:
+        """Fetch the latest ``limit_per_run`` buckets per run in ascending order."""
+        result: dict[str, list[NarrativeRunBucket]] = {rid: [] for rid in run_ids}
+        if not run_ids or limit_per_run <= 0:
+            return result
+
+        rows = await self._db.fetch(
+            """
+            SELECT run_id, bucket_start, doc_count, platform_counts, ticker_counts,
+                   sentiment_sum, sentiment_weight, sentiment_confidence_sum,
+                   sentiment_doc_count, authority_sum,
+                   high_authority_sentiment_sum, high_authority_weight,
+                   high_authority_doc_count, low_authority_sentiment_sum,
+                   low_authority_weight, low_authority_doc_count
+            FROM (
+                SELECT *,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY run_id
+                           ORDER BY bucket_start DESC
+                       ) AS rn
+                FROM narrative_run_buckets
+                WHERE run_id = ANY($1::text[])
+            ) sub
+            WHERE rn <= $2
+            ORDER BY run_id, bucket_start ASC
+            """,
+            run_ids,
+            limit_per_run,
+        )
+        for row in rows:
+            result.setdefault(row["run_id"], []).append(_row_to_bucket(row))
+        return result
 
     async def get_signal_states(self, run_id: str) -> dict[str, NarrativeSignalState]:
         rows = await self._db.fetch(
@@ -184,24 +267,42 @@ class NarrativeRepository:
             run_id,
             limit,
         )
-        items: list[dict[str, Any]] = []
+        return [_row_to_alert(row) for row in rows]
+
+    async def get_recent_alerts_batch(
+        self,
+        run_ids: list[str],
+        limit_per_run: int = 3,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Fetch top recent narrative_run alerts per run in a single query."""
+        result: dict[str, list[dict[str, Any]]] = {rid: [] for rid in run_ids}
+        if not run_ids or limit_per_run <= 0:
+            return result
+
+        rows = await self._db.fetch(
+            """
+            SELECT alert_id, subject_id, trigger_type, severity, title, message,
+                   conviction_score, created_at, trigger_data
+            FROM (
+                SELECT alert_id, subject_id, trigger_type, severity, title, message,
+                       conviction_score, created_at, trigger_data,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY subject_id
+                           ORDER BY created_at DESC, alert_id DESC
+                       ) AS rn
+                FROM alerts
+                WHERE subject_type = 'narrative_run'
+                  AND subject_id = ANY($1::text[])
+            ) sub
+            WHERE rn <= $2
+            ORDER BY subject_id, rn ASC
+            """,
+            run_ids,
+            limit_per_run,
+        )
         for row in rows:
-            data = row["trigger_data"]
-            if isinstance(data, str):
-                data = json.loads(data)
-            items.append(
-                {
-                    "alert_id": row["alert_id"],
-                    "trigger_type": row["trigger_type"],
-                    "severity": row["severity"],
-                    "title": row["title"],
-                    "message": row["message"],
-                    "conviction_score": row["conviction_score"],
-                    "created_at": row["created_at"],
-                    "trigger_data": data,
-                }
-            )
-        return items
+            result.setdefault(row["subject_id"], []).append(_row_to_alert(row))
+        return result
 
 
 def _parse_vector(value: Any) -> np.ndarray:
@@ -227,12 +328,55 @@ def _parse_json(value: Any) -> dict[str, Any]:
     return dict(value)
 
 
+def _row_to_run_document(row: Any) -> dict[str, Any]:
+    sentiment = row["sentiment"]
+    if isinstance(sentiment, str):
+        sentiment = json.loads(sentiment)
+    preview = row.get("content_preview")
+    if preview is None and row.get("content"):
+        preview = row["content"][:300]
+    return {
+        "document_id": row["id"],
+        "platform": row["platform"],
+        "title": row["title"],
+        "content_preview": preview or None,
+        "url": row["url"],
+        "author_name": row["author_name"],
+        "tickers": row["tickers"] or [],
+        "authority_score": row["authority_score"],
+        "sentiment": sentiment,
+        "timestamp": row["timestamp"],
+        "similarity": row["similarity"],
+        "assigned_at": row["assigned_at"],
+    }
+
+
+def _row_to_alert(row: Any) -> dict[str, Any]:
+    data = row["trigger_data"]
+    if isinstance(data, str):
+        data = json.loads(data)
+    return {
+        "alert_id": row["alert_id"],
+        "trigger_type": row["trigger_type"],
+        "severity": row["severity"],
+        "title": row["title"],
+        "message": row["message"],
+        "conviction_score": row["conviction_score"],
+        "created_at": row["created_at"],
+        "trigger_data": data,
+    }
+
+
 def _row_to_run(row: Any) -> NarrativeRun:
+    raw_centroid = row.get("centroid")
+    centroid = (
+        _parse_vector(raw_centroid) if raw_centroid is not None else np.empty(0, dtype=np.float32)
+    )
     return NarrativeRun(
         run_id=row["run_id"],
         theme_id=row["theme_id"],
         status=row["status"],
-        centroid=_parse_vector(row["centroid"]),
+        centroid=centroid,
         label=row["label"],
         started_at=row["started_at"],
         last_document_at=row["last_document_at"],

@@ -72,7 +72,9 @@ def mock_theme_repo():
     repo = AsyncMock()
     repo.get_all = AsyncMock(return_value=[])
     repo.get_by_id = AsyncMock(return_value=None)
+    repo.get_by_ids = AsyncMock(return_value={})
     repo.get_metrics_range = AsyncMock(return_value=[])
+    repo.get_latest_metrics_batch = AsyncMock(return_value={})
     return repo
 
 
@@ -81,8 +83,11 @@ def mock_doc_repo():
     """Mock DocumentRepository."""
     repo = AsyncMock()
     repo.get_documents_by_theme = AsyncMock(return_value=[])
+    repo.list_documents_by_theme = AsyncMock(return_value=[])
+    repo.list_documents_by_entity = AsyncMock(return_value=[])
     repo.get_sentiments_for_theme = AsyncMock(return_value=[])
     repo.get_events_by_tickers = AsyncMock(return_value=[])
+    repo.get_events_by_tickers_batch = AsyncMock(return_value={})
     # Document explorer endpoints
     repo.list_documents = AsyncMock(return_value=[])
     repo.list_documents_count = AsyncMock(return_value=0)
@@ -131,8 +136,11 @@ def mock_narrative_repo():
     repo.list_theme_runs = AsyncMock(return_value=[])
     repo.get_by_id = AsyncMock(return_value=None)
     repo.get_run_documents = AsyncMock(return_value=[])
+    repo.get_run_documents_batch = AsyncMock(return_value={})
     repo.get_recent_alerts = AsyncMock(return_value=[])
+    repo.get_recent_alerts_batch = AsyncMock(return_value={})
     repo.get_recent_buckets = AsyncMock(return_value=[])
+    repo.get_recent_buckets_batch = AsyncMock(return_value={})
     return repo
 
 

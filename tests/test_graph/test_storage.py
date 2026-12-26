@@ -411,3 +411,45 @@ class TestGetSubgraph:
         edge_pairs = {(e["source"], e["target"]) for e in result["edges"]}
         assert ("TSMC", "NVDA") in edge_pairs
         assert ("ASML", "TSMC") in edge_pairs
+
+
+class TestBatchReads:
+    """Batched reads behind GET /themes/catalysts."""
+
+    @pytest.mark.asyncio
+    async def test_filter_nodes_by_type(self, mock_database: AsyncMock) -> None:
+        mock_database.fetch.return_value = [{"node_id": "AVGO"}]
+        repo = GraphRepository(mock_database)
+
+        assert await repo.filter_nodes_by_type(["AVGO", "HBM3E"], "ticker") == {"AVGO"}
+        assert mock_database.fetch.call_args[0][1:] == (["AVGO", "HBM3E"], "ticker")
+
+    @pytest.mark.asyncio
+    async def test_get_downstream_adjacency_groups_rows_in_order(
+        self, mock_database: AsyncMock
+    ) -> None:
+        mock_database.fetch.return_value = [
+            {"source": "NVDA", "target": "AVGO", "relation": "drives", "confidence": 0.8},
+            {"source": "NVDA", "target": "TSM", "relation": "depends_on", "confidence": 0.9},
+            {"source": "TSM", "target": "ASML", "relation": "depends_on", "confidence": 0.7},
+        ]
+        repo = GraphRepository(mock_database)
+
+        adjacency = await repo.get_downstream_adjacency(["NVDA"], max_depth=3)
+
+        assert adjacency == {
+            "NVDA": [("AVGO", "drives", 0.8), ("TSM", "depends_on", 0.9)],
+            "TSM": [("ASML", "depends_on", 0.7)],
+        }
+        sql, *args = mock_database.fetch.call_args[0]
+        # BFS breaks first-arrival ties by edge order, so it must not be heap order.
+        assert "ORDER BY e.source, e.target, e.relation" in sql
+        assert args == [["NVDA"], 3]
+
+    @pytest.mark.asyncio
+    async def test_batch_reads_skip_db_for_empty_input(self, mock_database: AsyncMock) -> None:
+        repo = GraphRepository(mock_database)
+
+        assert await repo.filter_nodes_by_type([], "ticker") == set()
+        assert await repo.get_downstream_adjacency([], max_depth=3) == {}
+        mock_database.fetch.assert_not_called()

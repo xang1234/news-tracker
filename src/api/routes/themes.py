@@ -61,10 +61,10 @@ from src.api.rate_limit import limiter
 from src.config.settings import get_settings as _get_settings
 from src.event_extraction.theme_integration import EventThemeLinker, ThemeWithEvents
 from src.factors.regimes import FactorRegimeService
-from src.graph.propagation import SentimentPropagation
+from src.graph.propagation import PropagationImpact, SentimentPropagation
 from src.graph.storage import GraphRepository
 from src.narrative.repository import NarrativeRepository
-from src.narrative.schemas import NarrativeRun
+from src.narrative.schemas import NarrativeRun, NarrativeRunBucket
 from src.sentiment.aggregation import (
     SentimentAggregator,
     document_sentiments_from_rows,
@@ -127,13 +127,12 @@ def _theme_to_item(theme: Theme, include_centroid: bool = False) -> ThemeItem:
     )
 
 
-async def _run_to_item(
-    narrative_repo: NarrativeRepository,
+def _build_run_item(
     run: NarrativeRun,
-    theme_name: str | None = None,
+    theme_name: str | None,
+    recent_alerts: list[dict[str, Any]],
+    buckets: list[NarrativeRunBucket],
 ) -> NarrativeRunItem:
-    recent_alerts = await narrative_repo.get_recent_alerts(run.run_id, limit=3)
-    buckets = await narrative_repo.get_recent_buckets(run.run_id, limit=12)
     ordered_tickers = sorted(
         run.ticker_counts.items(),
         key=lambda item: (-item[1], item[0]),
@@ -173,6 +172,41 @@ async def _run_to_item(
             for bucket in buckets
         ],
     )
+
+
+async def _run_to_item(
+    narrative_repo: NarrativeRepository,
+    run: NarrativeRun,
+    theme_name: str | None = None,
+) -> NarrativeRunItem:
+    recent_alerts, buckets = await asyncio.gather(
+        narrative_repo.get_recent_alerts(run.run_id, limit=3),
+        narrative_repo.get_recent_buckets(run.run_id, limit=12),
+    )
+    return _build_run_item(run, theme_name, recent_alerts, buckets)
+
+
+async def _runs_to_items(
+    narrative_repo: NarrativeRepository,
+    run_entries: list[tuple[NarrativeRun, str | None]],
+) -> list[NarrativeRunItem]:
+    if not run_entries:
+        return []
+
+    run_ids = [run.run_id for run, _ in run_entries]
+    alerts_by_run, buckets_by_run = await asyncio.gather(
+        narrative_repo.get_recent_alerts_batch(run_ids, limit_per_run=3),
+        narrative_repo.get_recent_buckets_batch(run_ids, limit_per_run=12),
+    )
+    return [
+        _build_run_item(
+            run,
+            theme_name,
+            alerts_by_run.get(run.run_id, []),
+            buckets_by_run.get(run.run_id, []),
+        )
+        for run, theme_name in run_entries
+    ]
 
 
 def _narrative_document_item(doc: dict[str, Any]) -> NarrativeDocumentItem:
@@ -226,7 +260,7 @@ def _descending_timestamp_sort_key(timestamp: datetime | None) -> float:
 
 
 class _TickerNodeLookup:
-    """Resolve candidate ticker nodes on demand and cache the results for the request."""
+    """Resolve candidate ticker nodes in batch and cache results for the request."""
 
     def __init__(self, graph_repo: GraphRepository) -> None:
         self._graph_repo = graph_repo
@@ -237,19 +271,49 @@ class _TickerNodeLookup:
         candidate_ids = {node_id for node_id in node_ids if node_id}
         unresolved = sorted(node_id for node_id in candidate_ids if node_id not in self._cache)
         if unresolved:
-            results = await asyncio.gather(
-                *[self._graph_repo.get_node(node_id) for node_id in unresolved],
-                return_exceptions=True,
-            )
-            for node_id, result in zip(unresolved, results, strict=True):
-                if isinstance(result, Exception):
-                    self._cache[node_id] = False
+            if isinstance(self._graph_repo, GraphRepository):
+                try:
+                    ticker_ids = await self._graph_repo.filter_nodes_by_type(unresolved, "ticker")
+                    for node_id in unresolved:
+                        self._cache[node_id] = node_id in ticker_ids
+                except Exception as exc:
+                    for node_id in unresolved:
+                        self._cache[node_id] = False
                     if not self._logged_error:
-                        logger.warning("catalyst_graph_nodes_unavailable", error=str(result))
+                        logger.warning("catalyst_graph_nodes_unavailable", error=str(exc))
                         self._logged_error = True
-                    continue
-                self._cache[node_id] = _graph_node_type(result) == "ticker"
+            else:
+                results = await asyncio.gather(
+                    *[self._graph_repo.get_node(node_id) for node_id in unresolved],
+                    return_exceptions=True,
+                )
+                for node_id, result in zip(unresolved, results, strict=True):
+                    if isinstance(result, Exception):
+                        self._cache[node_id] = False
+                        if not self._logged_error:
+                            logger.warning("catalyst_graph_nodes_unavailable", error=str(result))
+                            self._logged_error = True
+                        continue
+                    self._cache[node_id] = _graph_node_type(result) == "ticker"
         return {node_id for node_id in candidate_ids if self._cache.get(node_id, False)}
+
+
+async def _fetch_downstream_adjacency_batch(
+    propagation: SentimentPropagation,
+    source_nodes: list[str],
+) -> dict[str, list[tuple[str, str, float]]] | None:
+    """Fetch every source ticker's downstream edges in one query.
+
+    Returns ``None`` when ``propagation`` is not a ``SentimentPropagation``
+    (e.g., unit-test mocks), so callers fall back to per-ticker ``propagate()``.
+    """
+    if not isinstance(propagation, SentimentPropagation):
+        return None
+    try:
+        return await propagation.load_downstream_adjacency(source_nodes)
+    except Exception as exc:
+        logger.warning("catalyst_propagation_batch_failed", error=str(exc))
+        return {}
 
 
 async def _build_market_catalyst_bounded(
@@ -271,29 +335,40 @@ async def _build_market_catalyst(
     doc_repo: DocumentRepository,
     propagation: SentimentPropagation,
     ticker_node_lookup: _TickerNodeLookup,
+    theme: Theme | None = None,
+    latest_metric: Any = None,
+    metrics_prefetched: bool = False,
+    run_documents: list[dict[str, Any]] | None = None,
+    raw_events: list[dict[str, Any]] | None = None,
+    downstream_adjacency: dict[str, list[tuple[str, str, float]]] | None = None,
+    propagation_cache: dict[tuple[str, float], dict[str, PropagationImpact]] | None = None,
 ) -> MarketCatalystItem | None:
-    theme = await theme_repo.get_by_id(run.theme_id)
     if theme is None:
-        return None
+        theme = await theme_repo.get_by_id(run.theme_id, include_centroid=False)
+        if theme is None:
+            return None
 
     now = datetime.now(UTC)
     today = now.date()
-    metrics = await theme_repo.get_metrics_range(
-        run.theme_id,
-        start=today - timedelta(days=days),
-        end=today,
-    )
-    latest_metric = metrics[-1] if metrics else None
+    if not metrics_prefetched:
+        metrics = await theme_repo.get_metrics_range(
+            run.theme_id,
+            start=today - timedelta(days=days),
+            end=today,
+        )
+        latest_metric = metrics[-1] if metrics else None
 
     since = now - timedelta(days=days)
 
-    run_documents = await narrative_repo.get_run_documents(run.run_id, limit=8)
-    raw_events = await doc_repo.get_events_by_tickers(
-        tickers=theme.top_tickers,
-        since=since,
-        until=now,
-        limit=60,
-    )
+    if run_documents is None:
+        run_documents = await narrative_repo.get_run_documents(run.run_id, limit=8)
+    if raw_events is None:
+        raw_events = await doc_repo.get_events_by_tickers(
+            tickers=theme.top_tickers,
+            since=since,
+            until=now,
+            limit=60,
+        )
 
     linked_events = EventThemeLinker.link_events_to_theme(raw_events, theme)
     deduped_events = EventThemeLinker.deduplicate_events(linked_events)
@@ -314,13 +389,29 @@ async def _build_market_catalyst(
     related_tickers: list[MarketCatalystRelatedTickerItem] = []
     delta = propagation_delta(run.avg_sentiment, bias)
     if delta != 0.0 and primary_tickers:
-        propagation_results = await asyncio.gather(
-            *[
-                propagation.propagate(source_node=item.ticker, sentiment_delta=delta)
-                for item in primary_tickers
-            ],
-            return_exceptions=True,
-        )
+        propagation_results: list[dict[str, PropagationImpact] | BaseException]
+        if downstream_adjacency is not None:
+            propagation_results = []
+            for item in primary_tickers:
+                cache_key = (item.ticker, delta)
+                cached = propagation_cache.get(cache_key) if propagation_cache is not None else None
+                if cached is None:
+                    cached = propagation.propagate_from_adjacency(
+                        downstream_adjacency, item.ticker, delta
+                    )
+                    if propagation_cache is not None:
+                        propagation_cache[cache_key] = cached
+                propagation_results.append(cached)
+        else:
+            propagation_results = list(
+                await asyncio.gather(
+                    *[
+                        propagation.propagate(source_node=item.ticker, sentiment_delta=delta)
+                        for item in primary_tickers
+                    ],
+                    return_exceptions=True,
+                )
+            )
         candidate_node_ids: set[str] = set()
         for result in propagation_results:
             if isinstance(result, BaseException):
@@ -465,7 +556,11 @@ async def list_themes(
     try:
         stages = [lifecycle_stage] if lifecycle_stage else None
         # Over-fetch to handle offset in Python (theme count is low, <1000)
-        themes = await repo.get_all(lifecycle_stages=stages, limit=limit + offset)
+        themes = await repo.get_all(
+            lifecycle_stages=stages,
+            limit=limit + offset,
+            include_centroid=include_centroid,
+        )
         page = themes[offset : offset + limit]
 
         items = [_theme_to_item(t, include_centroid) for t in page]
@@ -607,8 +702,11 @@ async def get_theme_momentum(
     narrative_repo: NarrativeRepository = Depends(get_narrative_repository),
 ) -> NarrativeMomentumResponse:
     start_time = time.perf_counter()
-    rows = await narrative_repo.list_global_momentum(limit=limit)
-    items = [await _run_to_item(narrative_repo, row["run"], row["theme_name"]) for row in rows]
+    rows = await narrative_repo.list_global_momentum(limit=limit, include_centroid=False)
+    items = await _runs_to_items(
+        narrative_repo,
+        [(row["run"], row["theme_name"]) for row in rows],
+    )
     latency_ms = (time.perf_counter() - start_time) * 1000
     return NarrativeMomentumResponse(
         runs=items,
@@ -651,9 +749,71 @@ async def get_market_catalysts(
     start_time = time.perf_counter()
 
     fetch_limit = min(max(limit * 3, 20), 100)
-    rows = await narrative_repo.list_global_momentum(limit=fetch_limit)
-    ticker_node_lookup = _TickerNodeLookup(graph_repo)
+    rows = await narrative_repo.list_global_momentum(limit=fetch_limit, include_centroid=False)
+    if not rows:
+        latency_ms = (time.perf_counter() - start_time) * 1000
+        return MarketCatalystsResponse(
+            catalysts=[],
+            total=0,
+            latency_ms=round(latency_ms, 2),
+        )
 
+    ticker_node_lookup = _TickerNodeLookup(graph_repo)
+    now = datetime.now(UTC)
+    today = now.date()
+    since = now - timedelta(days=days)
+    metrics_start = today - timedelta(days=days)
+
+    run_ids = [row["run"].run_id for row in rows]
+    theme_ids = list(dict.fromkeys(row["run"].theme_id for row in rows))
+    all_primary_tickers = list(
+        dict.fromkeys(
+            ticker
+            for row in rows
+            for ticker, _ in sorted(
+                row["run"].ticker_counts.items(),
+                key=lambda item: (-item[1], item[0]),
+            )[:3]
+        )
+    )
+
+    (
+        themes_by_id,
+        latest_metrics_by_theme,
+        run_docs_by_run,
+        downstream_adjacency,
+    ) = await asyncio.gather(
+        theme_repo.get_by_ids(theme_ids, include_centroid=False),
+        theme_repo.get_latest_metrics_batch(theme_ids, start=metrics_start, end=today),
+        narrative_repo.get_run_documents_batch(run_ids, limit_per_run=8),
+        _fetch_downstream_adjacency_batch(propagation, all_primary_tickers),
+    )
+
+    ticker_groups = {
+        tid: theme.top_tickers for tid, theme in themes_by_id.items() if theme.top_tickers
+    }
+    if downstream_adjacency is not None:
+        reachable_targets = {
+            target for edges in downstream_adjacency.values() for target, _, _ in edges
+        }
+        events_by_theme, _ = await asyncio.gather(
+            doc_repo.get_events_by_tickers_batch(
+                ticker_groups,
+                since=since,
+                until=now,
+                limit_per_group=60,
+            ),
+            ticker_node_lookup.filter_tickers(reachable_targets),
+        )
+    else:
+        events_by_theme = await doc_repo.get_events_by_tickers_batch(
+            ticker_groups,
+            since=since,
+            until=now,
+            limit_per_group=60,
+        )
+
+    propagation_cache: dict[tuple[str, float], dict[str, PropagationImpact]] = {}
     semaphore = asyncio.Semaphore(min(CATALYST_BUILD_CONCURRENCY, max(len(rows), 1)))
     catalysts = await asyncio.gather(
         *[
@@ -667,8 +827,16 @@ async def get_market_catalysts(
                 doc_repo=doc_repo,
                 propagation=propagation,
                 ticker_node_lookup=ticker_node_lookup,
+                theme=themes_by_id[row["run"].theme_id],
+                latest_metric=latest_metrics_by_theme.get(row["run"].theme_id),
+                metrics_prefetched=True,
+                run_documents=run_docs_by_run.get(row["run"].run_id, []),
+                raw_events=events_by_theme.get(row["run"].theme_id, []),
+                downstream_adjacency=downstream_adjacency,
+                propagation_cache=propagation_cache,
             )
             for row in rows
+            if row["run"].theme_id in themes_by_id
         ],
         return_exceptions=True,
     )
@@ -715,7 +883,7 @@ async def get_theme(
     start_time = time.perf_counter()
 
     try:
-        theme = await repo.get_by_id(theme_id)
+        theme = await repo.get_by_id(theme_id, include_centroid=include_centroid)
         if theme is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -838,15 +1006,20 @@ async def get_theme_narratives(
 ) -> ThemeNarrativesResponse:
     start_time = time.perf_counter()
 
-    theme = await theme_repo.get_by_id(theme_id)
+    theme = await theme_repo.get_by_id(theme_id, include_centroid=False)
     if theme is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Theme {theme_id!r} not found",
         )
 
-    runs = await narrative_repo.list_theme_runs(theme_id=theme_id, status=run_status, limit=limit)
-    items = [await _run_to_item(narrative_repo, run, theme.name) for run in runs]
+    runs = await narrative_repo.list_theme_runs(
+        theme_id=theme_id,
+        status=run_status,
+        limit=limit,
+        include_centroid=False,
+    )
+    items = await _runs_to_items(narrative_repo, [(run, theme.name) for run in runs])
     latency_ms = (time.perf_counter() - start_time) * 1000
     return ThemeNarrativesResponse(
         theme_id=theme_id,
@@ -879,22 +1052,24 @@ async def get_theme_narrative_detail(
 ) -> NarrativeRunDetailResponse:
     start_time = time.perf_counter()
 
-    theme = await theme_repo.get_by_id(theme_id)
+    theme = await theme_repo.get_by_id(theme_id, include_centroid=False)
     if theme is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Theme {theme_id!r} not found",
         )
 
-    run = await narrative_repo.get_by_id(run_id)
+    run = await narrative_repo.get_by_id(run_id, include_centroid=False)
     if run is None or run.theme_id != theme_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Narrative run {run_id!r} not found for theme {theme_id!r}",
         )
 
-    run_item = await _run_to_item(narrative_repo, run, theme.name)
-    docs = await narrative_repo.get_run_documents(run_id, limit=limit)
+    run_item, docs = await asyncio.gather(
+        _run_to_item(narrative_repo, run, theme.name),
+        narrative_repo.get_run_documents(run_id, limit=limit),
+    )
     items = [_narrative_document_item(doc) for doc in docs]
 
     latency_ms = (time.perf_counter() - start_time) * 1000
@@ -930,14 +1105,14 @@ async def get_theme_narrative_documents(
 ) -> NarrativeRunDocumentsResponse:
     start_time = time.perf_counter()
 
-    theme = await theme_repo.get_by_id(theme_id)
+    theme = await theme_repo.get_by_id(theme_id, include_centroid=False)
     if theme is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Theme {theme_id!r} not found",
         )
 
-    run = await narrative_repo.get_by_id(run_id)
+    run = await narrative_repo.get_by_id(run_id, include_centroid=False)
     if run is None or run.theme_id != theme_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -984,15 +1159,15 @@ async def get_theme_documents(
     start_time = time.perf_counter()
 
     try:
-        # Verify theme exists
-        theme = await theme_repo.get_by_id(theme_id)
+        # Verify theme exists (omit unused 768-dim centroid)
+        theme = await theme_repo.get_by_id(theme_id, include_centroid=False)
         if theme is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Theme {theme_id!r} not found",
             )
 
-        docs = await doc_repo.get_documents_by_theme(
+        docs = await doc_repo.list_documents_by_theme(
             theme_id=theme_id,
             limit=limit,
             offset=offset,
@@ -1002,25 +1177,27 @@ async def get_theme_documents(
 
         items = []
         for doc in docs:
+            sentiment = doc.get("sentiment")
             sentiment_label = None
             sentiment_confidence = None
-            if doc.sentiment and isinstance(doc.sentiment, dict):
-                sentiment_label = doc.sentiment.get("label")
-                sentiment_confidence = doc.sentiment.get("confidence")
+            if isinstance(sentiment, dict):
+                sentiment_label = sentiment.get("label")
+                sentiment_confidence = sentiment.get("confidence")
 
+            timestamp = doc.get("timestamp")
             items.append(
                 ThemeDocumentItem(
-                    document_id=doc.id,
-                    platform=doc.platform.value if hasattr(doc.platform, "value") else doc.platform,
-                    title=doc.title,
-                    content_preview=doc.content[:300] if doc.content else None,
-                    url=doc.url,
-                    author_name=doc.author_name,
-                    tickers=doc.tickers_mentioned,
-                    authority_score=doc.authority_score,
+                    document_id=doc["id"],
+                    platform=doc["platform"],
+                    title=doc.get("title"),
+                    content_preview=doc.get("content_preview"),
+                    url=doc.get("url"),
+                    author_name=doc.get("author_name"),
+                    tickers=doc.get("tickers") or [],
+                    authority_score=doc.get("authority_score"),
                     sentiment_label=sentiment_label,
                     sentiment_confidence=sentiment_confidence,
-                    timestamp=doc.timestamp.isoformat() if doc.timestamp else None,
+                    timestamp=timestamp.isoformat() if timestamp else None,
                 )
             )
 
@@ -1081,7 +1258,7 @@ async def get_theme_sentiment(
 
     try:
         # Verify theme exists
-        theme = await theme_repo.get_by_id(theme_id)
+        theme = await theme_repo.get_by_id(theme_id, include_centroid=False)
         if theme is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -1171,7 +1348,7 @@ async def get_theme_attribution(
     theme_repo: ThemeRepository = Depends(get_theme_repository),
     attribution: AttributionService = Depends(get_attribution_service),
 ) -> ThemeAttributionResponse:
-    theme = await theme_repo.get_by_id(theme_id)
+    theme = await theme_repo.get_by_id(theme_id, include_centroid=False)
     if theme is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1226,7 +1403,7 @@ async def get_theme_metrics(
 
     try:
         # Verify theme exists
-        theme = await theme_repo.get_by_id(theme_id)
+        theme = await theme_repo.get_by_id(theme_id, include_centroid=False)
         if theme is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
