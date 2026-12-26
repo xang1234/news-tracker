@@ -866,3 +866,16 @@ class TestRowToMetrics:
         assert metrics.sentiment_score is None
         assert metrics.velocity is None
         assert metrics.bullish_ratio is None
+
+
+@pytest.mark.asyncio
+async def test_apply_assignments_locks_rows_in_theme_id_order(mock_database: AsyncMock) -> None:
+    """Concurrent workers update rows in one order, so they cannot deadlock."""
+    delta = np.zeros(4)
+    await ThemeRepository(mock_database).apply_assignments(
+        [("theme_b", 0.5, delta, 1), ("theme_c", 0.5, delta, 1), ("theme_a", 0.5, delta, 2)]
+    )
+
+    params = mock_database.execute.await_args.args[1:]
+    assert params[0] == ["theme_a", "theme_b", "theme_c"]
+    assert params[3] == [2, 1, 1]

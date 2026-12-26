@@ -350,7 +350,9 @@ class ThemeRepository:
         )
         return [row["theme_id"] for row in rows], flat.reshape(len(rows), -1)
 
-    async def apply_assignments(self, updates: list[tuple[str, float, np.ndarray, int]]) -> None:
+    async def apply_assignments(
+        self, updates: list[tuple[str, float, np.ndarray, int]], *, conn: Any = None
+    ) -> None:
         """Fold EMA updates into each theme's *current* centroid, in one statement.
 
         ``k`` sequential EMA steps from centroid ``c`` give ``decay * c + delta``
@@ -361,9 +363,12 @@ class ThemeRepository:
 
         Args:
             updates: (theme_id, decay, delta, documents_added) per theme.
+            conn: Run inside this transaction's connection.
         """
         if not updates:
             return
+        # Lock rows in theme_id order so concurrent workers cannot deadlock.
+        updates = sorted(updates, key=lambda u: u[0])
         sql = """
             UPDATE themes AS t
             SET centroid = t.centroid * v.decay::vector + v.delta::vector,
@@ -372,7 +377,7 @@ class ThemeRepository:
                 AS v(theme_id, decay, delta, added)
             WHERE t.theme_id = v.theme_id
         """
-        await self._db.execute(
+        await (conn or self._db).execute(
             sql,
             [theme_id for theme_id, _, _, _ in updates],
             [_centroid_to_pgvector(np.full(len(delta), decay)) for _, decay, delta, _ in updates],

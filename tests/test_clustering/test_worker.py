@@ -1,5 +1,6 @@
 """Tests for ClusteringWorker real-time theme assignment."""
 
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
@@ -38,6 +39,12 @@ def mock_database():
     db.close = AsyncMock()
     db.execute = AsyncMock()
     db.health_check = AsyncMock(return_value=True)
+
+    @asynccontextmanager
+    async def transaction():
+        yield "conn"
+
+    db.transaction = transaction
     return db
 
 
@@ -220,7 +227,9 @@ class TestProcessBatch:
         await worker._process_batch([_make_job()])
 
         # Document theme_ids updated
-        mock_doc_repo.add_theme_batch.assert_awaited_once_with([("doc_001", "theme_abc")])
+        mock_doc_repo.add_theme_batch.assert_awaited_once_with(
+            [("doc_001", "theme_abc")], conn="conn"
+        )
         # Centroid EMA updated and document_count incremented, in one statement
         mock_theme_repo.apply_assignments.assert_awaited_once()
         ((theme_id, decay, delta, added),) = mock_theme_repo.apply_assignments.await_args.args[0]
@@ -244,8 +253,8 @@ class TestProcessBatch:
 
         await worker._process_batch([_make_job()])
 
-        assert not mock_doc_repo.add_theme_batch.await_args.args[0]
-        assert not mock_theme_repo.apply_assignments.await_args.args[0]
+        mock_doc_repo.add_theme_batch.assert_not_awaited()
+        mock_theme_repo.apply_assignments.assert_not_awaited()
         assert self._acked(mock_queue) == ["msg-1"]
 
     @pytest.mark.asyncio
@@ -256,7 +265,7 @@ class TestProcessBatch:
 
         await worker._process_batch([_make_job()])
 
-        assert not mock_doc_repo.add_theme_batch.await_args.args[0]
+        mock_doc_repo.add_theme_batch.assert_not_awaited()
         assert self._acked(mock_queue) == ["msg-1"]
 
     @pytest.mark.asyncio
@@ -318,8 +327,8 @@ class TestProcessBatch:
     async def test_error_nacks_only_unhandled_jobs(
         self, worker, mock_redis, mock_doc_repo, mock_theme_repo, mock_queue
     ):
-        """Jobs already settled (duplicate, missing doc) are acked; the rest are nacked."""
-        mock_redis.set.side_effect = [False, True, True]  # job a already processed
+        """Settled jobs (duplicate, missing doc) are acked; the rest retried alone, then nacked."""
+        mock_redis.set.side_effect = [False, True, True, True]  # a already processed; c retried
         doc = _make_doc(doc_id="doc_c", embedding=[1.0] * 768)
         mock_doc_repo.get_by_ids.return_value = [doc]  # doc_b is missing
         mock_theme_repo.nearest_centroids.side_effect = RuntimeError("DB down")
@@ -333,6 +342,34 @@ class TestProcessBatch:
 
         assert self._acked(mock_queue) == ["m-a", "m-b"]
         mock_queue.nack.assert_awaited_once_with("m-c", "DB down")
+        # doc_c's key is freed each time, so a DLQ replay is not skipped as processed.
+        assert [c.args for c in mock_redis.delete.await_args_list] == [
+            ("idempotent:cluster:doc_c:finbert",)
+        ] * 2
+
+    @pytest.mark.asyncio
+    async def test_a_poison_job_fails_alone_not_its_whole_batch(
+        self, worker, mock_doc_repo, mock_theme_repo, mock_queue
+    ):
+        """One job that breaks the batch query is retried alone and nacked; the rest land."""
+        centroid = np.ones(768, dtype=np.float32)
+        docs = {
+            d: _make_doc(doc_id=d, embedding=[1.0] * (7 if d == "poison" else 768))
+            for d in ("a", "poison", "b")
+        }
+        mock_doc_repo.get_by_ids.side_effect = lambda ids: [docs[i] for i in ids]
+
+        async def nearest(embeddings, k):
+            if any(len(e) != 768 for e in embeddings):
+                raise ValueError("expected 768 dimensions, not 7")
+            return ["theme_a"], centroid[None, :].copy()
+
+        mock_theme_repo.nearest_centroids.side_effect = nearest
+
+        await worker._process_batch([_make_job(d, msg_id=f"m-{d}") for d in ("a", "poison", "b")])
+
+        assert sorted(self._acked(mock_queue)) == ["m-a", "m-b"]
+        mock_queue.nack.assert_awaited_once_with("m-poison", "expected 768 dimensions, not 7")
 
     @pytest.mark.asyncio
     async def test_batch_matches_one_job_at_a_time(
@@ -543,4 +580,79 @@ async def test_two_workers_compose_centroid_updates(mock_queue, mock_redis):
         )
     finally:
         await db.execute("DELETE FROM themes WHERE theme_id = $1", theme_id)
+        await db.close()
+
+
+async def _live_db():
+    from src.config.settings import get_settings
+    from src.storage.database import Database
+    from src.storage.migrations import apply_migrations
+
+    db = Database(database_url=str(get_settings().database_url))
+    try:
+        await db.connect()
+    except Exception as e:
+        pytest.skip(f"Database not available: {e}")
+    await apply_migrations(db)
+    return db
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_add_theme_batch_keeps_every_theme_of_a_repeated_document():
+    """UPDATE ... FROM applies one join row per target row: pairs must be grouped."""
+    import uuid
+
+    from src.storage.repository import DocumentRepository
+
+    db = await _live_db()
+    doc_id = f"doc_dup_{uuid.uuid4().hex[:8]}"
+    await db.execute(
+        "INSERT INTO documents (id, platform, url, timestamp, author_id, author_name, content)"
+        " VALUES ($1, 'news', 'u', NOW(), 'a', 'a', 'c')",
+        doc_id,
+    )
+    try:
+        await DocumentRepository(db).add_theme_batch([(doc_id, "theme_x"), (doc_id, "theme_y")])
+        ids = await db.fetchval("SELECT theme_ids FROM documents WHERE id = $1", doc_id)
+        assert sorted(ids) == ["theme_x", "theme_y"]
+    finally:
+        await db.execute("DELETE FROM documents WHERE id = $1", doc_id)
+        await db.close()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_nearest_centroids_skips_past_many_soft_deleted_neighbours():
+    """More deleted themes near the query than hnsw.ef_search (40): the live one still returns.
+
+    pgvector >= 0.8 continues the HNSW scan past filtered rows (hnsw.iterative_scan;
+    the 1.0 default is strict_order), so `deleted_at IS NULL` cannot starve it.
+    """
+    import uuid
+
+    from src.themes.repository import ThemeRepository, _centroid_to_pgvector
+
+    db = await _live_db()
+    rng = np.random.default_rng(5)
+    query = rng.standard_normal(768).astype(np.float32)
+    tag = uuid.uuid4().hex[:8]
+    rows = [
+        (f"theme_del_{tag}_{i}", query + 0.01 * rng.standard_normal(768), True) for i in range(60)
+    ] + [(f"theme_live_{tag}", rng.standard_normal(768), False)]
+    for theme_id, centroid, deleted in rows:
+        await db.execute(
+            "INSERT INTO themes (theme_id, name, centroid, deleted_at)"
+            " VALUES ($1, $1, $2::vector, CASE WHEN $3 THEN NOW() END)",
+            theme_id,
+            _centroid_to_pgvector(centroid),
+            deleted,
+        )
+    try:
+        theme_ids, _ = await ThemeRepository(db).nearest_centroids([query], 1)
+        live = await db.fetchval("SELECT count(*) FROM themes WHERE deleted_at IS NULL")
+        assert len(theme_ids) == 1 if live else not theme_ids
+        assert not any(t.startswith(f"theme_del_{tag}") for t in theme_ids)
+    finally:
+        await db.execute("DELETE FROM themes WHERE theme_id LIKE $1", f"theme_%_{tag}%")
         await db.close()

@@ -276,7 +276,9 @@ class AssertionRepository:
         A link repeated in ``links`` keeps its last value, as sequential
         upserts would (one INSERT ... ON CONFLICT cannot touch a row twice).
         """
-        unique = list({(link.assertion_id, link.claim_id): link for link in links}.values())
+        by_key = {(link.assertion_id, link.claim_id): link for link in links}
+        # Insert (and so lock) in key order: concurrent batches cannot deadlock.
+        unique = [by_key[key] for key in sorted(by_key)]
         if not unique:
             return []
         rows = await self._db.fetch(

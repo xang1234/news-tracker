@@ -723,20 +723,35 @@ class DocumentRepository:
         result = await self._db.fetchval(sql, doc_id, theme_ids)
         return result is not None
 
-    async def add_theme_batch(self, assignments: list[tuple[str, str]]) -> None:
-        """``update_themes`` for many (doc_id, theme_id) pairs in one statement."""
+    async def add_theme_batch(
+        self,
+        assignments: list[tuple[str, str]],
+        *,
+        conn: asyncpg.Connection | None = None,
+    ) -> None:
+        """``update_themes`` for many (doc_id, theme_id) pairs in one statement.
+
+        Pairs are grouped per document (an UPDATE ... FROM applies only one
+        join row to a target row) and rows are locked in id order, so
+        concurrent batches cannot deadlock.
+        """
         if not assignments:
             return
         sql = """
             UPDATE documents AS d
             SET theme_ids = (
-                SELECT ARRAY(SELECT DISTINCT unnest(d.theme_ids || ARRAY[v.theme_id]))
+                SELECT ARRAY(SELECT DISTINCT unnest(d.theme_ids || v.theme_ids))
             ),
             updated_at = NOW()
-            FROM unnest($1::text[], $2::text[]) AS v(id, theme_id)
+            FROM (
+                SELECT id, array_agg(theme_id) AS theme_ids
+                FROM unnest($1::text[], $2::text[]) AS u(id, theme_id)
+                GROUP BY id
+                ORDER BY id
+            ) AS v
             WHERE d.id = v.id
         """
-        await self._db.execute(
+        await (conn or self._db).execute(
             sql, [doc_id for doc_id, _ in assignments], [tid for _, tid in assignments]
         )
 

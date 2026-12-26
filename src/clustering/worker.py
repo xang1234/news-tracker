@@ -14,6 +14,7 @@ per-document assignment using pre-computed centroids in the themes table.
 """
 
 import asyncio
+import contextlib
 import time
 from typing import Any
 
@@ -232,6 +233,8 @@ class ClusteringWorker:
 
         handled: list[str] = []  # message ids to ack
         assigned: list[tuple[ClusteringJob, str, float]] = []
+        jobs: list[tuple[ClusteringJob, str]] = []  # (job, idempotency key we set)
+        retry_singly: list[ClusteringJob] = []
         try:
             # --- Idempotency check ---
             idem_keys = [
@@ -242,7 +245,6 @@ class ClusteringWorker:
                 pipe.set(key, "1", nx=True, ex=_IDEMPOTENCY_TTL)
             claimed = await pipe.execute()
 
-            jobs: list[tuple[ClusteringJob, str]] = []
             for job, key, was_set in zip(batch, idem_keys, claimed, strict=True):
                 if was_set:
                     jobs.append((job, key))
@@ -353,31 +355,53 @@ class ClusteringWorker:
                     similarity=round(similarity, 4),
                 )
 
-            # --- Persist: theme_ids per doc, then centroid + document_count per theme ---
-            await self._doc_repo.add_theme_batch(
-                [(job.document_id, theme_id) for job, theme_id, _ in assigned]
-            )
-            await self._theme_repo.apply_assignments(
-                [
-                    (theme_ids[i], decay, delta, count)
-                    for i, (count, decay, delta) in touched.items()
-                ]
-            )
+            # --- Persist in one transaction: theme_ids per doc, then centroid +
+            # document_count per theme, so a failed batch leaves nothing behind ---
+            if assigned:
+                async with self._database.transaction() as conn:
+                    await self._doc_repo.add_theme_batch(
+                        [(job.document_id, theme_id) for job, theme_id, _ in assigned],
+                        conn=conn,
+                    )
+                    await self._theme_repo.apply_assignments(
+                        [
+                            (theme_ids[i], decay, delta, count)
+                            for i, (count, decay, delta) in touched.items()
+                        ],
+                        conn=conn,
+                    )
             handled.extend(job.message_id for job, _, _ in assigned)
 
         except Exception as e:
             done = set(handled)
             failed = [job for job in batch if job.message_id not in done]
-            logger.error(
-                "Error processing clustering batch",
-                document_ids=[job.document_id for job in failed],
-                error=str(e),
-            )
-            for job in failed:
-                metrics.record_clustering_error(type(e).__name__)
-                await self._queue.nack(job.message_id, str(e))
             assigned = []
-            errors = len(failed)
+            errors = 0
+            # Free the failed jobs' idempotency keys: a retry (below, or a DLQ
+            # replay) must not be skipped as "already processed" for 7 days.
+            keys = [key for job, key in jobs if job.message_id not in done]
+            if keys:
+                with contextlib.suppress(Exception):
+                    await self._redis.delete(*keys)
+            if len(batch) > 1:
+                # One bad job must not fail, and dead-letter, the whole batch:
+                # retry its jobs one at a time, as before batching.
+                logger.warning(
+                    "Clustering batch failed, retrying its jobs one at a time",
+                    jobs=len(failed),
+                    error=str(e),
+                )
+                retry_singly = failed
+            else:
+                logger.error(
+                    "Error processing clustering batch",
+                    document_ids=[job.document_id for job in failed],
+                    error=str(e),
+                )
+                for job in failed:
+                    metrics.record_clustering_error(type(e).__name__)
+                    await self._queue.nack(job.message_id, str(e))
+                errors = len(failed)
         else:
             errors = 0
             if self._narrative_queue is not None and assigned:
@@ -410,6 +434,8 @@ class ClusteringWorker:
             errors=errors,
             elapsed_seconds=round(elapsed, 2),
         )
+        for job in retry_singly:
+            await self._process_batch([job])
 
     @staticmethod
     def _get_embedding(doc: Any, embedding_model: str) -> list[float] | None:
