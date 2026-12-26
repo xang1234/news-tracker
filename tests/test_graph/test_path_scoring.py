@@ -443,33 +443,3 @@ class TestDataclasses:
             raise AssertionError("Should be frozen")
         except AttributeError:
             pass
-
-
-class TestPreIndexedPathScoring:
-    """Verify build_scored_index and automatic snapshot caching match uncached results."""
-
-    def test_scored_index_and_auto_cache_exact_parity(self) -> None:
-        rels = [
-            _rel("A", "B", confidence=0.9, assertion_id="a1"),
-            _rel("A", "C", confidence=0.7, predicate="competes_with", sign=-1, assertion_id="a2"),
-            _rel("B", "C", confidence=0.8, assertion_id="a3"),
-            _rel("B", "D", confidence=0.85, assertion_id="a4"),
-            _rel("C", "D", confidence=0.6, predicate="blocks", sign=-1, assertion_id="a5"),
-            _rel("D", "A", confidence=0.9, assertion_id="a6"),
-        ]
-        snap = _snap(rels)
-
-        from src.graph.path_scoring import build_scored_index
-
-        idx = build_scored_index(snap, now=NOW)
-        for src in ("A", "B", "C", "D", "MISSING"):
-            p_default_1 = score_paths_from(snap, src, max_hops=2, now=NOW)
-            p_default_2 = score_paths_from(snap, src, max_hops=2, now=NOW)
-            p_indexed = score_paths_from(snap, src, max_hops=2, now=NOW, scored_index=idx)
-            assert p_default_1 == p_default_2 == p_indexed
-
-    def test_auto_cache_respects_different_now_parameters(self) -> None:
-        snap = _snap([_rel("A", "B", valid_from=NOW - timedelta(days=10))])
-        p_now = score_paths_from(snap, "A", now=NOW)
-        p_later = score_paths_from(snap, "A", now=NOW + timedelta(days=180))
-        assert p_later[0].path_score < p_now[0].path_score

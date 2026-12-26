@@ -11,9 +11,10 @@ persisted to ``backtest_runs.results`` JSONB via BacktestRunRepository.
 
 from __future__ import annotations
 
-import bisect
 import logging
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -27,17 +28,8 @@ from src.backtest.model_versions import (
     create_version_from_settings,
 )
 from src.backtest.point_in_time import PointInTimeService
-from src.factors.regimes import (
-    DEFAULT_LOOKBACK_DAYS as FACTOR_LOOKBACK_DAYS,
-)
-from src.factors.regimes import (
-    FactorRegimeService,
-    _context_from_observations,
-    _matching_series,
-)
-from src.factors.relevance import extract_theme_factor_tags
-from src.factors.repository import FactorRepository, _record_to_observation
-from src.factors.schemas import FactorObservation, FactorSeries
+from src.factors.regimes import FactorRegimeService
+from src.factors.repository import FactorRepository
 from src.storage.database import Database
 from src.themes.ranking import RankingStrategy, ThemeRankingService
 from src.themes.repository import ThemeRepository
@@ -259,14 +251,7 @@ class BacktestEngine:
             trading_days = self._trading_days(start_date, end_date)
             daily_results: list[DailyBacktestResult] = []
 
-            if trading_days and self._can_use_bulk_preload():
-                daily_results = await self._run_preloaded(
-                    trading_days=trading_days,
-                    strategy=strategy,
-                    top_n=top_n,
-                    horizon=horizon,
-                )
-            else:
+            async with self._replay_windows(trading_days):
                 for i, day in enumerate(trading_days):
                     if i > 0 and i % 50 == 0:
                         logger.info(
@@ -336,263 +321,27 @@ class BacktestEngine:
                 logger.exception("Failed to mark backtest run as failed")
             raise
 
-    def _can_use_bulk_preload(self) -> bool:
-        """Use bulk SQL preload unless PIT/price services were instance-mocked."""
-        return (
-            "get_themes_as_of" not in self._pit.__dict__
-            and "get_metrics_as_of" not in self._pit.__dict__
-            and "get_forward_returns" not in self._price_feed.__dict__
-        )
+    @asynccontextmanager
+    async def _replay_windows(self, trading_days: list[date]) -> AsyncIterator[None]:
+        """Bulk-load the theme metrics and cached prices the replay will read.
 
-    async def _preload_factor_data(
-        self,
-        first_day: date,
-        last_day: date,
-        max_as_of: datetime,
-    ) -> tuple[list[FactorSeries], dict[str, list[FactorObservation]]] | None:
-        """Preload active factor series and observations for the backtest window.
-
-        Returns None if factor regime methods were instance-mocked (caller falls
-        back to calling ``self._factor_regimes.build_ranked_context_map``).
+        Each window answers the same per-day queries ``_process_day`` already
+        makes, from one read instead of one per theme or ticker, and falls back
+        to the database for anything outside it, so results do not change.
         """
-        if (
-            "build_ranked_context_map" in self._factor_regimes.__dict__
-            or "build_context_map" in self._factor_regimes.__dict__
-        ):
-            return None
-
-        active_series = await self._factor_regimes._repository.list_series(active_only=True)
-        if not active_series:
-            return ([], {})
-
-        factor_ids = [s.factor_id for s in active_series]
-        obs_start = first_day - timedelta(days=FACTOR_LOOKBACK_DAYS)
-        rows = await self._db.fetch(
-            """
-            SELECT *
-            FROM factor_observations
-            WHERE factor_id = ANY($1::text[])
-              AND observation_date >= $2
-              AND observation_date <= $3
-              AND available_at <= $4
-            ORDER BY factor_id, observation_date ASC, available_at DESC, fetched_at DESC
-            """,
-            factor_ids,
-            obs_start,
-            last_day,
-            max_as_of,
-        )
-        obs_by_factor: dict[str, list[FactorObservation]] = {}
-        for row in rows:
-            obs = _record_to_observation(row)
-            obs_by_factor.setdefault(obs.factor_id, []).append(obs)
-        return (active_series, obs_by_factor)
-
-    @staticmethod
-    def _build_preloaded_factor_context_map(
-        top_ranked: list[Any],
-        as_of: datetime,
-        active_series: list[FactorSeries],
-        obs_by_factor: dict[str, list[FactorObservation]],
-        theme_matching_cache: dict[str, list[FactorSeries]],
-        max_factors_per_theme: int = 5,
-    ) -> dict[str, list[dict[str, Any]]]:
-        """Resolve point-in-time factor contexts from preloaded observations."""
-        if not active_series or not top_ranked:
-            return {}
-
-        start = as_of.date() - timedelta(days=FACTOR_LOOKBACK_DAYS)
-        end = as_of.date()
-
-        # Gather unique matched factor IDs for today's top_ranked themes
-        needed_factor_ids: set[str] = set()
-        for rt in top_ranked:
-            tid = rt.theme_id
-            matched = theme_matching_cache.get(tid)
-            if matched is None:
-                matched = _matching_series(active_series, extract_theme_factor_tags(rt.theme))
-                theme_matching_cache[tid] = matched
-            for s in matched:
-                needed_factor_ids.add(s.factor_id)
-
-        # For each needed factor, take the latest visible observation per
-        # observation_date in [start, end] with available_at <= as_of, then last 2 dates.
-        latest_per_factor: dict[str, list[FactorObservation]] = {}
-        for fid in needed_factor_ids:
-            all_obs = obs_by_factor.get(fid)
-            if not all_obs:
-                continue
-            latest_by_date: dict[date, FactorObservation] = {}
-            for obs in all_obs:
-                if obs.observation_date < start:
-                    continue
-                if obs.observation_date > end:
-                    break
-                if obs.available_at > as_of:
-                    continue
-                # Rows are ordered by available_at DESC, fetched_at DESC per date,
-                # so the first visible entry for each observation_date is the latest.
-                if obs.observation_date not in latest_by_date:
-                    latest_by_date[obs.observation_date] = obs
-            if latest_by_date:
-                ordered_dates = sorted(latest_by_date.keys())[-2:]
-                latest_per_factor[fid] = [latest_by_date[d] for d in ordered_dates]
-
-        context_map: dict[str, list[dict[str, Any]]] = {}
-        for rt in top_ranked:
-            contexts = []
-            for series in theme_matching_cache[rt.theme_id]:
-                observations = latest_per_factor.get(series.factor_id, [])
-                if observations:
-                    contexts.append(_context_from_observations(series, observations).to_dict())
-                if len(contexts) >= max_factors_per_theme:
-                    break
-            context_map[rt.theme_id] = contexts
-        return context_map
-
-    async def _run_preloaded(
-        self,
-        trading_days: list[date],
-        strategy: RankingStrategy,
-        top_n: int,
-        horizon: int,
-    ) -> list[DailyBacktestResult]:
-        """Replay all trading days using 3 bulk SQL preloads + O(log D) bisect."""
-        first_day = trading_days[0]
-        last_day = trading_days[-1]
-        lookback_days = self._config.backtest_lookback_days
+        if not trading_days:
+            yield
+            return
+        first, last = trading_days[0], trading_days[-1]
         horizons = self._config.default_forward_horizons
         max_horizon = max(horizons) if horizons else 20
-
-        max_as_of = datetime(last_day.year, last_day.month, last_day.day, 23, 59, 59, tzinfo=UTC)
-        metrics_start = first_day - timedelta(days=lookback_days)
-        prices_end = last_day + timedelta(days=max_horizon * 2)
-
-        all_themes = await self._pit.preload_themes_window(max_as_of)
-        metrics_index = await self._pit.preload_metrics_window(metrics_start, last_day)
-        prices_index = await self._price_feed.preload_prices_window(first_day, prices_end)
-        factor_data = await self._preload_factor_data(first_day, last_day, max_as_of)
-        theme_matching_cache: dict[str, list[FactorSeries]] = {}
-
-        daily_results: list[DailyBacktestResult] = []
-        for i, day in enumerate(trading_days):
-            if i > 0 and i % 50 == 0:
-                logger.info(
-                    "Backtest progress: day %d/%d (%s)",
-                    i,
-                    len(trading_days),
-                    day,
-                )
-
-            as_of = datetime(day.year, day.month, day.day, 23, 59, 59, tzinfo=UTC)
-
-            # Active themes as-of end-of-day UTC (same ordering & limit=100 as get_themes_as_of)
-            active_themes = [
-                t
-                for t in all_themes
-                if t.created_at <= as_of and (t.deleted_at is None or t.deleted_at > as_of)
-            ][:100]
-
-            if not active_themes:
-                daily_results.append(DailyBacktestResult(date=day, theme_count=0))
-                continue
-
-            # Point-in-time latest metric per active theme via bisect_right
-            min_metric_date = day - timedelta(days=lookback_days)
-            metrics_map: dict[str, ThemeMetricsSchema] = {}
-            for theme in active_themes:
-                entry = metrics_index.get(theme.theme_id)
-                if entry is None:
-                    continue
-                dlist, mlist = entry
-                pos = bisect.bisect_right(dlist, day) - 1
-                if pos >= 0 and dlist[pos] >= min_metric_date:
-                    metrics_map[theme.theme_id] = mlist[pos]
-
-            ranked = self._ranking.rank_themes(active_themes, metrics_map, strategy)
-            top_ranked = ranked[:top_n]
-            if not top_ranked:
-                daily_results.append(DailyBacktestResult(date=day, theme_count=len(active_themes)))
-                continue
-
-            if factor_data is None:
-                factor_context_map = await self._factor_regimes.build_ranked_context_map(
-                    top_ranked,
-                    as_of=as_of,
-                )
-            else:
-                active_series, obs_by_factor = factor_data
-                factor_context_map = self._build_preloaded_factor_context_map(
-                    top_ranked,
-                    as_of,
-                    active_series,
-                    obs_by_factor,
-                    theme_matching_cache,
-                )
-
-            ranked_snapshots = [
-                {
-                    "theme_id": rt.theme_id,
-                    "score": round(rt.score, 6),
-                    "tier": rt.tier,
-                    "name": rt.theme.name,
-                    "lifecycle_stage": rt.theme.lifecycle_stage,
-                    "top_tickers": rt.theme.top_tickers[:3],
-                    "factor_context": factor_context_map.get(rt.theme_id, []),
-                }
-                for rt in top_ranked
-            ]
-
-            tickers: list[str] = []
-            seen: set[str] = set()
-            for rt in top_ranked:
-                for ticker in rt.theme.top_tickers[:3]:
-                    if ticker not in seen and len(tickers) < 20:
-                        tickers.append(ticker)
-                        seen.add(ticker)
-
-            if not tickers:
-                daily_results.append(
-                    DailyBacktestResult(
-                        date=day,
-                        ranked_themes=ranked_snapshots,
-                        theme_count=len(active_themes),
-                    )
-                )
-                continue
-
-            fwd_returns = await self._price_feed.get_forward_returns_from_preloaded(
-                prices_index,
-                tickers,
-                day,
-                horizons=horizons,
-            )
-
-            horizon_returns = []
-            for ticker in tickers:
-                ret = fwd_returns.get(ticker, {}).get(horizon)
-                if ret is not None:
-                    horizon_returns.append(ret)
-
-            top_n_avg_return: float | None = None
-            direction_correct: bool | None = None
-            if horizon_returns:
-                top_n_avg_return = sum(horizon_returns) / len(horizon_returns)
-                direction_correct = top_n_avg_return > 0
-
-            daily_results.append(
-                DailyBacktestResult(
-                    date=day,
-                    ranked_themes=ranked_snapshots,
-                    ticker_returns=fwd_returns,
-                    top_n_tickers=tickers,
-                    top_n_avg_return=top_n_avg_return,
-                    direction_correct=direction_correct,
-                    theme_count=len(active_themes),
-                )
-            )
-
-        return daily_results
+        async with (
+            self._pit.metrics_window(
+                first - timedelta(days=self._config.backtest_lookback_days), last
+            ),
+            self._price_feed.cache_window(first, last + timedelta(days=max_horizon * 2)),
+        ):
+            yield
 
     async def _process_day(
         self,

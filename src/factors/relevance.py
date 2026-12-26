@@ -99,8 +99,8 @@ def normalise_factor_tag(value: str) -> str:
 
 def _theme_text(theme: ThemeWithFactorTags) -> str:
     text_parts = [
-        getattr(theme, "name", None) or "",
-        getattr(theme, "description", None) or "",
+        getattr(theme, "name", ""),
+        getattr(theme, "description", ""),
         " ".join(str(keyword) for keyword in getattr(theme, "top_keywords", []) or []),
         " ".join(str(ticker) for ticker in getattr(theme, "top_tickers", []) or []),
     ]

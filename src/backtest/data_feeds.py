@@ -6,9 +6,12 @@ applied at the I/O boundary (before yfinance download) via asyncio.Semaphore.
 """
 
 import asyncio
-import bisect
 import logging
+from bisect import bisect_left, bisect_right
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import date, timedelta
+from operator import itemgetter
 from typing import Any
 
 from src.backtest.config import BacktestConfig
@@ -16,105 +19,7 @@ from src.storage.database import Database
 
 logger = logging.getLogger(__name__)
 
-
-def _expected_weekdays(start: date, end: date) -> list[date]:
-    """Return weekday dates (Mon-Fri) in [start, end] inclusive."""
-    if start > end:
-        return []
-    days: list[date] = []
-    current = start
-    while current <= end:
-        if current.weekday() < 5:
-            days.append(current)
-        current += timedelta(days=1)
-    return days
-
-
-def _prev_weekday(day: date) -> date:
-    """Return the immediately preceding weekday (Mon-Fri)."""
-    return day - timedelta(days=3 if day.weekday() == 0 else 1)
-
-
-def _next_weekday(day: date) -> date:
-    """Return the immediately following weekday (Mon-Fri)."""
-    return day + timedelta(days=3 if day.weekday() == 4 else 1)
-
-
-def _find_missing_trading_dates(
-    start: date,
-    end: date,
-    cached_dates: set[date],
-    all_cached_dates: set[date] | None = None,
-) -> list[date]:
-    """Return missing weekday dates in [start, end], ignoring weekends and holidays.
-
-    Markets are closed on weekends and single-weekday holidays. A single missing
-    weekday whose immediately preceding and following weekdays are present in
-    ``all_cached_dates`` (or ``cached_dates``) is treated as a market holiday
-    rather than a cache miss.
-    """
-    weekdays = _expected_weekdays(start, end)
-    if not weekdays:
-        return []
-    if not cached_dates:
-        return weekdays
-
-    lookup = all_cached_dates if all_cached_dates is not None else cached_dates
-    missing: list[date] = []
-    for i, day in enumerate(weekdays):
-        if day in cached_dates:
-            continue
-        prev_wd = _prev_weekday(day)
-        next_wd = _next_weekday(day)
-        if prev_wd in lookup and next_wd in lookup:
-            continue
-        if i == 0 and len(weekdays) >= 3 and next_wd in lookup and weekdays[1] in cached_dates:
-            continue
-        missing.append(day)
-    return missing
-
-
-def _has_missing_trading_dates_sorted(
-    pdates: list[date],
-    start: date,
-    end: date,
-) -> bool:
-    """Fast O(window) check for missing non-holiday weekdays in a sorted date list."""
-    lo = bisect.bisect_left(pdates, start)
-    hi = bisect.bisect_right(pdates, end)
-    if lo >= hi:
-        return bool(_expected_weekdays(start, end))
-
-    # 1. Leading gap before pdates[lo]
-    first_cached = pdates[lo]
-    if first_cached > start:
-        lead = _expected_weekdays(start, first_cached - timedelta(days=1))
-        if len(lead) > 1:
-            return True
-        if len(lead) == 1:
-            gap_day = lead[0]
-            has_prev = lo > 0 and pdates[lo - 1] == _prev_weekday(gap_day)
-            has_next_series = hi - lo >= 2 and first_cached == _next_weekday(gap_day)
-            if not (has_prev or has_next_series):
-                return True
-
-    # 2. Interior gaps between adjacent cached trading days (weekend=3d, 3-day holiday=4d)
-    for k in range(lo, hi - 1):
-        if (pdates[k + 1] - pdates[k]).days > 4:
-            return True
-
-    # 3. Trailing gap after pdates[hi - 1]
-    last_cached = pdates[hi - 1]
-    if last_cached < end:
-        trail = _expected_weekdays(last_cached + timedelta(days=1), end)
-        if len(trail) > 1:
-            return True
-        if len(trail) == 1:
-            gap_day = trail[0]
-            if not (hi < len(pdates) and pdates[hi] == _next_weekday(gap_day)):
-                return True
-
-    return False
+_BY_DATE = itemgetter("date")
 
 
 class PriceDataFeed:
@@ -128,6 +33,34 @@ class PriceDataFeed:
         self._db = database
         self._config = config or BacktestConfig()
         self._semaphore = asyncio.Semaphore(1)
+        self._window: tuple[date, date, dict[str, list[dict[str, Any]]]] | None = None
+
+    @asynccontextmanager
+    async def cache_window(self, start: date, end: date) -> AsyncIterator[None]:
+        """Serve ``_get_cached`` from one bulk read of price_cache in [start, end].
+
+        The window holds exactly the table's rows, so reads inside it match
+        ``_get_cached`` row for row. The first ``_fetch_and_cache`` write closes
+        it, because from then on only the table is current.
+        """
+        rows = await self._db.fetch(
+            """
+            SELECT ticker, date, open, high, low, close, volume
+            FROM price_cache
+            WHERE date >= $1 AND date <= $2
+            ORDER BY ticker, date ASC
+            """,
+            start,
+            end,
+        )
+        by_ticker: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            by_ticker.setdefault(row["ticker"], []).append(_price_row(row))
+        self._window = (start, end, by_ticker)
+        try:
+            yield
+        finally:
+            self._window = None
 
     async def get_ohlcv(
         self,
@@ -155,128 +88,26 @@ class PriceDataFeed:
         cached = await self._get_cached(ticker, start, end)
         cached_dates = {row["date"] for row in cached}
 
-        # Determine missing trading dates (skip weekends and interior single-day holidays)
-        missing_dates = _find_missing_trading_dates(start, end, cached_dates)
+        # Determine missing dates
+        all_dates = set()
+        current = start
+        while current <= end:
+            all_dates.add(current)
+            current += timedelta(days=1)
+
+        missing_dates = all_dates - cached_dates
 
         if missing_dates and self._config.price_cache_enabled:
             # Fetch from yfinance and cache
             min_missing = min(missing_dates)
             max_missing = max(missing_dates)
             fetched = await self._fetch_and_cache(ticker, min_missing, max_missing)
-            if fetched:
-                by_date = {row["date"]: row for row in cached}
-                for row in fetched:
-                    by_date[row["date"]] = row
-                cached = list(by_date.values())
+            cached.extend(fetched)
 
         # Filter to requested range and sort
         result = [row for row in cached if start <= row["date"] <= end]
         result.sort(key=lambda r: r["date"])
         return result
-
-    async def preload_prices_window(
-        self,
-        start: date,
-        end: date,
-    ) -> dict[str, tuple[list[date], list[float]]]:
-        """Bulk-load cached closing prices for all tickers in [start, end].
-
-        Returns:
-            Dict mapping upper-cased ticker -> (sorted_dates, aligned_closes)
-            for O(log D) bisect forward-return lookups during backtest replay.
-        """
-        sql = """
-            SELECT ticker, date, close
-            FROM price_cache
-            WHERE date >= $1 AND date <= $2
-            ORDER BY ticker, date ASC
-        """
-        rows = await self._db.fetch(sql, start, end)
-        dates_by_ticker: dict[str, list[date]] = {}
-        closes_by_ticker: dict[str, list[float]] = {}
-        for row in rows:
-            ticker = row["ticker"].upper()
-            dates_by_ticker.setdefault(ticker, []).append(row["date"])
-            closes_by_ticker.setdefault(ticker, []).append(float(row["close"]))
-
-        return {
-            ticker: (dates_by_ticker[ticker], closes_by_ticker[ticker])
-            for ticker in dates_by_ticker
-        }
-
-    @staticmethod
-    def merge_ohlcv_into_preloaded(
-        preloaded: dict[str, tuple[list[date], list[float]]],
-        ticker: str,
-        rows: list[dict[str, Any]],
-    ) -> None:
-        """Merge newly fetched OHLCV rows into a preloaded price index."""
-        if not rows:
-            return
-        key = ticker.upper()
-        existing = preloaded.get(key)
-        merged: dict[date, float] = {}
-        if existing is not None:
-            for d, c in zip(existing[0], existing[1], strict=True):
-                merged[d] = c
-        for row in rows:
-            merged[row["date"]] = float(row["close"])
-        sorted_dates = sorted(merged.keys())
-        preloaded[key] = (sorted_dates, [merged[d] for d in sorted_dates])
-
-    async def get_forward_returns_from_preloaded(
-        self,
-        preloaded: dict[str, tuple[list[date], list[float]]],
-        tickers: list[str],
-        as_of: date,
-        horizons: list[int] | None = None,
-    ) -> dict[str, dict[int, float | None]]:
-        """Compute forward returns from a preloaded price index via bisect.
-
-        Matches ``get_forward_returns()`` semantics exactly, including
-        yfinance backfill when ``price_cache_enabled`` is True and a ticker
-        has genuine missing weekday data in ``[as_of, as_of + 2 * max_horizon]``.
-        """
-        horizons = horizons or self._config.default_forward_horizons
-        max_horizon = max(horizons) if horizons else 20
-        end = as_of + timedelta(days=max_horizon * 2)
-
-        results: dict[str, dict[int, float | None]] = {}
-        for ticker in tickers:
-            key = ticker.upper()
-            series = preloaded.get(key)
-
-            if self._config.price_cache_enabled:
-                if series is None:
-                    needs_fetch = bool(_expected_weekdays(as_of, end))
-                else:
-                    needs_fetch = _has_missing_trading_dates_sorted(series[0], as_of, end)
-                if needs_fetch:
-                    fetched = await self.get_ohlcv(ticker, as_of, end)
-                    self.merge_ohlcv_into_preloaded(preloaded, ticker, fetched)
-                    series = preloaded.get(key)
-
-            if series is None:
-                results[ticker] = dict.fromkeys(horizons)
-                continue
-
-            pdates, pcloses = series
-            lo = bisect.bisect_left(pdates, as_of)
-            hi = bisect.bisect_right(pdates, end)
-            if lo >= hi:
-                results[ticker] = dict.fromkeys(horizons)
-                continue
-
-            base_price = pcloses[lo]
-            returns: dict[int, float | None] = {}
-            for h in horizons:
-                if lo + h < hi and base_price > 0:
-                    returns[h] = (pcloses[lo + h] - base_price) / base_price
-                else:
-                    returns[h] = None
-            results[ticker] = returns
-
-        return results
 
     async def get_forward_returns(
         self,
@@ -329,6 +160,11 @@ class PriceDataFeed:
         end: date,
     ) -> list[dict[str, Any]]:
         """Fetch cached OHLCV rows from the database."""
+        window = self._window
+        if window is not None and window[0] <= start and end <= window[1]:
+            rows = window[2].get(ticker, [])
+            lo = bisect_left(rows, start, key=_BY_DATE)
+            return rows[lo : bisect_right(rows, end, lo, key=_BY_DATE)]
         sql = """
             SELECT ticker, date, open, high, low, close, volume
             FROM price_cache
@@ -336,18 +172,7 @@ class PriceDataFeed:
             ORDER BY date ASC
         """
         rows = await self._db.fetch(sql, ticker, start, end)
-        return [
-            {
-                "ticker": row["ticker"],
-                "date": row["date"],
-                "open": row["open"],
-                "high": row["high"],
-                "low": row["low"],
-                "close": row["close"],
-                "volume": row["volume"],
-            }
-            for row in rows
-        ]
+        return [_price_row(row) for row in rows]
 
     async def _fetch_and_cache(
         self,
@@ -367,20 +192,13 @@ class PriceDataFeed:
                 end,
             )
 
-        # Store in cache in a single bulk unnest upsert
+        # Store in cache
         if rows:
+            self._window = None  # the table is about to diverge from the preloaded window
+        for row in rows:
             sql = """
                 INSERT INTO price_cache (ticker, date, open, high, low, close, volume)
-                SELECT ticker, dt, o, h, l, c, v
-                FROM unnest(
-                    $1::text[],
-                    $2::date[],
-                    $3::real[],
-                    $4::real[],
-                    $5::real[],
-                    $6::real[],
-                    $7::bigint[]
-                ) AS t(ticker, dt, o, h, l, c, v)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
                 ON CONFLICT (ticker, date) DO UPDATE SET
                     open = EXCLUDED.open,
                     high = EXCLUDED.high,
@@ -391,13 +209,13 @@ class PriceDataFeed:
             """
             await self._db.execute(
                 sql,
-                [row["ticker"] for row in rows],
-                [row["date"] for row in rows],
-                [row["open"] for row in rows],
-                [row["high"] for row in rows],
-                [row["low"] for row in rows],
-                [row["close"] for row in rows],
-                [row["volume"] for row in rows],
+                row["ticker"],
+                row["date"],
+                row["open"],
+                row["high"],
+                row["low"],
+                row["close"],
+                row["volume"],
             )
 
         return rows
@@ -449,3 +267,15 @@ class PriceDataFeed:
             )
 
         return results
+
+
+def _price_row(row: Any) -> dict[str, Any]:
+    return {
+        "ticker": row["ticker"],
+        "date": row["date"],
+        "open": row["open"],
+        "high": row["high"],
+        "low": row["low"],
+        "close": row["close"],
+        "volume": row["volume"],
+    }
