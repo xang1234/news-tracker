@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import os
 import time
+import weakref
 from datetime import UTC, datetime
 
 import httpx
@@ -640,4 +642,71 @@ async def test_first_feed_yields_without_waiting_for_a_later_stalled_feed() -> N
     t0 = time.perf_counter()
     assert (await anext(raw_entries))["feed"].slug == "fast"
     assert time.perf_counter() - t0 < 0.5  # as soon as its feed is in, as before
+    await raw_entries.aclose()
+
+
+@pytest.mark.asyncio
+async def test_rate_limiter_cancelled_wait_returns_its_token() -> None:
+    limiter = RateLimiter(rate=600)  # one token per 100 ms
+    limiter._tokens = 0.0
+    limiter._last_update = time.monotonic()
+    waiter = asyncio.create_task(limiter.acquire())
+    await asyncio.sleep(0.01)
+    waiter.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await waiter
+
+    t0 = time.perf_counter()
+    await limiter.acquire()
+
+    # The cancelled caller's token came back: ~0.09 s left to wait, not ~0.19 s.
+    assert time.perf_counter() - t0 < 0.15
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_only_refilled_host_limiters_are_dropped() -> None:
+    feeds = {h: _feed(h, url=f"https://{h}.example.com/rss.xml") for h in ("a", "b", "c")}
+    for feed in feeds.values():
+        respx.get(feed.url).mock(return_value=httpx.Response(200, text=RSS_FEED))
+    adapter = FeedAdapter(feeds=[feeds["a"], feeds["b"]], rate_limit=60, now=_now, recency_days=7)
+
+    await _collect_docs(adapter)
+    adapter._feeds = [feeds["c"]]
+    await _collect_docs(adapter)
+    # a and b spent a token moments ago (refill 1/s): their buckets still matter.
+    assert sorted(adapter._host_limiters) == [f"{h}.example.com" for h in ("a", "b", "c")]
+
+    adapter._host_limiters["a.example.com"]._last_update -= 2  # a's bucket has refilled
+    await _collect_docs(adapter)
+    assert sorted(adapter._host_limiters) == ["b.example.com", "c.example.com"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_yielded_entries_and_content_are_released_before_the_cycle_ends() -> None:
+    first = _feed("first", url="https://one.example.com/rss.xml")
+    second = _feed("second", url="https://two.example.com/rss.xml")
+    for feed in (first, second):
+        respx.get(feed.url).mock(
+            return_value=httpx.Response(200, text=_rss((feed.slug, f"{feed.url}/a")))
+        )
+
+    class Content:  # weak-referenceable stand-in for the article text
+        pass
+
+    async def resolve_content(get, feed, entry, url):
+        return Content(), "feed"
+
+    adapter = FeedAdapter(feeds=[first, second], now=_now, recency_days=7)
+    adapter._resolve_content = resolve_content  # type: ignore[method-assign]
+    raw_entries = adapter._fetch_raw()
+    raw = await anext(raw_entries)
+    content, entry = weakref.ref(raw["content"]), weakref.ref(raw["entry"])
+    del raw
+
+    assert (await anext(raw_entries))["feed"].slug == "second"
+    gc.collect()
+    assert content() is None
+    assert entry() is None
     await raw_entries.aclose()

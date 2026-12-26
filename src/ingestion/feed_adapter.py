@@ -8,7 +8,7 @@ import contextlib
 import html
 import logging
 import re
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -98,6 +98,10 @@ class FeedAdapter(BaseAdapter):
 
     async def _fetch_raw(self) -> AsyncIterator[dict[str, Any]]:  # type: ignore[override,misc]
         feeds = self._enabled_feeds()
+        # A refilled limiter acts like a new one, so dropping it changes nothing and
+        # keeps the map to hosts used in about the last minute.
+        limiters = self._host_limiters
+        self._host_limiters = {h: lim for h, lim in limiters.items() if not lim.is_full()}
         slots = asyncio.Semaphore(self._max_concurrency)
         host_locks: dict[str, asyncio.Lock] = {}
         async with httpx.AsyncClient(timeout=self._fetch_timeout) as client:
@@ -111,14 +115,21 @@ class FeedAdapter(BaseAdapter):
                     async with slots:
                         return await client.get(url, headers=headers)
 
-            articles: dict[int, asyncio.Task[tuple[str, str]]] = {}
+            # Prefetched content by entry. The entry is kept with its task so its id
+            # can't be reused by another entry while the key is in the map.
+            articles: dict[int, tuple[Any, asyncio.Task[tuple[str, str]]]] = {}
 
-            def resolve(feed: Feed, entry: Any, url: str) -> asyncio.Task[tuple[str, str]]:
+            def prefetch(feed: Feed, entry: Any, url: str) -> None:
                 if id(entry) not in articles:
-                    articles[id(entry)] = asyncio.create_task(
-                        self._resolve_content(get, feed, entry, url)
-                    )
-                return articles[id(entry)]
+                    task = asyncio.create_task(self._resolve_content(get, feed, entry, url))
+                    articles[id(entry)] = (entry, task)
+
+            async def resolve(feed: Feed, entry: Any, url: str) -> tuple[str, str]:
+                # Taken out of the map, so yielded content isn't held to the cycle's end.
+                _, task = articles.pop(id(entry), (None, None))
+                if task is None:
+                    return await self._resolve_content(get, feed, entry, url)
+                return await task
 
             async def fetch(feed: Feed) -> _FeedOutcome:
                 outcome = await self._fetch_feed(get, feed)
@@ -128,18 +139,20 @@ class FeedAdapter(BaseAdapter):
                     # its URL first): that download is wasted, the result unchanged.
                     with contextlib.suppress(Exception):
                         for entry, url in self._likely_picks(feed, outcome[1]):
-                            resolve(feed, entry, url)
+                            prefetch(feed, entry, url)
                 return outcome
 
             # Feeds download concurrently: a stalled feed costs its own timeout
             # instead of delaying every feed queued behind it.
-            fetches = [asyncio.create_task(fetch(feed)) for feed in feeds]
+            pending = deque((feed, asyncio.create_task(fetch(feed))) for feed in feeds)
             try:
                 # The sequential loop runs unchanged, in feed order, awaiting each
                 # feed and its prefetched content: same picks, dedup, seen-entry
                 # cache, health and per-feed error handling as one feed at a time.
+                # A feed leaves ``pending`` when reached, so its body isn't held after.
                 seen_urls: set[str] = set()
-                for feed, fetching in zip(feeds, fetches, strict=True):
+                while pending:
+                    feed, fetching = pending.popleft()
                     response, entries, status, error = await fetching
                     if response is not None:
                         self._store_conditional_headers(feed, response)
@@ -156,7 +169,7 @@ class FeedAdapter(BaseAdapter):
                         logger.warning("RSS feed fetch failed for %s: %s", feed.slug, exc)
                         continue
             finally:
-                leftovers = [*fetches, *articles.values()]
+                leftovers = [task for _, task in (*pending, *articles.values())]
                 for task in leftovers:
                     task.cancel()  # unused fetches; a no-op on finished ones
                 await asyncio.gather(*leftovers, return_exceptions=True)

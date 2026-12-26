@@ -65,7 +65,17 @@ class RateLimiter:
 
         if wait_time > 0:
             logger.debug(f"Rate limited, waiting {wait_time:.2f}s")
-            await asyncio.sleep(wait_time)
+            try:
+                await asyncio.sleep(wait_time)
+            except asyncio.CancelledError:
+                # Hand the unused token back so later callers aren't slowed down.
+                self._tokens += 1
+                raise
+
+    def is_full(self) -> bool:
+        """Whether the bucket has refilled; a full limiter acts exactly like a new one."""
+        elapsed = time.monotonic() - self._last_update
+        return self._tokens + elapsed * (self.rate / 60.0) >= self.rate
 
 
 @dataclass
