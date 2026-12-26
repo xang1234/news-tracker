@@ -4,35 +4,29 @@ from __future__ import annotations
 
 import hashlib
 import json
-from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import redis.asyncio as redis
 import structlog
-from transformers import AutoModel, AutoTokenizer
 
-from src.embedding.config import EmbeddingConfig
+from src.embedding.config import EmbeddingConfig, ModelType
 from src.inference.runtime import (
-    ONNX_AVAILABLE,
-    TORCH_AVAILABLE,
     RuntimeSelection,
+    get_ort,
+    get_torch,
+    is_onnx_available,
+    is_torch_available,
     onnx_session_options,
-    ort,
     resolve_runtime,
-    torch,
 )
 
+if TYPE_CHECKING:
+    from transformers import AutoTokenizer
+
 logger = structlog.get_logger(__name__)
-
-
-class ModelType(str, Enum):
-    """Available embedding models."""
-
-    FINBERT = "finbert"
-    MINILM = "minilm"
 
 
 class EmbeddingService:
@@ -73,8 +67,9 @@ class EmbeddingService:
 
         runtime = self._resolve_runtime()
         if runtime.backend == "torch":
-            assert TORCH_AVAILABLE
-            self._device = torch.device(runtime.torch_device)
+            torch_mod = get_torch()
+            assert torch_mod is not None
+            self._device = torch_mod.device(runtime.torch_device)
         else:
             self._device = runtime.accelerator
 
@@ -91,7 +86,7 @@ class EmbeddingService:
             if (
                 self._config.backend == "auto"
                 and runtime.backend == "onnx"
-                and TORCH_AVAILABLE
+                and is_torch_available()
                 and not self._has_configured_onnx_models()
             ):
                 runtime = resolve_runtime(
@@ -122,13 +117,17 @@ class EmbeddingService:
             backend=runtime.backend,
         )
 
+        from transformers import AutoTokenizer
+
         tokenizer = AutoTokenizer.from_pretrained(
             tokenizer_source,
             model_max_length=max_length,
         )
 
         if runtime.backend == "torch":
-            assert TORCH_AVAILABLE
+            assert is_torch_available()
+            from transformers import AutoModel
+
             model = AutoModel.from_pretrained(model_name)
             model.to(device)
             model.eval()
@@ -169,7 +168,8 @@ class EmbeddingService:
         runtime: RuntimeSelection,
     ) -> Any:
         """Load an ONNX Runtime session for a pre-exported model."""
-        if not ONNX_AVAILABLE:
+        ort_mod = get_ort() if is_onnx_available() else None
+        if ort_mod is None:
             raise RuntimeError("ONNX backend selected but onnxruntime is not installed.")
 
         model_dir = self._onnx_model_dir(model_type)
@@ -184,7 +184,7 @@ class EmbeddingService:
                     "but could not find model.onnx."
                 )
 
-        return ort.InferenceSession(
+        return ort_mod.InferenceSession(
             str(model_file),
             sess_options=onnx_session_options(),
             providers=[runtime.onnx_provider or "CPUExecutionProvider"],
@@ -345,7 +345,8 @@ class EmbeddingService:
         max_length = 256 if model_type == ModelType.MINILM else self._config.max_sequence_length
 
         if runtime.backend == "torch":
-            assert TORCH_AVAILABLE
+            torch_mod = get_torch()
+            assert torch_mod is not None
             inputs = tokenizer(
                 texts,
                 return_tensors="pt",
@@ -356,7 +357,7 @@ class EmbeddingService:
             device = self.device
             inputs = {k: v.to(device) for k, v in inputs.items()}
 
-            with torch.no_grad():
+            with torch_mod.no_grad():
                 outputs = model(**inputs)
 
             attention_mask = inputs["attention_mask"]
@@ -364,8 +365,8 @@ class EmbeddingService:
             input_mask_expanded = (
                 attention_mask.unsqueeze(-1).expand(token_embeddings.size()).float()
             )
-            sum_embeddings = torch.sum(token_embeddings * input_mask_expanded, dim=1)
-            sum_mask = torch.clamp(input_mask_expanded.sum(dim=1), min=1e-9)
+            sum_embeddings = torch_mod.sum(token_embeddings * input_mask_expanded, dim=1)
+            sum_mask = torch_mod.clamp(input_mask_expanded.sum(dim=1), min=1e-9)
             embedding = sum_embeddings / sum_mask
             return embedding.cpu().numpy()
 

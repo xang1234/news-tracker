@@ -454,10 +454,12 @@ class ProcessingService:
 
         for msg_id, doc in batch:
             try:
-                # Stage 1: Preprocessing
+                # Stage 1: Preprocessing. NER + coref hold the CPU for up to seconds
+                # per doc, so it runs in a thread and the event loop (shared with
+                # ingestion in the `worker` command) keeps serving I/O meanwhile.
                 try:
                     stage_start = time.monotonic()
-                    doc = self._preprocessor.process(doc)
+                    doc = await asyncio.to_thread(self._preprocessor.process, doc)
                     self._metrics.record_stage_latency(
                         "preprocessing",
                         time.monotonic() - stage_start,
@@ -620,7 +622,7 @@ class ProcessingService:
         try:
             for doc in docs:
                 try:
-                    doc = self._preprocessor.process(doc)
+                    doc = await asyncio.to_thread(self._preprocessor.process, doc)
 
                     if doc.should_filter:
                         stats["filtered"] += 1

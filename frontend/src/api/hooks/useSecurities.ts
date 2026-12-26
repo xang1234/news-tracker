@@ -54,10 +54,11 @@ export interface UpdateSecurityPayload {
 
 // ── Hooks ──
 
-export function useSecurities(filters?: SecurityFilters) {
+export function useSecurities(filters?: SecurityFilters, enabled = true) {
   return useQuery({
     queryKey: queryKeys.securities(filters as Record<string, unknown>),
-    queryFn: async (): Promise<SecuritiesListResponse> => {
+    enabled,
+    queryFn: async ({ signal }): Promise<SecuritiesListResponse> => {
       const params: Record<string, unknown> = {};
       if (filters) {
         if (filters.search) params.search = filters.search;
@@ -66,7 +67,7 @@ export function useSecurities(filters?: SecurityFilters) {
         if (filters.limit != null) params.limit = filters.limit;
         if (filters.offset != null) params.offset = filters.offset;
       }
-      const { data } = await api.get<SecuritiesListResponse>('/securities', { params });
+      const { data } = await api.get<SecuritiesListResponse>('/securities', { params, signal });
       return data;
     },
     staleTime: 15_000,

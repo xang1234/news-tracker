@@ -3,6 +3,7 @@ Sentiment analysis endpoint.
 """
 
 import time
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from starlette.requests import Request
@@ -19,7 +20,6 @@ from src.api.models import (
 )
 from src.api.rate_limit import limiter
 from src.config.settings import get_settings
-from src.sentiment.service import SentimentService
 
 router = APIRouter()
 
@@ -50,7 +50,7 @@ async def analyze_sentiment(
     request: Request,
     body: SentimentRequest,
     api_key: str = Depends(verify_api_key),
-    service: SentimentService = Depends(get_sentiment_service),
+    service: Any = Depends(get_sentiment_service),
 ) -> SentimentResponse:
     """
     Analyze sentiment for a batch of texts.

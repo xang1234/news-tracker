@@ -12,7 +12,7 @@ Usage:
     news-tracker health   # Check service health
 """
 
-import asyncio
+import importlib
 import signal
 import subprocess
 import sys
@@ -21,14 +21,105 @@ from typing import Any
 
 import click
 
-from src.config.settings import get_settings
-from src.eval.cli import eval_group
-from src.factors.cli import factors
-from src.market_structure.cli import ingest_market_structure
-from src.observability.logging import setup_logging
-from src.observability.metrics import get_metrics
-from src.retrieval.cli import claim_retrieval
-from src.security_master.cli import ingest_nasdaq_trader
+_LAZY_SUBCOMMANDS: dict[str, tuple[str, str, str]] = {
+    "factors": (
+        "src.factors.cli",
+        "factors",
+        "Manage curated macro and supply-chain factor datasources.",
+    ),
+    "ingest-nasdaq-trader": (
+        "src.security_master.cli",
+        "ingest_nasdaq_trader",
+        "Ingest Nasdaq Trader listed-security reference files.",
+    ),
+    "ingest-market-structure": (
+        "src.market_structure.cli",
+        "ingest_market_structure",
+        "Ingest FINRA daily short-volume and SEC fails-to-deliver files.",
+    ),
+    "claim-retrieval": (
+        "src.retrieval.cli",
+        "claim_retrieval",
+        "Semantic retrieval over the structured evidence-claim layer.",
+    ),
+    "eval": (
+        "src.eval.cli",
+        "eval_group",
+        "Evaluation harnesses for the parsing/extraction layer.",
+    ),
+}
+
+
+class LazyGroup(click.Group):
+    """Click Group that imports external subcommands on demand."""
+
+    def __init__(
+        self,
+        *args: Any,
+        lazy_subcommands: dict[str, tuple[str, str, str]] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._lazy_subcommands: dict[str, tuple[str, str, str]] = dict(lazy_subcommands or {})
+
+    def list_commands(self, ctx: click.Context) -> list[str]:
+        return sorted(set(super().list_commands(ctx)) | set(self._lazy_subcommands))
+
+    def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        cmd = super().get_command(ctx, cmd_name)
+        if cmd is not None:
+            return cmd
+        spec = self._lazy_subcommands.get(cmd_name)
+        if spec is None:
+            return None
+        module_path, attr_name, _ = spec
+        mod = importlib.import_module(module_path)
+        cmd = getattr(mod, attr_name)
+        self.commands[cmd_name] = cmd
+        return cmd
+
+    def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        commands: list[tuple[str, click.Command | str]] = []
+        for subcommand in self.list_commands(ctx):
+            if subcommand in self.commands:
+                cmd = self.commands[subcommand]
+                if cmd is None or cmd.hidden:
+                    continue
+                commands.append((subcommand, cmd))
+            elif subcommand in self._lazy_subcommands:
+                _, _, help_text = self._lazy_subcommands[subcommand]
+                commands.append((subcommand, help_text))
+
+        if commands:
+            limit = formatter.width - 6 - max(len(cmd[0]) for cmd in commands)
+            rows = []
+            for subcommand, cmd_or_help in commands:
+                if isinstance(cmd_or_help, click.Command):
+                    short = cmd_or_help.get_short_help_str(limit=limit)
+                else:
+                    short = click.utils.make_default_short_help(cmd_or_help, limit)
+                rows.append((subcommand, short))
+            if rows:
+                with formatter.section("Commands"):
+                    formatter.write_dl(rows)
+
+
+def _get_settings() -> Any:
+    from src.config.settings import get_settings
+
+    return get_settings()
+
+
+def _get_metrics() -> Any:
+    from src.observability.metrics import get_metrics
+
+    return get_metrics()
+
+
+def _run_async(coro: Any) -> Any:
+    import asyncio
+
+    return asyncio.run(coro)
 
 
 async def _load_db_sources() -> tuple[
@@ -39,7 +130,7 @@ async def _load_db_sources() -> tuple[
     Returns (twitter_sources, reddit_sources, substack_sources).
     All None when sources_enabled is False (falls back to adapter defaults).
     """
-    settings = get_settings()
+    settings = _get_settings()
     if not settings.sources_enabled:
         return None, None, None
 
@@ -58,7 +149,7 @@ async def _load_db_sources() -> tuple[
         await db.close()
 
 
-@click.group()
+@click.group(cls=LazyGroup, lazy_subcommands=_LAZY_SUBCOMMANDS)
 @click.option("--debug", is_flag=True, help="Enable debug logging")
 def main(debug: bool) -> None:
     """News Tracker - Multi-platform financial data ingestion."""
@@ -67,10 +158,12 @@ def main(debug: bool) -> None:
 
         os.environ["LOG_LEVEL"] = "DEBUG"
 
+    from src.observability.logging import setup_logging
+
     setup_logging()
 
     # Initialize tracing if enabled
-    settings = get_settings()
+    settings = _get_settings()
     if settings.tracing_enabled:
         from src.observability.tracing import setup_tracing
 
@@ -80,18 +173,13 @@ def main(debug: bool) -> None:
         )
 
 
-main.add_command(factors)
-main.add_command(ingest_nasdaq_trader)
-main.add_command(ingest_market_structure)
-main.add_command(claim_retrieval)
-main.add_command(eval_group)
-
-
 @main.command()
 @click.option("--mock", is_flag=True, help="Use mock adapters")
 @click.option("--metrics/--no-metrics", default=True, help="Enable metrics server")
 def ingest(mock: bool, metrics: bool) -> None:
     """Run the ingestion service."""
+    import asyncio
+
     from src.services.ingestion_service import IngestionService
 
     async def run():
@@ -104,7 +192,7 @@ def ingest(mock: bool, metrics: bool) -> None:
         )
 
         if metrics:
-            get_metrics().start_server()
+            _get_metrics().start_server()
 
         # Handle shutdown signals
         loop = asyncio.get_event_loop()
@@ -113,7 +201,7 @@ def ingest(mock: bool, metrics: bool) -> None:
 
         await service.start()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @main.command()
@@ -121,13 +209,15 @@ def ingest(mock: bool, metrics: bool) -> None:
 @click.option("--metrics/--no-metrics", default=True, help="Enable metrics server")
 def process(batch_size: int, metrics: bool) -> None:
     """Run the processing service."""
+    import asyncio
+
     from src.services.processing_service import ProcessingService
 
     async def run():
         service = ProcessingService(batch_size=batch_size)
 
         if metrics:
-            get_metrics().start_server()
+            _get_metrics().start_server()
 
         # Handle shutdown signals
         loop = asyncio.get_event_loop()
@@ -136,7 +226,7 @@ def process(batch_size: int, metrics: bool) -> None:
 
         await service.start()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @main.command()
@@ -144,6 +234,8 @@ def process(batch_size: int, metrics: bool) -> None:
 @click.option("--metrics-port", default=8000, help="Metrics server port")
 def worker(mock: bool, metrics_port: int) -> None:
     """Run both ingestion and processing services."""
+    import asyncio
+
     from src.services.ingestion_service import IngestionService
     from src.services.processing_service import ProcessingService
 
@@ -158,7 +250,7 @@ def worker(mock: bool, metrics_port: int) -> None:
         processing = ProcessingService()
 
         # Start metrics server
-        get_metrics().start_server(port=metrics_port)
+        _get_metrics().start_server(port=metrics_port)
 
         # Handle shutdown signals
         async def shutdown():
@@ -175,7 +267,7 @@ def worker(mock: bool, metrics_port: int) -> None:
             processing.start(),
         )
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @main.command("init-db")
@@ -210,7 +302,7 @@ def init_db() -> None:
 
         await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 def _rosetta_translated() -> bool:
@@ -232,42 +324,57 @@ def _rosetta_translated() -> bool:
 @main.command()
 def health() -> None:
     """Check health of all dependencies."""
+    import asyncio
+
     import structlog
 
     logger = structlog.get_logger()
 
     async def check():
-        results: dict[str, bool] = {}
+        settings = _get_settings()
 
-        # Check Redis
-        try:
-            from src.ingestion.queue import DocumentQueue
+        async def _check_redis() -> bool:
+            try:
+                import redis.asyncio as aioredis
 
-            queue = DocumentQueue()
-            await queue.connect()
-            results["redis"] = await queue.health_check()
-            await queue.close()
-        except Exception as e:
-            results["redis"] = False
-            logger.error("Redis health check failed", error=str(e))
+                client = aioredis.from_url(
+                    str(settings.redis_url),
+                    encoding="utf-8",
+                    decode_responses=True,
+                    socket_connect_timeout=settings.redis_socket_connect_timeout,
+                    socket_timeout=settings.redis_socket_timeout,
+                )
+                try:
+                    return bool(await client.ping())
+                finally:
+                    await client.aclose()
+            except Exception as e:
+                logger.error("Redis health check failed", error=str(e))
+                return False
 
-        # Check PostgreSQL
-        try:
-            from src.storage.database import Database
+        async def _check_postgres() -> bool:
+            try:
+                from src.storage.database import Database
 
-            db = Database()
-            await db.connect()
-            results["postgres"] = await db.health_check()
-            await db.close()
-        except Exception as e:
-            results["postgres"] = False
-            logger.error("Postgres health check failed", error=str(e))
+                db = Database(min_size=1, max_size=2)
+                await db.connect()
+                try:
+                    return await db.health_check()
+                finally:
+                    await db.close()
+            except Exception as e:
+                logger.error("Postgres health check failed", error=str(e))
+                return False
 
-        # Check adapters
-        settings = get_settings()
-        results["twitter_configured"] = settings.twitter_configured or settings.xui_configured
-        results["reddit_configured"] = settings.reddit_configured
-        results["news_api_configured"] = settings.news_api_configured
+        redis_ok, postgres_ok = await asyncio.gather(_check_redis(), _check_postgres())
+
+        results: dict[str, bool] = {
+            "redis": redis_ok,
+            "postgres": postgres_ok,
+            "twitter_configured": settings.twitter_configured or settings.xui_configured,
+            "reddit_configured": settings.reddit_configured,
+            "news_api_configured": settings.news_api_configured,
+        }
 
         # Print results
         click.echo("\nHealth Check Results:")
@@ -311,12 +418,12 @@ def serve(host: str | None, port: int | None, reload: bool, metrics_port: int) -
     """Start the embedding API server."""
     import uvicorn
 
-    settings = get_settings()
+    settings = _get_settings()
     host = host or settings.api_host
     port = port or settings.api_port
 
     # Start metrics server on separate port
-    get_metrics().start_server(port=metrics_port)
+    _get_metrics().start_server(port=metrics_port)
 
     click.echo(f"Starting API server on {host}:{port}")
     click.echo(f"Metrics available on http://localhost:{metrics_port}/metrics")
@@ -344,6 +451,8 @@ def run_once(mock: bool, with_embeddings: bool, with_sentiment: bool, verify: bo
     With --with-sentiment, also generates sentiment analysis for processed documents.
     With --verify, queries the database to confirm documents have embeddings.
     """
+    import asyncio
+
     from src.services.ingestion_service import IngestionService
     from src.services.processing_service import ProcessingService
 
@@ -571,7 +680,7 @@ def cleanup(days: int, dry_run: bool) -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @main.command("embedding-worker")
@@ -589,13 +698,15 @@ def embedding_worker(batch_size: int | None, metrics: bool, metrics_port: int) -
         news-tracker embedding-worker
         news-tracker embedding-worker --batch-size 16
     """
+    import asyncio
+
     from src.embedding.worker import EmbeddingWorker
 
     async def run():
         worker = EmbeddingWorker(batch_size=batch_size)
 
         if metrics:
-            get_metrics().start_server(port=metrics_port)
+            _get_metrics().start_server(port=metrics_port)
 
         # Handle shutdown signals
         loop = asyncio.get_event_loop()
@@ -604,7 +715,7 @@ def embedding_worker(batch_size: int | None, metrics: bool, metrics_port: int) -
 
         await worker.start()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @main.command("sentiment-worker")
@@ -621,13 +732,15 @@ def sentiment_worker(batch_size: int | None, metrics: bool, metrics_port: int) -
         news-tracker sentiment-worker
         news-tracker sentiment-worker --batch-size 8
     """
+    import asyncio
+
     from src.sentiment.worker import SentimentWorker
 
     async def run():
         worker = SentimentWorker(batch_size=batch_size)
 
         if metrics:
-            get_metrics().start_server(port=metrics_port)
+            _get_metrics().start_server(port=metrics_port)
 
         # Handle shutdown signals
         loop = asyncio.get_event_loop()
@@ -636,7 +749,7 @@ def sentiment_worker(batch_size: int | None, metrics: bool, metrics_port: int) -
 
         await worker.start()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @main.command("clustering-worker")
@@ -654,13 +767,15 @@ def clustering_worker(batch_size: int | None, metrics: bool, metrics_port: int) 
         news-tracker clustering-worker
         news-tracker clustering-worker --batch-size 16
     """
+    import asyncio
+
     from src.clustering.worker import ClusteringWorker
 
     async def run():
         worker = ClusteringWorker(batch_size=batch_size)
 
         if metrics:
-            get_metrics().start_server(port=metrics_port)
+            _get_metrics().start_server(port=metrics_port)
 
         # Handle shutdown signals
         loop = asyncio.get_event_loop()
@@ -669,7 +784,7 @@ def clustering_worker(batch_size: int | None, metrics: bool, metrics_port: int) 
 
         await worker.start()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @main.command("daily-clustering")
@@ -749,7 +864,7 @@ def daily_clustering(target_date: Any, dry_run: bool) -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @main.command("vector-search")
@@ -784,7 +899,7 @@ def vector_search(
     from src.vectorstore.pgvector_store import PgVectorStore
 
     async def run():
-        settings = get_settings()
+        settings = _get_settings()
 
         # Initialize database
         db = Database()
@@ -871,7 +986,7 @@ def vector_search(
             await redis_client.close()
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @main.group()
@@ -962,7 +1077,7 @@ def cluster_fit(days: int) -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @cluster.command("run")
@@ -1037,7 +1152,7 @@ def cluster_run(target_date: Any, dry_run: bool) -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @cluster.command("backfill")
@@ -1120,7 +1235,7 @@ def cluster_backfill(start_date: Any, end_date: Any) -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @cluster.command("merge")
@@ -1197,7 +1312,7 @@ def cluster_merge(dry_run: bool, threshold: float | None) -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @cluster.command("status")
@@ -1250,7 +1365,7 @@ def cluster_status() -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @cluster.command("recompute-centroids")
@@ -1310,7 +1425,7 @@ def cluster_recompute_centroids() -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @main.group()
@@ -1372,13 +1487,15 @@ def _extract_narrative_tickers(trigger_data: dict[str, Any]) -> list[str]:
 @click.option("--metrics-port", default=8003, help="Metrics server port")
 def narrative_worker(batch_size: int | None, metrics: bool, metrics_port: int) -> None:
     """Run the narrative worker for real-time run assignment and alerting."""
+    import asyncio
+
     from src.narrative.worker import NarrativeWorker
 
     async def run():
         worker = NarrativeWorker(batch_size=batch_size)
 
         if metrics:
-            get_metrics().start_server(port=metrics_port)
+            _get_metrics().start_server(port=metrics_port)
 
         loop = asyncio.get_event_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -1386,7 +1503,7 @@ def narrative_worker(batch_size: int | None, metrics: bool, metrics_port: int) -
 
         await worker.start()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @narrative.command("backfill")
@@ -1486,7 +1603,7 @@ def narrative_backfill(start_date: Any, end_date: Any, reset: bool) -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @narrative.command("replay")
@@ -1585,7 +1702,7 @@ def narrative_replay(publish: bool, run_status: str | None, limit: int | None) -
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @narrative.command("evaluate")
@@ -1723,7 +1840,7 @@ def narrative_evaluate(start_date: Any, end_date: Any, horizon: int) -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @main.group()
@@ -1834,7 +1951,7 @@ def backtest_run(
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @backtest.command("plot")
@@ -1933,7 +2050,7 @@ def backtest_plot(run_id: str, output_dir: str) -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 def _fmt_pct(value: float | None) -> str:
@@ -1986,7 +2103,7 @@ def graph_seed() -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @graph.command("sync")
@@ -2030,7 +2147,7 @@ def graph_sync() -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @main.group()
@@ -2048,6 +2165,8 @@ def drift_check_quick() -> None:
     Example:
         news-tracker drift check-quick
     """
+    import asyncio
+
     from src.monitoring.config import DriftConfig
     from src.monitoring.service import DriftService
     from src.storage.database import Database
@@ -2056,7 +2175,7 @@ def drift_check_quick() -> None:
         db = Database()
         await db.connect()
 
-        metrics = get_metrics()
+        metrics = _get_metrics()
         metrics.start_server()
 
         try:
@@ -2072,7 +2191,7 @@ def drift_check_quick() -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @drift.command("check-daily")
@@ -2085,6 +2204,8 @@ def drift_check_daily() -> None:
     Example:
         news-tracker drift check-daily
     """
+    import asyncio
+
     from src.monitoring.config import DriftConfig
     from src.monitoring.service import DriftService
     from src.storage.database import Database
@@ -2093,7 +2214,7 @@ def drift_check_daily() -> None:
         db = Database()
         await db.connect()
 
-        metrics = get_metrics()
+        metrics = _get_metrics()
         metrics.start_server()
 
         try:
@@ -2109,7 +2230,7 @@ def drift_check_daily() -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 @drift.command("report")
@@ -2121,6 +2242,8 @@ def drift_report() -> None:
     Example:
         news-tracker drift report
     """
+    import asyncio
+
     from src.monitoring.config import DriftConfig
     from src.monitoring.service import DriftService
     from src.storage.database import Database
@@ -2129,7 +2252,7 @@ def drift_report() -> None:
         db = Database()
         await db.connect()
 
-        metrics = get_metrics()
+        metrics = _get_metrics()
         metrics.start_server()
 
         try:
@@ -2145,7 +2268,7 @@ def drift_report() -> None:
         finally:
             await db.close()
 
-    asyncio.run(run())
+    _run_async(run())
 
 
 def _display_drift_report(report: Any, verbose: bool = False) -> None:

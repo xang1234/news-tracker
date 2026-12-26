@@ -62,7 +62,7 @@ export function useDivergences(filters?: DivergenceFilters) {
   return useQuery({
     queryKey: queryKeys.divergences(filters as Record<string, unknown>),
     enabled: !!filters,
-    queryFn: async (): Promise<DivergenceListResponse> => {
+    queryFn: async ({ signal }): Promise<DivergenceListResponse> => {
       const params: Record<string, unknown> = {};
       if (filters) {
         if (filters.severity) params.severity = filters.severity;
@@ -72,7 +72,7 @@ export function useDivergences(filters?: DivergenceFilters) {
         if (filters.limit != null) params.limit = filters.limit;
         if (filters.offset != null) params.offset = filters.offset;
       }
-      const { data } = await api.get<DivergenceListResponse>('/intel/divergence', { params });
+      const { data } = await api.get<DivergenceListResponse>('/intel/divergence', { params, signal });
       return data;
     },
     staleTime: 30_000,
@@ -83,8 +83,8 @@ export function useDivergences(filters?: DivergenceFilters) {
 export function useDivergenceDetail(issuerId?: string) {
   return useQuery({
     queryKey: queryKeys.divergenceDetail(issuerId ?? ''),
-    queryFn: async (): Promise<DivergenceDetailResponse> => {
-      const { data } = await api.get<DivergenceDetailResponse>(`/intel/divergence/${issuerId}`);
+    queryFn: async ({ signal }): Promise<DivergenceDetailResponse> => {
+      const { data } = await api.get<DivergenceDetailResponse>(`/intel/divergence/${issuerId}`, { signal });
       return data;
     },
     enabled: !!issuerId,
