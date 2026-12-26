@@ -29,6 +29,7 @@ from src.assertions.repository import AssertionRepository
 from src.assertions.schemas import ResolvedAssertion
 from src.graph.causal_graph import CausalGraph
 from src.graph.schemas import VALID_RELATION_TYPES
+from src.graph.storage import GraphRepository
 from src.storage.database import Database
 
 logger = structlog.get_logger(__name__)
@@ -89,6 +90,7 @@ class GraphSyncService:
         *,
         min_evidence: int = MIN_EVIDENCE_TO_SUPERSEDE,
     ) -> None:
+        self._db = database
         self._assertion_repo = AssertionRepository(database)
         self._graph = CausalGraph(database)
         self._graph_repo = self._graph.repository
@@ -136,25 +138,27 @@ class GraphSyncService:
         # Derive current edges from active/disputed assertions
         current_edges, _history = derive_edges(assertions)
         result.edges_derived = len(current_edges)
-
-        # Sync current edges
-        for edge in current_edges:
-            try:
-                await self._sync_edge(edge, result)
-            except Exception as e:
-                result.errors.append(
-                    f"Error syncing edge {edge.source_concept_id}→{edge.target_concept_id}: {e}"
-                )
-
-        # Remove supports from retracted assertions
         _, retracted_edges = derive_edges(retracted, confidence_threshold=0.0)
-        for edge in retracted_edges:
-            try:
-                result.edges_removed += await self._remove_edge_support(edge)
-            except Exception as e:
-                result.errors.append(
-                    f"Error removing edge {edge.source_concept_id}→{edge.target_concept_id}: {e}"
-                )
+
+        if not await self._try_sync_batched(current_edges, retracted_edges, result):
+            # Sync current edges
+            for edge in current_edges:
+                try:
+                    await self._sync_edge(edge, result)
+                except Exception as e:
+                    result.errors.append(
+                        f"Error syncing edge {edge.source_concept_id}→{edge.target_concept_id}: {e}"
+                    )
+
+            # Remove supports from retracted assertions
+            for edge in retracted_edges:
+                try:
+                    result.edges_removed += await self._remove_edge_support(edge)
+                except Exception as e:
+                    result.errors.append(
+                        f"Error removing edge "
+                        f"{edge.source_concept_id}→{edge.target_concept_id}: {e}"
+                    )
 
         logger.info(
             "Graph sync complete",
@@ -167,6 +171,127 @@ class GraphSyncService:
         )
 
         return result
+
+    async def _try_sync_batched(
+        self,
+        current_edges: list[DerivedEdge],
+        retracted_edges: list[DerivedEdge],
+        result: SyncResult,
+    ) -> bool:
+        """Apply the whole sync in one transaction, serialised against other syncs.
+
+        On success the database holds exactly what the per-edge loop would have
+        written. On any failure the transaction rolls back, nothing is written, and
+        the caller replays the per-edge loop, which isolates a bad edge instead of
+        failing them all. Returns False when the caller must run that loop.
+        """
+        if not isinstance(self._graph_repo, GraphRepository):
+            return False  # unit tests inject mock repositories
+        counts = SyncResult()
+        try:
+            async with self._db.transaction() as conn:
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtext('graph_sync'))")
+                await conn.execute("SET LOCAL extra_float_digits = 3")  # see refresh_edges_batch
+                await self._sync_batched(
+                    GraphRepository(conn), current_edges, retracted_edges, counts
+                )
+        except Exception:
+            logger.warning("Batched graph sync failed; replaying per edge", exc_info=True)
+            return False
+        result.edges_synced += counts.edges_synced
+        result.edges_removed += counts.edges_removed
+        result.edges_skipped += counts.edges_skipped
+        return True
+
+    async def _sync_batched(
+        self,
+        repo: GraphRepository,
+        current_edges: list[DerivedEdge],
+        retracted_edges: list[DerivedEdge],
+        result: SyncResult,
+    ) -> None:
+        """Set-based equivalent of ``_sync_edge`` over all edges, then
+        ``_remove_edge_support`` over all retractions, then one refresh.
+
+        Batching is safe because nothing the loop writes changes a later decision:
+        legacy support is only read, never written, during a sync, and refreshing an
+        edge is a pure function of its active supports, so refreshing every touched
+        triple once at the end leaves the same rows as refreshing after each write.
+        """
+        mapped: list[tuple[DerivedEdge, str]] = []
+        weak: set[tuple[str, str, str]] = set()
+        for edge in current_edges:
+            relation = self._map_predicate(edge.predicate)
+            if relation is None:
+                result.edges_skipped += 1
+                continue
+            mapped.append((edge, relation))
+            if edge.support_count < self._min_evidence:
+                weak.add((edge.source_concept_id, edge.target_concept_id, relation))
+                if relation == "competes_with":
+                    weak.add((edge.target_concept_id, edge.source_concept_id, relation))
+        legacy = await repo.list_legacy_edge_triples_batch(list(weak))
+
+        nodes: set[str] = set()
+        supports: list[dict[str, Any]] = []
+        touched: set[tuple[str, str, str]] = set()
+        for edge, relation in mapped:
+            forward = (edge.source_concept_id, edge.target_concept_id, relation)
+            if edge.support_count < self._min_evidence and forward in legacy:
+                result.edges_skipped += 1
+                continue
+            nodes.update(forward[:2])
+            triples = [forward]
+            if relation == "competes_with":
+                reverse = (edge.target_concept_id, edge.source_concept_id, relation)
+                if not (edge.support_count < self._min_evidence and reverse in legacy):
+                    triples.append(reverse)
+            source_doc_ids = self._extract_source_doc_ids(edge)
+            metadata = self._support_metadata(edge)
+            for source, target, rel in triples:
+                supports.append(
+                    {
+                        "source": source,
+                        "target": target,
+                        "relation": rel,
+                        "support_key": edge.assertion_id,
+                        "origin_kind": "assertion",
+                        "confidence": edge.confidence,
+                        "source_doc_ids": source_doc_ids,
+                        "active": True,
+                        "metadata": metadata,
+                    }
+                )
+                touched.add((source, target, rel))
+            result.edges_synced += 1
+
+        deactivations: list[tuple[str, str, str, str]] = []
+        for edge in retracted_edges:
+            relation = self._map_predicate(edge.predicate)
+            if relation is None:
+                continue
+            pairs = [(edge.source_concept_id, edge.target_concept_id)]
+            if relation == "competes_with":
+                pairs.append((edge.target_concept_id, edge.source_concept_id))
+            for source, target in pairs:
+                deactivations.append((source, target, relation, edge.assertion_id))
+                touched.add((source, target, relation))
+
+        await repo.ensure_nodes_batch(list(nodes))
+        await repo.upsert_edge_supports_batch(supports)
+        result.edges_removed += await repo.deactivate_edge_supports_batch(deactivations)
+        await repo.refresh_edges_batch(list(touched))
+
+    @staticmethod
+    def _support_metadata(edge: DerivedEdge) -> dict[str, Any]:
+        return {
+            "assertion_id": edge.assertion_id,
+            "support_count": edge.support_count,
+            "contradiction_count": edge.contradiction_count,
+            "source_diversity": edge.source_diversity,
+            "synced_from": "assertion",
+            "assertion_metadata": edge.metadata,
+        }
 
     async def _sync_edge(self, edge: DerivedEdge, result: SyncResult) -> None:
         """Persist a single derived edge to the causal graph."""
@@ -196,14 +321,7 @@ class GraphSyncService:
                 await self._graph.ensure_node(concept_id)
 
         source_doc_ids = self._extract_source_doc_ids(edge)
-        metadata: dict[str, Any] = {
-            "assertion_id": edge.assertion_id,
-            "support_count": edge.support_count,
-            "contradiction_count": edge.contradiction_count,
-            "source_diversity": edge.source_diversity,
-            "synced_from": "assertion",
-            "assertion_metadata": edge.metadata,
-        }
+        metadata = self._support_metadata(edge)
 
         await self._graph_repo.upsert_edge_support(
             source=edge.source_concept_id,

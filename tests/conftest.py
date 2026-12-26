@@ -1,7 +1,8 @@
 """Pytest fixtures for news-tracker tests."""
 
 import asyncio
-from collections.abc import Generator
+import os
+from collections.abc import AsyncIterator, Generator
 from datetime import UTC, datetime
 
 import pytest
@@ -183,3 +184,28 @@ def batch_documents() -> list[NormalizedDocument]:
         )
 
     return docs
+
+
+@pytest.fixture
+def pg_url() -> str:
+    """A disposable Postgres (with pgvector) for integration tests, via ``TEST_DATABASE_URL``."""
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("set TEST_DATABASE_URL to a disposable database")
+    return url
+
+
+@pytest.fixture
+async def pg(pg_url: str) -> AsyncIterator:
+    """A migrated ``Database`` on ``pg_url``. Graph rows with ids starting ``eqv_`` are removed."""
+    from src.storage.database import Database
+    from src.storage.migrations import apply_migrations
+
+    db = Database(database_url=pg_url)
+    await db.connect()
+    await apply_migrations(db)
+    try:
+        yield db
+    finally:
+        await db.execute("DELETE FROM causal_nodes WHERE node_id LIKE 'eqv\\_%'")
+        await db.close()
