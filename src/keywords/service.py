@@ -12,7 +12,9 @@ Architecture:
 - Configurable via environment variables (KEYWORDS_*)
 """
 
+import contextlib
 import logging
+import threading
 from typing import Any
 
 from src.keywords.config import KeywordsConfig
@@ -23,6 +25,12 @@ logger = logging.getLogger(__name__)
 _SPACY_MISSING_HINT = (
     "No spaCy model available. Download with: python -m spacy download en_core_web_sm"
 )
+
+
+def _memory_zone(nlp: Any) -> contextlib.AbstractContextManager:
+    """spaCy's memory_zone() (3.8+), or a no-op on older spaCy."""
+    zone = getattr(nlp, "memory_zone", None)
+    return zone() if callable(zone) else contextlib.nullcontext()
 
 
 class KeywordsService:
@@ -61,6 +69,9 @@ class KeywordsService:
         self.config = config or KeywordsConfig()
         self._nlp: Any = None
         self._initialized = False
+        # spaCy memory zones swap vocab-global state, so only one thread may be
+        # inside one (or running the pipeline at all) at a time.
+        self._nlp_lock = threading.Lock()
 
     @property
     def is_initialized(self) -> bool:
@@ -140,11 +151,14 @@ class KeywordsService:
             logger.debug(f"Text truncated to {self.config.max_text_length} chars")
 
         try:
-            # Process text through spaCy pipeline with rapid_textrank
-            doc = self._nlp(text)
+            # Process text through spaCy pipeline with rapid_textrank. The memory
+            # zone frees the strings this doc adds to the vocab, which otherwise
+            # grows without bound; phrases are plain Python objects, safe after it.
+            with self._nlp_lock, _memory_zone(self._nlp):
+                doc = self._nlp(text)
 
-            # Extract phrases from doc extension attribute
-            phrases = doc._.phrases[: self.config.top_n]
+                # Extract phrases from doc extension attribute
+                phrases = doc._.phrases[: self.config.top_n]
 
             # Convert Phrase objects to ExtractedKeyword
             keywords: list[ExtractedKeyword] = []

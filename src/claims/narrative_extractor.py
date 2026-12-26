@@ -217,70 +217,88 @@ def extract_claims_from_cooccurrence(
         start = ent.get("start", 0) or 0
         company_entities.append((text, start))
 
-    if len(company_entities) < 2:
+    n = len(company_entities)
+    if n < 2:
         return []
+
+    # Entity pairs within the window, found from a position sort instead of
+    # testing all n^2 pairs, then visited in list order (i < j): the first
+    # pair to claim a (pair, predicate) decides the claim's text and span.
+    by_pos = sorted(range(n), key=lambda k: company_entities[k][1])
+    close_pairs: list[tuple[int, int]] = []
+    for a, i in enumerate(by_pos):
+        pos_i = company_entities[i][1]
+        for j in by_pos[a + 1 :]:
+            if company_entities[j][1] - pos_i > _COOCCURRENCE_WINDOW:
+                break
+            close_pairs.append((i, j) if i < j else (j, i))
+    close_pairs.sort()
+
+    lowered = [text.lower() for text, _ in company_entities]
+    # window_start -> (window_end, window_text, predicates whose verbs it contains)
+    windows: dict[int, tuple[int, str, list[str]]] = {}
 
     claims: list[EvidenceClaim] = []
     seen_pairs: set[tuple[str, str, str]] = set()
 
-    for i, (entity_a, pos_a) in enumerate(company_entities):
-        for entity_b, pos_b in company_entities[i + 1 :]:
-            if entity_a.lower() == entity_b.lower():
-                continue
+    for i, j in close_pairs:
+        (entity_a, pos_a), (entity_b, pos_b) = company_entities[i], company_entities[j]
+        low_a, low_b = lowered[i], lowered[j]
+        if low_a == low_b:
+            continue
 
-            # Check proximity
-            if abs(pos_a - pos_b) > _COOCCURRENCE_WINDOW:
-                continue
-
-            # Extract text window covering both entities and surrounding context.
-            # Extends to the full co-occurrence window so verbs appearing just
-            # after the later entity are still captured.
-            window_start = min(pos_a, pos_b)
+        # Extract text window covering both entities and surrounding context.
+        # Extends to the full co-occurrence window so verbs appearing just
+        # after the later entity are still captured.
+        window_start = min(pos_a, pos_b)
+        window = windows.get(window_start)
+        if window is None:
             window_end = min(window_start + _COOCCURRENCE_WINDOW, len(content))
             window_text = content[window_start:window_end]
-
             # Scan for supply-chain verbs
-            for pattern, predicate in _VERB_TO_PREDICATE:
-                if not pattern.search(window_text):
-                    continue
+            predicates = [
+                pred for pattern, pred in _VERB_TO_PREDICATE if pattern.search(window_text)
+            ]
+            window = windows[window_start] = (window_end, window_text, predicates)
+        window_end, window_text, predicates = window
 
-                # Normalize order so (A,B) and (B,A) are treated as the same pair
-                low_a, low_b = entity_a.lower(), entity_b.lower()
-                pair_key = (min(low_a, low_b), max(low_a, low_b), predicate)
-                if pair_key in seen_pairs:
-                    continue
-                seen_pairs.add(pair_key)
+        for predicate in predicates:
+            # Normalize order so (A,B) and (B,A) are treated as the same pair
+            pair_key = (min(low_a, low_b), max(low_a, low_b), predicate)
+            if pair_key in seen_pairs:
+                continue
+            seen_pairs.add(pair_key)
 
-                claim_key = make_claim_key(
-                    LANE_NARRATIVE,
-                    doc_id,
-                    entity_a,
-                    predicate,
-                    entity_b,
+            claim_key = make_claim_key(
+                LANE_NARRATIVE,
+                doc_id,
+                entity_a,
+                predicate,
+                entity_b,
+            )
+            claim_id = make_claim_id(claim_key)
+
+            claims.append(
+                EvidenceClaim(
+                    claim_id=claim_id,
+                    claim_key=claim_key,
+                    lane=LANE_NARRATIVE,
+                    run_id=run_id,
+                    source_id=doc_id,
+                    source_type="document",
+                    source_span_start=window_start,
+                    source_span_end=window_end,
+                    source_text=window_text[:200],
+                    subject_text=entity_a,
+                    predicate=predicate,
+                    object_text=entity_b,
+                    confidence=0.45,
+                    extraction_method="rule",
+                    source_published_at=published_at,
+                    metadata={"detection": "cooccurrence"},
                 )
-                claim_id = make_claim_id(claim_key)
-
-                claims.append(
-                    EvidenceClaim(
-                        claim_id=claim_id,
-                        claim_key=claim_key,
-                        lane=LANE_NARRATIVE,
-                        run_id=run_id,
-                        source_id=doc_id,
-                        source_type="document",
-                        source_span_start=window_start,
-                        source_span_end=window_end,
-                        source_text=window_text[:200],
-                        subject_text=entity_a,
-                        predicate=predicate,
-                        object_text=entity_b,
-                        confidence=0.45,
-                        extraction_method="rule",
-                        source_published_at=published_at,
-                        metadata={"detection": "cooccurrence"},
-                    )
-                )
-                break  # one predicate per entity pair
+            )
+            break  # one predicate per entity pair
 
     return claims
 

@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from rapidfuzz import fuzz
+from rapidfuzz import process as rf_process
 
 from src.config.settings import get_settings
 from src.config.tickers import (
@@ -161,12 +163,11 @@ class SpamDetector:
         if url_count > 3:
             signals.append(SpamSignal(0.2, f"Many URLs ({url_count})"))
 
-        # Repetitive content (same word repeated many times)
+        # Repetitive content (same word repeated many times). Counter is one pass;
+        # words.count() per distinct word was quadratic on long documents.
         words = content.lower().split()
-        if words:
-            word_freq = max((words.count(w) / len(words)) for w in set(words))
-            if word_freq > 0.3 and len(words) > 10:
-                signals.append(SpamSignal(0.2, "Repetitive content"))
+        if len(words) > 10 and Counter(words).most_common(1)[0][1] / len(words) > 0.3:
+            signals.append(SpamSignal(0.2, "Repetitive content"))
 
         return signals
 
@@ -271,6 +272,8 @@ class TickerExtractor:
     3. Fuzzy matching for variations (NVIDIA Corp -> NVDA)
     """
 
+    _FUZZY_WORD_RE = re.compile(r"[a-zA-Z]{4,}")
+
     def __init__(
         self,
         fuzzy_threshold: int = 80,
@@ -331,6 +334,14 @@ class TickerExtractor:
             re.IGNORECASE,
         )
 
+        # One alternation instead of a regex per keyword: it matches wherever any
+        # keyword would, since a failed trailing \b backtracks into the others.
+        self._keyword_re: re.Pattern[str] | None = (
+            re.compile(r"\b(?:" + "|".join(re.escape(k) for k in self.keywords) + r")\b")
+            if self.keywords
+            else None
+        )
+
         # Compile company lookup regexes (kept for curated/small maps).
         # This avoids substring matches like "lam" in "lamb".
         self._company_patterns: list[tuple[re.Pattern[str], str]] = []
@@ -345,6 +356,14 @@ class TickerExtractor:
                 escaped = re.escape(company_norm).replace(r"\ ", r"\s+")
                 pattern = re.compile(rf"\b{escaped}\b", re.IGNORECASE)
                 self._company_patterns.append((pattern, ticker))
+
+        # Fuzzy candidates: single-word aliases of small curated maps.
+        self._fuzzy_companies: list[tuple[str, str]] = []
+        if len(self.company_map) <= 250:
+            for company, ticker in self.company_map.items():
+                company_norm = company.strip().lower()
+                if ticker in self.tickers and company_norm and " " not in company_norm:
+                    self._fuzzy_companies.append((company_norm, ticker))
 
     @staticmethod
     def _normalize_symbol(raw: str) -> str:
@@ -432,19 +451,24 @@ class TickerExtractor:
                     tickers_found.add(ticker)
 
         # 6) Fuzzy matching for variations (best for small curated maps)
-        if self.enable_fuzzy and len(tickers_found) < 3 and len(self.company_map) <= 250:
-            for company, ticker in self.company_map.items():
-                if ticker in tickers_found or ticker not in self.tickers:
-                    continue
-                company_norm = company.strip().lower()
-                if not company_norm or " " in company_norm:
-                    continue
-
-                for word in re.findall(r"[a-zA-Z]{4,}", text_lower):
-                    score = fuzz.ratio(company_norm, word)
-                    if score >= self.fuzzy_threshold:
+        if self.enable_fuzzy and len(tickers_found) < 3:
+            missing = [(c, t) for c, t in self._fuzzy_companies if t not in tickers_found]
+            words = list(set(self._FUZZY_WORD_RE.findall(text_lower)))
+            if missing and words:
+                # One C++ pass over every (company, word) pair; a row hits if any word does.
+                scores = rf_process.cdist(
+                    [c for c, _ in missing],
+                    words,
+                    scorer=fuzz.ratio,
+                    # cdist rejects cutoffs outside 0-100; the >= threshold test below decides
+                    score_cutoff=min(max(self.fuzzy_threshold, 0), 100),
+                    dtype="float64",  # float32 could round a score across the threshold
+                )
+                for hit, (_, ticker) in zip(
+                    scores.max(axis=1) >= self.fuzzy_threshold, missing, strict=True
+                ):
+                    if hit:
                         tickers_found.add(ticker)
-                        break
 
         return sorted(tickers_found)
 
@@ -461,10 +485,8 @@ class TickerExtractor:
         text_lower = text.lower()
 
         # Check for keywords (using word boundaries to avoid false positives like "nic" in "nice")
-        for keyword in self.keywords:
-            # Use regex word boundary for accurate matching
-            if re.search(rf"\b{re.escape(keyword)}\b", text_lower):
-                return True
+        if self._keyword_re is not None and self._keyword_re.search(text_lower) is not None:
+            return True
 
         # Check for tickers
         tickers = self.extract(text)

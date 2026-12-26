@@ -346,3 +346,140 @@ class TestExtractClaimsFromDocument:
     def test_empty_inputs(self):
         claims = extract_claims_from_document("doc_1", [], [], "some text")
         assert len(claims) == 0
+
+
+class TestCooccurrenceSlidingWindowRegression:
+    """Regression tests for sliding-window + bisect co-occurrence extraction."""
+
+    def test_unsorted_entities_preserve_subject_object_order(self):
+        """Unsorted entity inputs keep original subject/object ordering."""
+        content = "TSMC supplies advanced 3nm wafers to NVIDIA for AI GPUs."
+        entities = [
+            {"type": "COMPANY", "text": "NVIDIA", "start": content.index("NVIDIA")},
+            {"type": "COMPANY", "text": "TSMC", "start": content.index("TSMC")},
+        ]
+        claims = extract_claims_from_cooccurrence("doc_unsorted", entities, content)
+        assert len(claims) == 1
+        assert claims[0].subject_text == "NVIDIA"
+        assert claims[0].object_text == "TSMC"
+        assert claims[0].predicate == "supplies_to"
+
+    def test_50kb_document_with_500_entities(self):
+        """Sliding-window co-occurrence handles 50KB docs with 500 entities accurately."""
+        chunk = (
+            "TSMC supplies leading-edge 2nm wafers to NVIDIA while AMD competes with Intel "
+            "and Broadcom partners with Micron on custom HBM packaging solutions. "
+        )
+        content = chunk * 360  # >50KB
+        entities = [
+            {"type": "COMPANY", "text": f"Company{i % 40}", "start": i * 95, "end": i * 95 + 9}
+            for i in range(500)
+        ]
+        claims = extract_claims_from_cooccurrence("doc_50kb", entities, content)
+        assert len(claims) > 0
+        # Verify every claim's span obeys the 300-char co-occurrence window
+        for claim in claims:
+            assert 0 <= claim.source_span_start < claim.source_span_end <= len(content)
+            assert claim.source_span_end - claim.source_span_start <= 300
+
+
+def _reference_cooccurrence(entities, content):
+    """origin/main's O(n^2) co-occurrence loop: the behaviour the fast path must keep."""
+    from src.claims.narrative_extractor import _COOCCURRENCE_WINDOW, _VERB_TO_PREDICATE
+
+    company = []
+    for ent in entities:
+        ent_type = (ent.get("type") or ent.get("entity_type") or "").upper()
+        text = (ent.get("text") or ent.get("name") or "").strip()
+        if ent_type in ("COMPANY", "TICKER", "ORG") and text:
+            company.append((text, ent.get("start", 0) or 0))
+    out, seen = [], set()
+    for i, (a, pos_a) in enumerate(company):
+        for b, pos_b in company[i + 1 :]:
+            if a.lower() == b.lower() or abs(pos_a - pos_b) > _COOCCURRENCE_WINDOW:
+                continue
+            ws = min(pos_a, pos_b)
+            we = min(ws + _COOCCURRENCE_WINDOW, len(content))
+            window = content[ws:we]
+            for pattern, predicate in _VERB_TO_PREDICATE:
+                if not pattern.search(window):
+                    continue
+                key = (min(a.lower(), b.lower()), max(a.lower(), b.lower()), predicate)
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append((a, predicate, b, ws, we, window[:200]))
+                break
+    return out
+
+
+class TestCooccurrenceMatchesMain:
+    """The windowed pair search must emit exactly what main's n^2 scan emitted."""
+
+    def test_randomized_corpus(self):
+        import random
+
+        rng = random.Random(1234)
+        names = ["TSMC", "tsmc", "Nvidia", "NVIDIA", "AMD", "Intel", "Micron", "ASML", "Apple"]
+        filler = [
+            "supplies",
+            "uses",
+            "competes with",
+            "partnered with",
+            "refuses",
+            "outsources",
+            "abuses",
+            "supplying",
+            "and",
+            "the",
+            "quarter",
+            "   ",
+            "\n",
+            "co-developed",
+        ]
+        for _ in range(300):
+            words = [rng.choice(names + filler) for _ in range(rng.randint(5, 400))]
+            content = " ".join(words)
+            entities = []
+            for _ in range(rng.randint(0, 60)):
+                name = rng.choice(names)
+                start = rng.choice(
+                    [content.find(name), rng.randint(0, max(0, len(content) - 1)), 0, None]
+                )
+                entities.append(
+                    {
+                        "type": rng.choice(["COMPANY", "ORG", "TICKER", "PERSON"]),
+                        "text": name,
+                        "start": start,
+                    }
+                )
+            rng.shuffle(entities)
+
+            claims = extract_claims_from_cooccurrence("doc", entities, content)
+            got = [
+                (
+                    c.subject_text,
+                    c.predicate,
+                    c.object_text,
+                    c.source_span_start,
+                    c.source_span_end,
+                    c.source_text,
+                )
+                for c in claims
+            ]
+            assert got == _reference_cooccurrence(entities, content)
+
+    def test_same_pair_in_two_windows_keeps_main_first_pair(self):
+        """Unsorted input: the claim comes from the first pair in list order, as on main."""
+        late = 1000
+        content = "Nvidia uses TSMC." + " " * (late - 17) + "NVIDIA uses tsmc."
+        entities = [
+            {"type": "COMPANY", "text": "NVIDIA", "start": late},
+            {"type": "COMPANY", "text": "tsmc", "start": late + 12},
+            {"type": "COMPANY", "text": "Nvidia", "start": 0},
+            {"type": "COMPANY", "text": "TSMC", "start": 12},
+        ]
+        claims = extract_claims_from_cooccurrence("doc", entities, content)
+        assert [(c.subject_text, c.object_text, c.source_span_start) for c in claims] == [
+            ("NVIDIA", "tsmc", late)
+        ]
