@@ -202,7 +202,7 @@ class ThemeRepository:
         self,
         theme_ids: list[str],
         *,
-        include_centroid: bool = False,
+        include_centroid: bool = True,
     ) -> dict[str, Theme]:
         """Bulk fetch active themes by IDs.
 

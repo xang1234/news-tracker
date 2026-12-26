@@ -1261,86 +1261,72 @@ class DocumentRepository:
         event_type: str | None = None,
         limit_per_group: int = 60,
     ) -> dict[str, list[dict[str, Any]]]:
-        """Batch fetch top recent events per group of tickers in a single query.
+        """``get_events_by_tickers`` for several ticker groups in one round trip.
 
-        Scans matching events once via the GIN index on ``events.tickers`` and
-        distributes up to ``limit_per_group`` most-recent events to each group.
+        Each group runs that method's query (``tickers && group ORDER BY
+        created_at DESC LIMIT n``) as a LATERAL subquery, so at most
+        ``len(ticker_groups) * limit_per_group`` rows leave the database.
         """
         result: dict[str, list[dict[str, Any]]] = {gid: [] for gid in ticker_groups}
-        non_empty = [(gid, tickers) for gid, tickers in ticker_groups.items() if tickers]
-        if not non_empty or limit_per_group <= 0:
+        pairs = [(gid, ticker) for gid, tickers in ticker_groups.items() for ticker in tickers]
+        if not pairs or limit_per_group <= 0:
             return result
 
-        until = until or datetime.now()
-        ticker_to_groups: dict[str, list[str]] = {}
-        for gid, tickers in non_empty:
-            for ticker in set(tickers):
-                ticker_to_groups.setdefault(ticker, []).append(gid)
-        all_tickers = sorted(ticker_to_groups)
-
-        conditions = [
-            "tickers && $1::text[]",
-            "created_at >= $2",
-            "created_at <= $3",
+        params: list[Any] = [
+            [gid for gid, _ in pairs],
+            [ticker for _, ticker in pairs],
+            since,
+            until or datetime.now(),
+            limit_per_group,
         ]
-        params: list[Any] = [all_tickers, since, until]
-        param_idx = 4
-
+        event_type_clause = ""
         if event_type:
-            conditions.append(f"event_type = ${param_idx}")
+            event_type_clause = "AND event_type = $6"
             params.append(event_type)
-            param_idx += 1
-
-        where_clause = " AND ".join(conditions)
-        limit_clause = ""
-        if len(non_empty) == 1:
-            limit_clause = f"LIMIT ${param_idx}"
-            params.append(limit_per_group)
 
         sql = f"""
-            SELECT event_id, doc_id, event_type, actor, action, object,
-                   time_ref, quantity, tickers, confidence, span_start,
-                   span_end, extractor_version, created_at
-            FROM events
-            WHERE {where_clause}
-            ORDER BY created_at DESC
-            {limit_clause}
+            WITH groups AS (
+                SELECT group_id, array_agg(ticker) AS tickers
+                FROM unnest($1::text[], $2::text[]) AS g(group_id, ticker)
+                GROUP BY group_id
+            )
+            SELECT g.group_id, e.*
+            FROM groups g
+            CROSS JOIN LATERAL (
+                SELECT event_id, doc_id, event_type, actor, action, object,
+                       time_ref, quantity, tickers, confidence, span_start,
+                       span_end, extractor_version, created_at
+                FROM events
+                WHERE tickers && g.tickers
+                  AND created_at >= $3
+                  AND created_at <= $4
+                  {event_type_clause}
+                ORDER BY created_at DESC
+                LIMIT $5
+            ) e
+            ORDER BY g.group_id, e.created_at DESC
         """
 
         rows = await self._db.fetch(sql, *params)
-        remaining_groups = len(non_empty)
         for row in rows:
-            row_tickers = list(row.get("tickers", []))
-            matched_groups: set[str] = set()
-            for tkr in row_tickers:
-                for gid in ticker_to_groups.get(tkr, ()):
-                    if len(result[gid]) < limit_per_group:
-                        matched_groups.add(gid)
-            if not matched_groups:
-                continue
-
-            event_dict = {
-                "event_id": row["event_id"],
-                "doc_id": row["doc_id"],
-                "event_type": row["event_type"],
-                "actor": row["actor"],
-                "action": row["action"],
-                "object": row["object"],
-                "time_ref": row["time_ref"],
-                "quantity": row["quantity"],
-                "tickers": row_tickers,
-                "confidence": row["confidence"],
-                "span_start": row["span_start"],
-                "span_end": row["span_end"],
-                "extractor_version": row["extractor_version"],
-                "created_at": row["created_at"],
-            }
-            for gid in matched_groups:
-                result[gid].append(event_dict)
-                if len(result[gid]) == limit_per_group:
-                    remaining_groups -= 1
-            if remaining_groups <= 0:
-                break
+            result[row["group_id"]].append(
+                {
+                    "event_id": row["event_id"],
+                    "doc_id": row["doc_id"],
+                    "event_type": row["event_type"],
+                    "actor": row["actor"],
+                    "action": row["action"],
+                    "object": row["object"],
+                    "time_ref": row["time_ref"],
+                    "quantity": row["quantity"],
+                    "tickers": list(row.get("tickers", [])),
+                    "confidence": row["confidence"],
+                    "span_start": row["span_start"],
+                    "span_end": row["span_end"],
+                    "extractor_version": row["extractor_version"],
+                    "created_at": row["created_at"],
+                }
+            )
         return result
 
     def _build_document_filters(
@@ -1925,9 +1911,10 @@ class DocumentRepository:
         """List lightweight document projections assigned to a theme.
 
         Omits embedding, embedding_minilm, raw_data, and full content
-        (truncating content to 300 chars in SQL).
+        (truncating content to 300 chars in SQL). ``@>`` (not ``= ANY``) lets a
+        GIN index on ``theme_ids`` drive the scan.
         """
-        conditions = ["$1 = ANY(theme_ids)"]
+        conditions = ["theme_ids @> ARRAY[$1]::text[]"]
         params: list[Any] = [theme_id]
         param_idx = 2
 

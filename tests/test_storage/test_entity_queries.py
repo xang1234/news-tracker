@@ -295,6 +295,9 @@ class TestSlimDocumentProjections:
         assert "raw_data" not in sql
         assert "LEFT(content, 300)" in sql
         assert "LIMIT $4 OFFSET $5" in sql
+        # @> can use a GIN index on theme_ids; = ANY(theme_ids) cannot.
+        assert "theme_ids @> ARRAY[$1]::text[]" in sql
+        assert "ANY(theme_ids)" not in sql
 
     @pytest.mark.asyncio
     async def test_list_documents_by_entity_pushes_platform_and_offset(self, repo, mock_db):
@@ -321,36 +324,55 @@ class TestSlimDocumentProjections:
         assert args[4] == 40
 
     @pytest.mark.asyncio
-    async def test_get_events_by_tickers_batch_single_gin_scan(self, repo, mock_db):
+    async def test_get_events_by_tickers_batch_bounds_each_group_in_sql(self, repo, mock_db):
         ts = datetime(2026, 2, 5, tzinfo=UTC)
+        event = {
+            "doc_id": "doc_1",
+            "event_type": "product_launch",
+            "actor": "NVIDIA",
+            "action": "launched",
+            "object": "Blackwell",
+            "time_ref": "Q1",
+            "quantity": None,
+            "tickers": ["NVDA"],
+            "confidence": 0.9,
+            "span_start": 0,
+            "span_end": 10,
+            "extractor_version": "v1",
+            "created_at": ts,
+        }
         mock_db.fetch.return_value = [
-            {
-                "event_id": "evt_1",
-                "doc_id": "doc_1",
-                "event_type": "product_launch",
-                "actor": "NVIDIA",
-                "action": "launched",
-                "object": "Blackwell",
-                "time_ref": "Q1",
-                "quantity": None,
-                "tickers": ["NVDA"],
-                "confidence": 0.9,
-                "span_start": 0,
-                "span_end": 10,
-                "extractor_version": "v1",
-                "created_at": ts,
-            }
+            {"group_id": "theme_1", "event_id": "evt_1", **event},
+            {"group_id": "theme_3", "event_id": "evt_1", **event},
+            {"group_id": "theme_3", "event_id": "evt_2", **event},
         ]
 
         result = await repo.get_events_by_tickers_batch(
-            {"theme_1": ["NVDA"], "theme_2": []},
+            {"theme_1": ["NVDA"], "theme_2": [], "theme_3": ["NVDA", "AMD"]},
             since=ts,
             until=ts,
             limit_per_group=60,
         )
-        assert len(result["theme_1"]) == 1
+
+        assert [e["event_id"] for e in result["theme_1"]] == ["evt_1"]
         assert result["theme_2"] == []
+        assert [e["event_id"] for e in result["theme_3"]] == ["evt_1", "evt_2"]
+        assert "group_id" not in result["theme_1"][0]
         mock_db.fetch.assert_awaited_once()
-        sql = mock_db.fetch.call_args[0][0]
-        assert "tickers && $1::text[]" in sql
-        assert "ORDER BY created_at DESC" in sql
+        sql, *args = mock_db.fetch.call_args[0]
+        # Each group gets its own LIMIT inside the database, so the rows that
+        # leave it are bounded by groups * limit_per_group, not by the window.
+        assert "CROSS JOIN LATERAL" in sql
+        assert "LIMIT $5" in sql
+        assert args[0] == ["theme_1", "theme_3", "theme_3"]
+        assert args[1] == ["NVDA", "NVDA", "AMD"]
+        assert args[4] == 60
+
+    @pytest.mark.asyncio
+    async def test_get_events_by_tickers_batch_empty_groups_skip_db(self, repo, mock_db):
+        ts = datetime(2026, 2, 5, tzinfo=UTC)
+
+        result = await repo.get_events_by_tickers_batch({"theme_1": []}, since=ts)
+
+        assert result == {"theme_1": []}
+        mock_db.fetch.assert_not_called()

@@ -88,6 +88,62 @@ class SentimentPropagation:
         self._graph = graph
         self._config = config or GraphConfig()
 
+    def _max_depth(self) -> int:
+        return min(self._config.propagation_max_depth, self._config.max_traversal_depth)
+
+    async def load_downstream_adjacency(
+        self, source_nodes: list[str]
+    ) -> dict[str, list[tuple[str, str, float]]]:
+        """Fetch, in one query, every edge ``propagate_from_adjacency`` can walk."""
+        return await self._graph.repository.get_downstream_adjacency(
+            source_nodes, self._max_depth()
+        )
+
+    def propagate_from_adjacency(
+        self,
+        adjacency: dict[str, list[tuple[str, str, float]]],
+        source_node: str,
+        sentiment_delta: float,
+        max_depth: int | None = None,
+        min_impact: float | None = None,
+    ) -> dict[str, PropagationImpact]:
+        """``propagate()`` over a ``load_downstream_adjacency()`` result, with no I/O.
+
+        Same level-by-level BFS (first arrival wins), so one adjacency fetch
+        serves any number of source nodes.
+        """
+        depth = max_depth if max_depth is not None else self._max_depth()
+        threshold = min_impact if min_impact is not None else self._config.propagation_min_impact
+        decay = self._config.propagation_default_decay
+
+        impacts: dict[str, PropagationImpact] = {}
+        frontier: list[tuple[str, float, tuple[PropagationHop, ...]]] = [
+            (source_node, sentiment_delta, ())
+        ]
+        for level in range(1, depth + 1):
+            next_frontier: list[tuple[str, float, tuple[PropagationHop, ...]]] = []
+            for source, src_impact, source_path in frontier:
+                for target, relation, confidence in adjacency.get(source, ()):
+                    if target == source_node or target in impacts:
+                        continue
+                    target_impact = (
+                        src_impact * self._get_edge_weight(relation) * confidence * decay
+                    )
+                    if abs(target_impact) < threshold:
+                        continue
+                    path = (*source_path, PropagationHop(source, target, relation, confidence))
+                    impacts[target] = PropagationImpact(
+                        node_id=target,
+                        impact=round(target_impact, 6),
+                        depth=level,
+                        path_relation=relation,
+                        edge_confidence=confidence,
+                        path=path,
+                    )
+                    next_frontier.append((target, impacts[target].impact, path))
+            frontier = next_frontier
+        return impacts
+
     def _get_edge_weight(self, relation: str) -> float:
         """Look up the propagation weight for an edge type."""
         field_name = _WEIGHT_FIELD_MAP.get(relation)

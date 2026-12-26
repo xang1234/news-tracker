@@ -61,7 +61,6 @@ from src.api.rate_limit import limiter
 from src.config.settings import get_settings as _get_settings
 from src.event_extraction.theme_integration import EventThemeLinker, ThemeWithEvents
 from src.factors.regimes import FactorRegimeService
-from src.graph.causal_graph import CausalGraph
 from src.graph.propagation import PropagationImpact, SentimentPropagation
 from src.graph.storage import GraphRepository
 from src.narrative.repository import NarrativeRepository
@@ -274,16 +273,7 @@ class _TickerNodeLookup:
         if unresolved:
             if isinstance(self._graph_repo, GraphRepository):
                 try:
-                    rows = await self._graph_repo._db.fetch(
-                        """
-                        SELECT node_id
-                        FROM causal_nodes
-                        WHERE node_id = ANY($1::text[])
-                          AND node_type = 'ticker'
-                        """,
-                        unresolved,
-                    )
-                    ticker_ids = {row["node_id"] for row in rows}
+                    ticker_ids = await self._graph_repo.filter_nodes_by_type(unresolved, "ticker")
                     for node_id in unresolved:
                         self._cache[node_id] = node_id in ticker_ids
                 except Exception as exc:
@@ -311,101 +301,19 @@ class _TickerNodeLookup:
 async def _fetch_downstream_adjacency_batch(
     propagation: SentimentPropagation,
     source_nodes: list[str],
-) -> tuple[dict[str, list[tuple[str, str, float]]], int] | None:
-    """Fetch deduplicated downstream adjacency edges for all source tickers in one query.
+) -> dict[str, list[tuple[str, str, float]]] | None:
+    """Fetch every source ticker's downstream edges in one query.
 
-    Uses ``UNION`` on the visited node frontier so diamond/cyclic subgraphs do
-    not explode into redundant path rows. Returns ``None`` when ``propagation``
-    is not backed by a concrete ``CausalGraph`` (e.g., unit-test mocks).
+    Returns ``None`` when ``propagation`` is not a ``SentimentPropagation``
+    (e.g., unit-test mocks), so callers fall back to per-ticker ``propagate()``.
     """
-    if not isinstance(propagation, SentimentPropagation) or not isinstance(
-        propagation._graph, CausalGraph
-    ):
+    if not isinstance(propagation, SentimentPropagation):
         return None
-    effective_depth = min(
-        propagation._config.propagation_max_depth,
-        propagation._graph._config.max_traversal_depth,
-    )
-    if not source_nodes or effective_depth <= 0:
-        return {}, effective_depth
-
     try:
-        rows = await propagation._graph.repository._db.fetch(
-            """
-            WITH RECURSIVE frontier(node_id, depth) AS (
-                SELECT unnest($1::text[]), 0
-
-                UNION
-
-                SELECT e.target, f.depth + 1
-                FROM frontier f
-                JOIN causal_edges e ON e.source = f.node_id
-                WHERE f.depth < $2 - 1
-            )
-            SELECT e.source, e.target, e.relation, e.confidence
-            FROM causal_edges e
-            WHERE e.source IN (SELECT DISTINCT node_id FROM frontier)
-            """,
-            source_nodes,
-            effective_depth,
-        )
+        return await propagation.load_downstream_adjacency(source_nodes)
     except Exception as exc:
         logger.warning("catalyst_propagation_batch_failed", error=str(exc))
-        return {}, effective_depth
-
-    adjacency: dict[str, list[tuple[str, str, float]]] = {}
-    for row in rows:
-        adjacency.setdefault(row["source"], []).append(
-            (row["target"], row["relation"], row["confidence"])
-        )
-    return adjacency, effective_depth
-
-
-def _propagate_from_adjacency(
-    propagation: SentimentPropagation,
-    source_node: str,
-    sentiment_delta: float,
-    adjacency: dict[str, list[tuple[str, str, float]]],
-    max_depth: int,
-    edge_weights: dict[str, float] | None = None,
-) -> dict[str, PropagationImpact]:
-    """Run level-by-level BFS propagation over a pre-fetched adjacency list."""
-    if source_node not in adjacency or max_depth <= 0:
         return {}
-
-    threshold = propagation._config.propagation_min_impact
-    decay = propagation._config.propagation_default_decay
-    weights = edge_weights if edge_weights is not None else {}
-    impacts: dict[str, PropagationImpact] = {}
-    current_frontier: list[tuple[str, float]] = [(source_node, sentiment_delta)]
-
-    for level in range(1, max_depth + 1):
-        next_frontier: list[tuple[str, float]] = []
-        for src, src_impact in current_frontier:
-            for target, relation, confidence in adjacency.get(src, ()):
-                if target == source_node or target in impacts:
-                    continue
-                edge_weight = weights.get(relation)
-                if edge_weight is None:
-                    edge_weight = propagation._get_edge_weight(relation)
-                    weights[relation] = edge_weight
-                target_impact = src_impact * edge_weight * confidence * decay
-                if abs(target_impact) < threshold:
-                    continue
-
-                rounded_impact = round(target_impact, 6)
-                impacts[target] = PropagationImpact(
-                    node_id=target,
-                    impact=rounded_impact,
-                    depth=level,
-                    path_relation=relation,
-                    edge_confidence=confidence,
-                )
-                next_frontier.append((target, rounded_impact))
-        if not next_frontier:
-            break
-        current_frontier = next_frontier
-    return impacts
 
 
 async def _build_market_catalyst_bounded(
@@ -433,9 +341,7 @@ async def _build_market_catalyst(
     run_documents: list[dict[str, Any]] | None = None,
     raw_events: list[dict[str, Any]] | None = None,
     downstream_adjacency: dict[str, list[tuple[str, str, float]]] | None = None,
-    propagation_max_depth: int = 3,
     propagation_cache: dict[tuple[str, float], dict[str, PropagationImpact]] | None = None,
-    edge_weights: dict[str, float] | None = None,
 ) -> MarketCatalystItem | None:
     if theme is None:
         theme = await theme_repo.get_by_id(run.theme_id, include_centroid=False)
@@ -490,13 +396,8 @@ async def _build_market_catalyst(
                 cache_key = (item.ticker, delta)
                 cached = propagation_cache.get(cache_key) if propagation_cache is not None else None
                 if cached is None:
-                    cached = _propagate_from_adjacency(
-                        propagation,
-                        source_node=item.ticker,
-                        sentiment_delta=delta,
-                        adjacency=downstream_adjacency,
-                        max_depth=propagation_max_depth,
-                        edge_weights=edge_weights,
+                    cached = propagation.propagate_from_adjacency(
+                        downstream_adjacency, item.ticker, delta
                     )
                     if propagation_cache is not None:
                         propagation_cache[cache_key] = cached
@@ -876,17 +777,17 @@ async def get_market_catalysts(
         )
     )
 
-    themes_by_id, latest_metrics_by_theme, run_docs_by_run, adjacency_result = await asyncio.gather(
+    (
+        themes_by_id,
+        latest_metrics_by_theme,
+        run_docs_by_run,
+        downstream_adjacency,
+    ) = await asyncio.gather(
         theme_repo.get_by_ids(theme_ids, include_centroid=False),
         theme_repo.get_latest_metrics_batch(theme_ids, start=metrics_start, end=today),
         narrative_repo.get_run_documents_batch(run_ids, limit_per_run=8),
         _fetch_downstream_adjacency_batch(propagation, all_primary_tickers),
     )
-
-    downstream_adjacency: dict[str, list[tuple[str, str, float]]] | None = None
-    propagation_max_depth = 3
-    if adjacency_result is not None:
-        downstream_adjacency, propagation_max_depth = adjacency_result
 
     ticker_groups = {
         tid: theme.top_tickers for tid, theme in themes_by_id.items() if theme.top_tickers
@@ -913,7 +814,6 @@ async def get_market_catalysts(
         )
 
     propagation_cache: dict[tuple[str, float], dict[str, PropagationImpact]] = {}
-    edge_weights: dict[str, float] = {}
     semaphore = asyncio.Semaphore(min(CATALYST_BUILD_CONCURRENCY, max(len(rows), 1)))
     catalysts = await asyncio.gather(
         *[
@@ -933,9 +833,7 @@ async def get_market_catalysts(
                 run_documents=run_docs_by_run.get(row["run"].run_id, []),
                 raw_events=events_by_theme.get(row["run"].theme_id, []),
                 downstream_adjacency=downstream_adjacency,
-                propagation_max_depth=propagation_max_depth,
                 propagation_cache=propagation_cache,
-                edge_weights=edge_weights,
             )
             for row in rows
             if row["run"].theme_id in themes_by_id

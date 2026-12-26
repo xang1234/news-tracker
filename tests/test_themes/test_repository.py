@@ -922,12 +922,28 @@ class TestSlimProjectionsAndBatching:
         mock_database.fetch.return_value = [slim_row]
         repo = ThemeRepository(mock_database)
 
-        result = await repo.get_by_ids(["theme_a1b2c3d4e5f6", "theme_missing"])
+        result = await repo.get_by_ids(
+            ["theme_a1b2c3d4e5f6", "theme_missing"], include_centroid=False
+        )
 
         assert list(result.keys()) == ["theme_a1b2c3d4e5f6"]
         sql = mock_database.fetch.call_args[0][0]
         assert "theme_id = ANY($1::text[])" in sql
         assert "centroid" not in sql
+
+    @pytest.mark.asyncio
+    async def test_get_by_ids_includes_centroid_by_default(
+        self,
+        mock_database: AsyncMock,
+        sample_db_row: dict,
+    ) -> None:
+        """Like get_by_id and get_all, the bulk getter returns full themes by default."""
+        mock_database.fetch.return_value = [sample_db_row]
+        repo = ThemeRepository(mock_database)
+
+        result = await repo.get_by_ids(["theme_a1b2c3d4e5f6"])
+
+        assert result["theme_a1b2c3d4e5f6"].centroid.shape == (768,)
 
     @pytest.mark.asyncio
     async def test_get_by_ids_empty_skips_db(self, mock_database: AsyncMock) -> None:
