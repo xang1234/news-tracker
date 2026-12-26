@@ -110,3 +110,17 @@ async def test_batch_cache_matches_the_single_key_entries_main_wrote() -> None:
     single_svc, _ = _service(single_redis)
     await single_svc._cache_embedding(ARTICLE, embedding, ModelType.FINBERT)
     assert (batch_redis.store, batch_redis.ttls) == (single_redis.store, single_redis.ttls)
+
+
+async def test_cache_round_trips_are_chunked_and_a_corrupt_entry_is_one_miss() -> None:
+    redis = FakeRedis()
+    svc, model = _service(redis)
+    texts = [f"chip news {i}" for i in range(1_100)]
+
+    await svc.embed_batch(texts, ModelType.FINBERT)
+    assert redis.calls == {"get": 0, "mget": 3, "setex": 0, "pipeline": 3}  # 500 keys each
+
+    redis.store[svc._make_cache_key(texts[7], ModelType.FINBERT)] = "{not json"
+    model.shapes.clear()
+    await svc.embed_batch(texts, ModelType.FINBERT)
+    assert sum(rows for rows, _ in model.shapes) == 1  # only the corrupt entry re-ran

@@ -16,6 +16,7 @@ from src.claims.schemas import EvidenceClaim
 from src.retrieval.schemas import ClaimRetrievalFilter
 from src.storage.database import Database
 from src.storage.pgvector import to_pgvector_literal
+from src.storage.repository import batch_write_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -55,21 +56,21 @@ class ClaimRetrievalRepository:
         """
         if not pairs:
             return 0
-        pairs = list(dict(pairs).items())  # a repeated id keeps its last value
-        claim_ids = [claim_id for claim_id, _ in pairs]
-        vec_literals = [to_pgvector_literal(embedding) for _, embedding in pairs]
-        rows = await self._db.fetch(
-            """
-            UPDATE news_intel.evidence_claims AS c
-            SET embedding = v.emb::vector(384), embedded_at = NOW()
-            FROM unnest($1::text[], $2::text[]) AS v(claim_id, emb)
-            WHERE c.claim_id = v.claim_id
-            RETURNING c.claim_id
-            """,
-            claim_ids,
-            vec_literals,
-        )
-        return len(rows)
+        updated = 0
+        for chunk in batch_write_chunks(pairs):
+            rows = await self._db.fetch(
+                """
+                UPDATE news_intel.evidence_claims AS c
+                SET embedding = v.emb::vector(384), embedded_at = NOW()
+                FROM unnest($1::text[], $2::text[]) AS v(claim_id, emb)
+                WHERE c.claim_id = v.claim_id
+                RETURNING c.claim_id
+                """,
+                [claim_id for claim_id, _ in chunk],
+                [to_pgvector_literal(embedding) for _, embedding in chunk],
+            )
+            updated += len(rows)
+        return updated
 
     async def list_unembedded(self, limit: int) -> list[EvidenceClaim]:
         """List active claims that still lack a retrieval embedding."""

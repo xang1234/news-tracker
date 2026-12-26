@@ -22,6 +22,20 @@ from src.storage.pgvector import to_pgvector_literal
 logger = logging.getLogger(__name__)
 
 
+WRITE_CHUNK_ROWS = 500
+
+
+def batch_write_chunks(pairs: list[tuple[str, Any]]) -> list[list[tuple[str, Any]]]:
+    """Prepare ``(id, value)`` pairs for ``UPDATE ... FROM unnest()`` statements.
+
+    A repeated id keeps its last value, as one write per id did (a join would pick
+    an arbitrary row). Ids are sorted so concurrent batch writers lock rows in one
+    order, and each statement carries at most ``WRITE_CHUNK_ROWS`` rows.
+    """
+    ordered = sorted(dict(pairs).items(), key=lambda pair: pair[0])
+    return [ordered[i : i + WRITE_CHUNK_ROWS] for i in range(0, len(ordered), WRITE_CHUNK_ROWS)]
+
+
 class DocumentRepository:
     """
     Repository for document storage and retrieval.
@@ -687,10 +701,6 @@ class DocumentRepository:
         """
         if not updates:
             return set()
-        updates = list(dict(updates).items())  # a repeated id keeps its last value
-
-        doc_ids = [doc_id for doc_id, _ in updates]
-        vec_literals = [to_pgvector_literal(embedding) for _, embedding in updates]
         column = "embedding_minilm" if minilm else "embedding"
         sql = f"""
             UPDATE documents AS d
@@ -699,8 +709,15 @@ class DocumentRepository:
             WHERE d.id = v.id
             RETURNING d.id
         """
-        rows = await self._db.fetch(sql, doc_ids, vec_literals)
-        return {row["id"] for row in rows}
+        updated: set[str] = set()
+        for chunk in batch_write_chunks(updates):
+            rows = await self._db.fetch(
+                sql,
+                [doc_id for doc_id, _ in chunk],
+                [to_pgvector_literal(embedding) for _, embedding in chunk],
+            )
+            updated.update(row["id"] for row in rows)
+        return updated
 
     async def update_sentiment(
         self,
@@ -741,10 +758,6 @@ class DocumentRepository:
         """
         if not updates:
             return set()
-        updates = list(dict(updates).items())  # a repeated id keeps its last value
-
-        doc_ids = [doc_id for doc_id, _ in updates]
-        payloads = [json.dumps(sentiment) for _, sentiment in updates]
         sql = """
             UPDATE documents AS d
             SET sentiment = v.sent::jsonb, updated_at = NOW()
@@ -752,8 +765,15 @@ class DocumentRepository:
             WHERE d.id = v.id
             RETURNING d.id
         """
-        rows = await self._db.fetch(sql, doc_ids, payloads)
-        return {row["id"] for row in rows}
+        updated: set[str] = set()
+        for chunk in batch_write_chunks(updates):
+            rows = await self._db.fetch(
+                sql,
+                [doc_id for doc_id, _ in chunk],
+                [json.dumps(sentiment) for _, sentiment in chunk],
+            )
+            updated.update(row["id"] for row in rows)
+        return updated
 
     async def update_themes(
         self,

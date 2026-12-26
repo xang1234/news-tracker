@@ -262,6 +262,7 @@ class BERTopicService:
                 # Keep the cached row current (sim_matrix above is already computed).
                 # A dtype change would be cast away, so leave it stale to force a rebuild.
                 if theme.centroid.dtype == cen_normalized.dtype:
+                    theme.centroid.setflags(write=False)
                     cached_centroids[max_idx] = theme.centroid
                     cen_normalized[max_idx] = _normalize_rows(theme.centroid[np.newaxis, :])[0]
                 results.append((doc_id, [theme_ids_ordered[max_idx]], max_sim))
@@ -298,7 +299,9 @@ class BERTopicService:
 
         Rebuilding vstacks and normalizes every centroid, which dominates a
         single-document ``transform``. Any theme added, removed, renamed, or given
-        a new centroid array (merge, daily job) misses the identity check.
+        a new centroid array (merge, daily job) misses the identity check. Cached
+        arrays are made read-only, so an in-place write raises instead of leaving
+        the normalized rows stale.
         """
         cache = self._centroid_cache
         if (
@@ -307,6 +310,8 @@ class BERTopicService:
             or any(c is not t.centroid for c, t in zip(cache[1], themes, strict=True))
         ):
             centroids = [t.centroid for t in themes]
+            for centroid in centroids:
+                centroid.setflags(write=False)
             cache = (theme_ids, centroids, _normalize_rows(np.vstack(centroids)))
             self._centroid_cache = cache
         return cache[1], cache[2]

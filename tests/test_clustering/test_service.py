@@ -1071,6 +1071,19 @@ class TestCentroidCacheAndBoundedCandidates:
         clone._centroid_cache = None
         return clone.transform([doc_id], emb, [doc_id])
 
+    def test_cached_centroids_reject_in_place_writes(self, fitted_service):
+        """An in-place edit would keep the array identity and leave the cache stale, so the
+        cached arrays (including an EMA-updated one) are read-only and the write raises."""
+        theme_0 = _get_theme_by_topic_id(fitted_service, 0)
+        theme_1 = _get_theme_by_topic_id(fitted_service, 1)
+        fitted_service.transform(["d1"], self._near(theme_0, 1), ["d1"])  # EMA on theme 0
+
+        for theme in (theme_0, theme_1):
+            with pytest.raises(ValueError, match="read-only"):
+                theme.centroid += 1.0
+            with pytest.raises(ValueError, match="read-only"):
+                theme.centroid[0] = 0.0
+
     def test_cache_is_reused_across_transforms_and_tracks_ema_updates(self, fitted_service):
         theme_0 = _get_theme_by_topic_id(fitted_service, 0)
         fitted_service.transform(["d1"], self._near(theme_0, 1), ["d1"])

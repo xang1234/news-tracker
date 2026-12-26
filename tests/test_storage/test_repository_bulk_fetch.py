@@ -136,3 +136,18 @@ async def test_batch_writes_keep_the_last_value_for_a_repeated_id(repo, mock_db)
     await repo.update_sentiment_batch([("a", {"label": "negative"}), ("a", {"label": "positive"})])
     _, ids, payloads = mock_db.fetch.await_args.args
     assert (ids, payloads) == (["a"], ['{"label": "positive"}'])
+
+
+@pytest.mark.asyncio
+async def test_batch_writes_are_sorted_and_chunked(repo, mock_db):
+    """Each statement carries at most 500 rows, in id order, so concurrent batch writers lock
+    rows in one order and no single UPDATE holds locks on an unbounded row set."""
+    mock_db.fetch = AsyncMock(side_effect=lambda sql, ids, vals: [{"id": i} for i in ids])
+    updates = [(f"doc_{i:04d}", [float(i)]) for i in reversed(range(1_201))]
+
+    updated = await repo.update_embedding_batch(updates)
+
+    sent = [call.args[1] for call in mock_db.fetch.await_args_list]
+    assert [len(ids) for ids in sent] == [500, 500, 201]
+    assert [i for ids in sent for i in ids] == sorted(doc_id for doc_id, _ in updates)
+    assert updated == {doc_id for doc_id, _ in updates}

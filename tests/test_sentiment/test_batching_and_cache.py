@@ -130,3 +130,43 @@ async def test_batch_cache_matches_the_single_key_entries_main_wrote() -> None:
     assert batch_redis.ttls == {key: batch_svc._config.cache_ttl_seconds}
     # Like main, the entry is cached before processing_time_ms is filled in.
     assert json.loads(batch_redis.store[key]) == {**result, "processing_time_ms": 0.0}
+
+
+def _stable(result: dict) -> dict:
+    return {k: v for k, v in result.items() if k not in ("analyzed_at", "processing_time_ms")}
+
+
+async def test_entity_batch_matches_the_single_method_contract() -> None:
+    """Items analyze_with_entities would send to analyze() (no entities, or entity sentiment
+    disabled) go through analyze() in the batch method too."""
+    ents = [{"text": "TSMC", "type": "COMPANY", "start": 0, "end": 4}]
+    items = [(ARTICLE, ents), (TWEET, []), ("amd flat", ents)]
+    for enabled in (True, False):
+        svc, _ = _service(enable_entity_sentiment=enabled)
+        batched = await svc.analyze_with_entities_batch(items)
+        single = [await svc.analyze_with_entities(text, e) for text, e in items]
+        assert [_stable(r) for r in batched] == [_stable(r) for r in single]
+        assert [("entity_sentiments" in r) for r in batched] == [enabled, False, enabled]
+
+
+async def test_cache_round_trips_are_chunked_for_large_batches() -> None:
+    redis = FakeRedis()
+    svc, _ = _service(redis)
+    texts = [f"chip news {i}" for i in range(1_100)]
+
+    await svc.analyze_batch(texts)
+
+    assert redis.calls == {"get": 0, "mget": 3, "setex": 0, "pipeline": 3}  # 500 keys each
+
+
+async def test_one_corrupt_cache_entry_is_one_miss() -> None:
+    """With one GET per key, a corrupt entry missed alone; the batch read keeps the other hits."""
+    redis = FakeRedis()
+    svc, model = _service(redis)
+    await svc.analyze_batch([TWEET, ARTICLE, "amd flat"])
+    redis.store[svc._make_cache_key(ARTICLE)] = "{not json"
+    model.shapes.clear()
+
+    await svc.analyze_batch([TWEET, ARTICLE, "amd flat"])
+
+    assert sum(rows for rows, _ in model.shapes) == 1  # only ARTICLE re-ran

@@ -13,6 +13,7 @@ import redis.asyncio as redis
 import structlog
 
 from src.embedding.config import EmbeddingConfig, ModelType
+from src.inference.redis_cache import mget_json, setex_json
 from src.inference.runtime import (
     RuntimeSelection,
     get_ort,
@@ -280,15 +281,14 @@ class EmbeddingService:
     async def _get_cached_embeddings(
         self, texts: list[str], model_type: ModelType
     ) -> list[list[float] | None]:
-        """Fetch cached embeddings for many texts in one MGET round trip."""
+        """Fetch cached embeddings for many texts with chunked MGETs."""
         if not texts or not self._config.cache_enabled or not self._redis:
             return [None] * len(texts)
 
         try:
-            raw_values = await self._redis.mget(
-                [self._make_cache_key(text, model_type) for text in texts]
+            return await mget_json(
+                self._redis, [self._make_cache_key(text, model_type) for text in texts]
             )
-            return [json.loads(raw) if raw else None for raw in raw_values]
         except Exception as e:
             logger.warning("Cache retrieval failed", error=str(e))
             return [None] * len(texts)
@@ -296,19 +296,16 @@ class EmbeddingService:
     async def _cache_embeddings(
         self, items: list[tuple[str, list[float]]], model_type: ModelType
     ) -> None:
-        """Store many embeddings with one pipelined SETEX round trip."""
+        """Store many embeddings with chunked, pipelined SETEXs."""
         if not items or not self._config.cache_enabled or not self._redis:
             return
 
         try:
-            pipe = self._redis.pipeline(transaction=False)
-            for text, embedding in items:
-                pipe.setex(
-                    self._make_cache_key(text, model_type),
-                    self._config.cache_ttl_seconds,
-                    json.dumps(embedding),
-                )
-            await pipe.execute()
+            await setex_json(
+                self._redis,
+                [(self._make_cache_key(text, model_type), emb) for text, emb in items],
+                self._config.cache_ttl_seconds,
+            )
         except Exception as e:
             logger.warning("Cache storage failed", error=str(e))
 

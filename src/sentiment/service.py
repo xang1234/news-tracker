@@ -14,6 +14,7 @@ import numpy as np
 import redis.asyncio as redis
 import structlog
 
+from src.inference.redis_cache import mget_json, setex_json
 from src.inference.runtime import (
     RuntimeSelection,
     get_ort,
@@ -272,14 +273,13 @@ class SentimentService:
             logger.warning("Cache storage failed", error=str(e))
 
     async def _get_cached_results(self, texts: list[str]) -> list[dict[str, Any] | None]:
-        """Fetch cached results for many texts in one MGET round trip."""
+        """Fetch cached results for many texts with chunked MGETs."""
         if not texts or not self._config.cache_enabled or not self._redis:
             return [None] * len(texts)
 
         metrics = get_metrics()
         try:
-            raw_values = await self._redis.mget([self._make_cache_key(t) for t in texts])
-            results = [json.loads(raw) if raw else None for raw in raw_values]
+            results = await mget_json(self._redis, [self._make_cache_key(t) for t in texts])
         except Exception as e:
             logger.warning("Cache retrieval failed", error=str(e))
             results = [None] * len(texts)
@@ -289,19 +289,16 @@ class SentimentService:
         return results
 
     async def _cache_results(self, items: list[tuple[str, dict[str, Any]]]) -> None:
-        """Store many results with one pipelined SETEX round trip."""
+        """Store many results with chunked, pipelined SETEXs."""
         if not items or not self._config.cache_enabled or not self._redis:
             return
 
         try:
-            pipe = self._redis.pipeline(transaction=False)
-            for text, result in items:
-                pipe.setex(
-                    self._make_cache_key(text),
-                    self._config.cache_ttl_seconds,
-                    json.dumps(result),
-                )
-            await pipe.execute()
+            await setex_json(
+                self._redis,
+                [(self._make_cache_key(text), result) for text, result in items],
+                self._config.cache_ttl_seconds,
+            )
         except Exception as e:
             logger.warning("Cache storage failed", error=str(e))
 
@@ -522,13 +519,33 @@ class SentimentService:
         if not self._config.enable_entity_sentiment or not entities:
             return await self.analyze(text)
 
-        return (await self.analyze_with_entities_batch([(text, entities)]))[0]
+        return (await self._analyze_entity_docs([(text, entities)]))[0]
 
     async def analyze_with_entities_batch(
         self,
         items: list[tuple[str, list[dict[str, Any]]]],
     ) -> list[dict[str, Any]]:
-        """Analyze document and entity-level sentiment for many documents, in input order.
+        """Batch form of ``analyze_with_entities``, results in input order.
+
+        Like the single-document method, an item goes through ``analyze`` when entity
+        sentiment is disabled or it has no entities.
+        """
+        enabled = self._config.enable_entity_sentiment
+        entity_idx = [i for i, (_, entities) in enumerate(items) if enabled and entities]
+        results: list[dict[str, Any] | None] = [None] * len(items)
+        for i, (text, entities) in enumerate(items):
+            if not (enabled and entities):
+                results[i] = await self.analyze(text)
+        scored = await self._analyze_entity_docs([items[i] for i in entity_idx])
+        for i, result in zip(entity_idx, scored, strict=True):
+            results[i] = result
+        return results  # type: ignore[return-value]
+
+    async def _analyze_entity_docs(
+        self,
+        items: list[tuple[str, list[dict[str, Any]]]],
+    ) -> list[dict[str, Any]]:
+        """Score documents that have entities, in input order.
 
         Documents and their ~45-token entity context windows are scored in two
         separate length-sorted passes, so a context window is never padded to a
