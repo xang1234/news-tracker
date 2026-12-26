@@ -664,6 +664,26 @@ async def test_rate_limiter_cancelled_wait_returns_its_token() -> None:
 
 
 @pytest.mark.asyncio
+async def test_rate_limiter_waiter_behind_a_cancelled_one_takes_its_slot() -> None:
+    limiter = RateLimiter(rate=600)  # one token per 100 ms
+    limiter._tokens = 0.0
+    limiter._last_update = time.monotonic()
+    first = asyncio.create_task(limiter.acquire())
+    await asyncio.sleep(0.01)
+    t0 = time.perf_counter()
+    second = asyncio.create_task(limiter.acquire())
+    await asyncio.sleep(0.01)
+    first.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await first
+
+    await second
+
+    # The second caller takes the first one's slot (~0.1 s in), not the next (~0.2 s).
+    assert time.perf_counter() - t0 < 0.15
+
+
+@pytest.mark.asyncio
 @respx.mock
 async def test_only_refilled_host_limiters_are_dropped() -> None:
     feeds = {h: _feed(h, url=f"https://{h}.example.com/rss.xml") for h in ("a", "b", "c")}

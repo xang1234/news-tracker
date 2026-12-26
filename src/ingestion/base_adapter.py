@@ -46,9 +46,8 @@ class RateLimiter:
         Wait until a token is available, then consume it.
 
         This implements a smooth rate limiter that refills tokens continuously
-        rather than in bursts. The token is reserved under the lock (the
-        balance may go negative) and the wait happens outside it, so
-        concurrent callers queue at exactly ``rate`` per minute.
+        rather than in bursts. Callers queue on the lock, so a cancelled waiter
+        consumes nothing and the next one takes its turn.
         """
         async with self._lock:
             now = time.monotonic()
@@ -60,17 +59,18 @@ class RateLimiter:
                 float(self.rate),
                 self._tokens + elapsed * (self.rate / 60.0),
             )
-            self._tokens -= 1
-            wait_time = -self._tokens * 60.0 / self.rate
 
-        if wait_time > 0:
-            logger.debug(f"Rate limited, waiting {wait_time:.2f}s")
-            try:
+            if self._tokens < 1:
+                # Wait for token to become available
+                wait_time = (1 - self._tokens) * 60.0 / self.rate
+                logger.debug(f"Rate limited, waiting {wait_time:.2f}s")
                 await asyncio.sleep(wait_time)
-            except asyncio.CancelledError:
-                # Hand the unused token back so later callers aren't slowed down.
-                self._tokens += 1
-                raise
+                self._tokens = 0
+                # The wait earned this token; don't credit it as refill again
+                # (that granted the next caller a free token: ~2x the rate).
+                self._last_update = time.monotonic()
+            else:
+                self._tokens -= 1
 
     def is_full(self) -> bool:
         """Whether the bucket has refilled; a full limiter acts exactly like a new one."""
