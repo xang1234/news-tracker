@@ -20,6 +20,7 @@ import {
   type TrendingEntityItem,
 } from '@/api/hooks/useEntities';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { useFilterOffset } from '@/hooks/useFilterOffset';
 import { latency } from '@/lib/formatters';
 import { cn } from '@/lib/utils';
 
@@ -44,30 +45,22 @@ export default function Entities() {
   const [tab, setTab] = useState<Tab>('all');
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [filters, setFilters] = useState<EntityFilterValues>(DEFAULT_ENTITY_FILTERS);
-  const [offset, setOffset] = useState(0);
 
   const debouncedSearch = useDebouncedValue(filters.search, 250);
-  const apiFilters = useMemo<ApiEntityFilters>(
-    () =>
-      buildApiFilters(
-        {
-          entity_type: filters.entity_type,
-          sort: filters.sort,
-          limit: filters.limit,
-          search: debouncedSearch,
-        },
-        offset,
-      ),
-    [filters.entity_type, filters.sort, filters.limit, debouncedSearch, offset],
+  const queryFilters = useMemo<EntityFilterValues>(
+    () => ({
+      entity_type: filters.entity_type,
+      sort: filters.sort,
+      limit: filters.limit,
+      search: debouncedSearch,
+    }),
+    [filters.entity_type, filters.sort, filters.limit, debouncedSearch],
   );
+  const [offset, setOffset] = useFilterOffset(queryFilters);
+  const apiFilters = useMemo(() => buildApiFilters(queryFilters, offset), [queryFilters, offset]);
   const { data, isLoading, isError, error } = useEntities(apiFilters, tab === 'all');
   const stats = useEntityStats();
   const trending = useTrendingEntities(tab === 'trending');
-
-  const handleFilterChange = useCallback((next: EntityFilterValues) => {
-    setFilters(next);
-    setOffset(0);
-  }, []);
 
   const renderEntityCard = useCallback(
     (e: EntitySummaryItem) => (
@@ -175,7 +168,7 @@ export default function Entities() {
                 isOpen={filtersOpen}
                 onToggle={() => setFiltersOpen(!filtersOpen)}
                 filters={filters}
-                onChange={handleFilterChange}
+                onChange={setFilters}
               />
             </div>
 

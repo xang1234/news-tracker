@@ -4,6 +4,7 @@ import { ChevronLeft, ChevronRight, FileSearch, Scale } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { OffscreenList } from '@/components/ui/OffscreenList';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { useFilterOffset } from '@/hooks/useFilterOffset';
 import { cn } from '@/lib/utils';
 import { timeAgo, pct, latency, formatDate, assertionVerdict } from '@/lib/formatters';
 import { ASSERTION_STATUS_COLORS } from '@/lib/constants';
@@ -28,7 +29,6 @@ export default function EvidencePage() {
   const [predicate, setPredicate] = useState('');
   const [status, setStatus] = useState('');
   const [minConfidence, setMinConfidence] = useState('');
-  const [offset, setOffset] = useState(0);
   const [liveReconciled, setLiveReconciled] = useState(false);
   const [selectedId, setSelectedId] = useState<string | undefined>(
     searchParams.get('assertion') ?? undefined,
@@ -38,7 +38,7 @@ export default function EvidencePage() {
   const debouncedPredicate = useDebouncedValue(predicate, 250);
   const debouncedMinConfidence = useDebouncedValue(minConfidence, 250);
 
-  const filters = useMemo<AssertionFilters>(
+  const queryFilters = useMemo<AssertionFilters>(
     () => ({
       concept_id: debouncedConceptId || undefined,
       predicate: debouncedPredicate || undefined,
@@ -48,10 +48,12 @@ export default function EvidencePage() {
           ? parseFloat(debouncedMinConfidence)
           : undefined,
       limit: PAGE_SIZE,
-      offset,
     }),
-    [debouncedConceptId, debouncedPredicate, status, debouncedMinConfidence, offset],
+    [debouncedConceptId, debouncedPredicate, status, debouncedMinConfidence],
   );
+  // Toggling the live source also returns to page 1, as before.
+  const [offset, setOffset] = useFilterOffset([queryFilters, liveReconciled]);
+  const filters = useMemo(() => ({ ...queryFilters, offset }), [queryFilters, offset]);
 
   // Published read-model (default) vs. live reconciliation-engine output. Only
   // one query is enabled at a time.
@@ -80,10 +82,6 @@ export default function EvidencePage() {
     [selectedId, handleSelectAssertion],
   );
 
-  function handleFilterChange() {
-    setOffset(0);
-  }
-
   // Pagination
   const total = data?.total ?? 0;
   const showing = data ? data.assertions.length : 0;
@@ -105,10 +103,7 @@ export default function EvidencePage() {
               placeholder="e.g. TSMC"
               value={conceptId}
               disabled={liveReconciled}
-              onChange={(e) => {
-                setConceptId(e.target.value);
-                handleFilterChange();
-              }}
+              onChange={(e) => setConceptId(e.target.value)}
               className="h-8 w-40 rounded border border-border bg-card px-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
             />
           </div>
@@ -119,10 +114,7 @@ export default function EvidencePage() {
               placeholder="e.g. supplies_to"
               value={predicate}
               disabled={liveReconciled}
-              onChange={(e) => {
-                setPredicate(e.target.value);
-                handleFilterChange();
-              }}
+              onChange={(e) => setPredicate(e.target.value)}
               className="h-8 w-40 rounded border border-border bg-card px-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
             />
           </div>
@@ -130,10 +122,7 @@ export default function EvidencePage() {
             <label className="text-xs text-muted-foreground">Status</label>
             <select
               value={status}
-              onChange={(e) => {
-                setStatus(e.target.value);
-                handleFilterChange();
-              }}
+              onChange={(e) => setStatus(e.target.value)}
               className="h-8 w-32 rounded border border-border bg-card px-2 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
             >
               <option value="">All</option>
@@ -153,10 +142,7 @@ export default function EvidencePage() {
               step="0.1"
               value={minConfidence}
               disabled={liveReconciled}
-              onChange={(e) => {
-                setMinConfidence(e.target.value);
-                handleFilterChange();
-              }}
+              onChange={(e) => setMinConfidence(e.target.value)}
               className="h-8 w-28 rounded border border-border bg-card px-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
             />
           </div>
@@ -164,10 +150,7 @@ export default function EvidencePage() {
             <label className="text-xs text-muted-foreground">Source</label>
             <button
               type="button"
-              onClick={() => {
-                setLiveReconciled((v) => !v);
-                handleFilterChange();
-              }}
+              onClick={() => setLiveReconciled((v) => !v)}
               className={cn(
                 'flex h-8 items-center gap-1.5 rounded border px-2 text-sm transition-colors',
                 liveReconciled

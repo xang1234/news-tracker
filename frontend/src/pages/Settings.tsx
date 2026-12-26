@@ -6,6 +6,7 @@ import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
 import { SourcesTable, SourcesTableSkeleton } from '@/components/domain/SourcesTable';
 import { SecuritiesTable, SecuritiesTableSkeleton } from '@/components/domain/SecuritiesTable';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { useFilterOffset } from '@/hooks/useFilterOffset';
 import {
   SourcesFilters,
   DEFAULT_SOURCES_FILTERS,
@@ -71,24 +72,24 @@ export default function Settings() {
   // --- Sources state ---
   const [srcFiltersOpen, setSrcFiltersOpen] = useState(false);
   const [srcFilters, setSrcFilters] = useState<SourcesFilterValues>(DEFAULT_SOURCES_FILTERS);
-  const [srcOffset, setSrcOffset] = useState(0);
   const [addOpen, setAddOpen] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [editItem, setEditItem] = useState<SourceItem | null>(null);
 
   const debouncedSrcSearch = useDebouncedValue(srcFilters.search, 250);
-  const srcApiFilters = useMemo<ApiSourceFilters>(
-    () =>
-      buildSourceApiFilters(
-        {
-          platform: srcFilters.platform,
-          activeOnly: srcFilters.activeOnly,
-          limit: srcFilters.limit,
-          search: debouncedSrcSearch,
-        },
-        srcOffset,
-      ),
-    [srcFilters.platform, srcFilters.activeOnly, srcFilters.limit, debouncedSrcSearch, srcOffset],
+  const srcQueryFilters = useMemo<SourcesFilterValues>(
+    () => ({
+      platform: srcFilters.platform,
+      activeOnly: srcFilters.activeOnly,
+      limit: srcFilters.limit,
+      search: debouncedSrcSearch,
+    }),
+    [srcFilters.platform, srcFilters.activeOnly, srcFilters.limit, debouncedSrcSearch],
+  );
+  const [srcOffset, setSrcOffset] = useFilterOffset(srcQueryFilters);
+  const srcApiFilters = useMemo(
+    () => buildSourceApiFilters(srcQueryFilters, srcOffset),
+    [srcQueryFilters, srcOffset],
   );
   const sources = useSources(srcApiFilters, activeTab === 'sources');
   const createMutation = useCreateSource();
@@ -108,23 +109,23 @@ export default function Settings() {
   // --- Securities state ---
   const [secFiltersOpen, setSecFiltersOpen] = useState(false);
   const [secFilters, setSecFilters] = useState<SecuritiesFilterValues>(DEFAULT_SECURITIES_FILTERS);
-  const [secOffset, setSecOffset] = useState(0);
   const [secAddOpen, setSecAddOpen] = useState(false);
   const [secEditItem, setSecEditItem] = useState<SecurityItem | null>(null);
 
   const debouncedSecSearch = useDebouncedValue(secFilters.search, 250);
-  const secApiFilters = useMemo<ApiSecurityFilters>(
-    () =>
-      buildSecurityApiFilters(
-        {
-          activeOnly: secFilters.activeOnly,
-          exchange: secFilters.exchange,
-          limit: secFilters.limit,
-          search: debouncedSecSearch,
-        },
-        secOffset,
-      ),
-    [secFilters.activeOnly, secFilters.exchange, secFilters.limit, debouncedSecSearch, secOffset],
+  const secQueryFilters = useMemo<SecuritiesFilterValues>(
+    () => ({
+      activeOnly: secFilters.activeOnly,
+      exchange: secFilters.exchange,
+      limit: secFilters.limit,
+      search: debouncedSecSearch,
+    }),
+    [secFilters.activeOnly, secFilters.exchange, secFilters.limit, debouncedSecSearch],
+  );
+  const [secOffset, setSecOffset] = useFilterOffset(secQueryFilters);
+  const secApiFilters = useMemo(
+    () => buildSecurityApiFilters(secQueryFilters, secOffset),
+    [secQueryFilters, secOffset],
   );
   const securities = useSecurities(secApiFilters, activeTab === 'securities');
   const secCreateMutation = useCreateSecurity();
@@ -293,7 +294,7 @@ export default function Settings() {
                 isOpen={srcFiltersOpen}
                 onToggle={() => setSrcFiltersOpen(!srcFiltersOpen)}
                 filters={srcFilters}
-                onChange={(next) => { setSrcFilters(next); setSrcOffset(0); }}
+                onChange={setSrcFilters}
               />
             </div>
 
@@ -396,7 +397,7 @@ export default function Settings() {
                 isOpen={secFiltersOpen}
                 onToggle={() => setSecFiltersOpen(!secFiltersOpen)}
                 filters={secFilters}
-                onChange={(next) => { setSecFilters(next); setSecOffset(0); }}
+                onChange={setSecFilters}
               />
             </div>
 

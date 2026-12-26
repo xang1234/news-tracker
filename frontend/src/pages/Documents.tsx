@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { FileText, Database, Cpu, BarChart3, Clock, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
@@ -16,6 +16,7 @@ import {
   type DocumentListItem,
 } from '@/api/hooks/useDocuments';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { useFilterOffset } from '@/hooks/useFilterOffset';
 import { latency, timeAgo, pct } from '@/lib/formatters';
 
 function getDocumentKey(doc: DocumentListItem) {
@@ -44,29 +45,24 @@ function buildApiFilters(f: DocumentFilterValues, offset: number): ApiFilters {
 export default function Documents() {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [filters, setFilters] = useState<DocumentFilterValues>(DEFAULT_DOCUMENT_FILTERS);
-  const [offset, setOffset] = useState(0);
 
   const debouncedTicker = useDebouncedValue(filters.ticker, 250);
   const debouncedSearchText = useDebouncedValue(filters.searchText, 250);
   const debouncedMaxSpam = useDebouncedValue(filters.maxSpam, 250);
   const debouncedMinAuthority = useDebouncedValue(filters.minAuthority, 250);
 
-  const apiFilters = useMemo<ApiFilters>(
-    () =>
-      buildApiFilters(
-        {
-          platform: filters.platform,
-          contentType: filters.contentType,
-          sort: filters.sort,
-          order: filters.order,
-          limit: filters.limit,
-          ticker: debouncedTicker,
-          searchText: debouncedSearchText,
-          maxSpam: debouncedMaxSpam,
-          minAuthority: debouncedMinAuthority,
-        },
-        offset,
-      ),
+  const queryFilters = useMemo<DocumentFilterValues>(
+    () => ({
+      platform: filters.platform,
+      contentType: filters.contentType,
+      sort: filters.sort,
+      order: filters.order,
+      limit: filters.limit,
+      ticker: debouncedTicker,
+      searchText: debouncedSearchText,
+      maxSpam: debouncedMaxSpam,
+      minAuthority: debouncedMinAuthority,
+    }),
     [
       filters.platform,
       filters.contentType,
@@ -77,16 +73,12 @@ export default function Documents() {
       debouncedSearchText,
       debouncedMaxSpam,
       debouncedMinAuthority,
-      offset,
     ],
   );
+  const [offset, setOffset] = useFilterOffset(queryFilters);
+  const apiFilters = useMemo(() => buildApiFilters(queryFilters, offset), [queryFilters, offset]);
   const { data, isLoading, isError, error } = useDocuments(apiFilters);
   const { data: stats, isLoading: statsLoading } = useDocumentStats();
-
-  const handleFilterChange = useCallback((next: DocumentFilterValues) => {
-    setFilters(next);
-    setOffset(0);
-  }, []);
 
   // Pagination helpers
   const total = data?.total ?? 0;
@@ -165,7 +157,7 @@ export default function Documents() {
             isOpen={filtersOpen}
             onToggle={() => setFiltersOpen(!filtersOpen)}
             filters={filters}
-            onChange={handleFilterChange}
+            onChange={setFilters}
           />
         </div>
 
