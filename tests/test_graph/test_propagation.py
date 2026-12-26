@@ -421,6 +421,102 @@ class TestPropagateFromAdjacency:
         assert mock_database.fetch.call_args[0][1:] == (["A"], 2)
 
 
+# ── Mixed-Sign Diamonds (pinned to main) ────────────────
+
+# (source, target, relation, confidence, depth) in the order main's recursive CTE
+# returned them for these graphs on Postgres.
+_DIAMONDS: dict[str, list[tuple]] = {
+    "one_level": [
+        ("S", "n", "competes_with", 1.0, 1),
+        ("S", "p", "supplies_to", 1.0, 1),
+        ("n", "D", "drives", 1.0, 2),
+        ("p", "D", "drives", 1.0, 2),
+    ],
+    "two_hops": [
+        ("S", "A", "supplies_to", 1.0, 1),
+        ("S", "B", "supplies_to", 1.0, 1),
+        ("A", "z", "supplies_to", 1.0, 2),
+        ("B", "m", "competes_with", 1.0, 2),
+        ("z", "D", "drives", 1.0, 3),
+        ("m", "D", "drives", 1.0, 3),
+    ],
+    "pruned": [
+        ("S", "X", "blocks", 0.03, 1),  # |impact| below min_impact: pruned
+        ("S", "A", "depends_on", 1.0, 1),
+        ("X", "Y", "depends_on", 1.0, 2),  # X not reached yet at this row
+        ("A", "X", "depends_on", 1.0, 2),
+        ("X", "Y", "depends_on", 1.0, 3),
+    ],
+}
+
+
+def _rows(graph: str) -> list[dict]:
+    keys = ("source", "target", "relation", "confidence", "depth")
+    return [dict(zip(keys, edge, strict=True)) for edge in _DIAMONDS[graph]]
+
+
+def _summary(impacts: dict[str, PropagationImpact]) -> dict[str, tuple[float, int]]:
+    return {node: (i.impact, i.depth) for node, i in impacts.items()}
+
+
+class TestMixedSignDiamonds:
+    """Main's impacts on the rows its recursive CTE returned for these graphs.
+
+    Within a depth level the first edge to reach a node wins, so the result depends on
+    row order as well as edge signs: a faster traversal must reproduce both.
+    """
+
+    async def test_signs_meet_at_one_level(self, propagation, mock_database):
+        mock_database.fetch.return_value = _rows("one_level")
+        impacts = await propagation.propagate("S", 1.0)
+        assert _summary(impacts) == {"n": (-0.21, 1), "p": (0.42, 1), "D": (-0.0735, 2)}
+
+    async def test_signs_meet_after_two_hops(self, propagation, mock_database):
+        mock_database.fetch.return_value = _rows("two_hops")
+        impacts = await propagation.propagate("S", 1.0)
+        assert _summary(impacts) == {
+            "A": (0.42, 1),
+            "B": (0.42, 1),
+            "z": (0.1764, 2),
+            "m": (-0.0882, 2),
+            "D": (0.06174, 3),  # via z, the first arrival; via m it would be negative
+        }
+        assert [hop.from_node for hop in impacts["D"].path] == ["S", "A", "z"]
+
+    async def test_node_pruned_at_one_level_is_reached_at_the_next(
+        self, propagation, mock_database
+    ):
+        mock_database.fetch.return_value = _rows("pruned")
+        impacts = await propagation.propagate("S", 1.0)
+        assert _summary(impacts) == {"A": (0.56, 1), "X": (0.3136, 2), "Y": (0.175616, 3)}
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("name", list(_DIAMONDS))
+    async def test_postgres_traversal_matches_the_algorithm_over_its_rows(self, pg, name):
+        """On Postgres, propagate() equals main's algorithm over the rows the CTE returns.
+
+        The CTE orders only by depth, so row order inside a level is the plan's to pick;
+        comparing against the same run's rows keeps this exact without pinning it.
+        """
+        graph = CausalGraph(pg)
+        for source, target, relation, confidence, _ in _DIAMONDS[name]:
+            source, target = f"eqv_{name}_{source}", f"eqv_{name}_{target}"
+            await graph.ensure_node(source)
+            await graph.ensure_node(target)
+            await graph.repository.add_edge(source, target, relation, confidence)
+
+        origin = f"eqv_{name}_S"
+        stub = AsyncMock()
+        stub.get_downstream_edges.return_value = await graph.get_downstream_edges(
+            origin, max_depth=3
+        )
+        expected = await SentimentPropagation(stub).propagate(origin, 1.0)
+        actual = await SentimentPropagation(graph).propagate(origin, 1.0)
+
+        assert _summary(actual) == _summary(expected)
+        assert set(actual) == {f"eqv_{name}_{edge[1]}" for edge in _DIAMONDS[name]}
+
+
 # ── Edge Weight Lookup ──────────────────────────────────
 
 

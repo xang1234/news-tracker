@@ -638,6 +638,18 @@ class ThemeRepository:
         rows = await self._db.fetch(sql, theme_ids, start, end)
         return {row["theme_id"]: _row_to_metrics(row) for row in rows}
 
+    async def get_all_metrics_range(self, start: date, end: date) -> list[ThemeMetrics]:
+        """``get_metrics_range`` for every theme in one query, ordered by theme then date."""
+        sql = """
+            SELECT *
+            FROM theme_metrics
+            WHERE date >= $1
+              AND date <= $2
+            ORDER BY theme_id, date ASC
+        """
+        rows = await self._db.fetch(sql, start, end)
+        return [_row_to_metrics(row) for row in rows]
+
 
 # ── Helpers (module-level for testability) ──────────────────
 

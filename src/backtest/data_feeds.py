@@ -7,13 +7,19 @@ applied at the I/O boundary (before yfinance download) via asyncio.Semaphore.
 
 import asyncio
 import logging
+from bisect import bisect_left, bisect_right
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import date, timedelta
+from operator import itemgetter
 from typing import Any
 
 from src.backtest.config import BacktestConfig
 from src.storage.database import Database
 
 logger = logging.getLogger(__name__)
+
+_BY_DATE = itemgetter("date")
 
 
 class PriceDataFeed:
@@ -27,6 +33,34 @@ class PriceDataFeed:
         self._db = database
         self._config = config or BacktestConfig()
         self._semaphore = asyncio.Semaphore(1)
+        self._window: tuple[date, date, dict[str, list[dict[str, Any]]]] | None = None
+
+    @asynccontextmanager
+    async def cache_window(self, start: date, end: date) -> AsyncIterator[None]:
+        """Serve ``_get_cached`` from one bulk read of price_cache in [start, end].
+
+        The window holds exactly the table's rows, so reads inside it match
+        ``_get_cached`` row for row. The first ``_fetch_and_cache`` write closes
+        it, because from then on only the table is current.
+        """
+        rows = await self._db.fetch(
+            """
+            SELECT ticker, date, open, high, low, close, volume
+            FROM price_cache
+            WHERE date >= $1 AND date <= $2
+            ORDER BY ticker, date ASC
+            """,
+            start,
+            end,
+        )
+        by_ticker: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            by_ticker.setdefault(row["ticker"], []).append(_price_row(row))
+        self._window = (start, end, by_ticker)
+        try:
+            yield
+        finally:
+            self._window = None
 
     async def get_ohlcv(
         self,
@@ -126,6 +160,11 @@ class PriceDataFeed:
         end: date,
     ) -> list[dict[str, Any]]:
         """Fetch cached OHLCV rows from the database."""
+        window = self._window
+        if window is not None and window[0] <= start and end <= window[1]:
+            rows = window[2].get(ticker, [])
+            lo = bisect_left(rows, start, key=_BY_DATE)
+            return rows[lo : bisect_right(rows, end, lo, key=_BY_DATE)]
         sql = """
             SELECT ticker, date, open, high, low, close, volume
             FROM price_cache
@@ -133,18 +172,7 @@ class PriceDataFeed:
             ORDER BY date ASC
         """
         rows = await self._db.fetch(sql, ticker, start, end)
-        return [
-            {
-                "ticker": row["ticker"],
-                "date": row["date"],
-                "open": row["open"],
-                "high": row["high"],
-                "low": row["low"],
-                "close": row["close"],
-                "volume": row["volume"],
-            }
-            for row in rows
-        ]
+        return [_price_row(row) for row in rows]
 
     async def _fetch_and_cache(
         self,
@@ -165,6 +193,8 @@ class PriceDataFeed:
             )
 
         # Store in cache
+        if rows:
+            self._window = None  # the table is about to diverge from the preloaded window
         for row in rows:
             sql = """
                 INSERT INTO price_cache (ticker, date, open, high, low, close, volume)
@@ -237,3 +267,15 @@ class PriceDataFeed:
             )
 
         return results
+
+
+def _price_row(row: Any) -> dict[str, Any]:
+    return {
+        "ticker": row["ticker"],
+        "date": row["date"],
+        "open": row["open"],
+        "high": row["high"],
+        "low": row["low"],
+        "close": row["close"],
+        "volume": row["volume"],
+    }

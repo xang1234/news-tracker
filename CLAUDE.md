@@ -31,7 +31,7 @@ uv run news-tracker drift check-daily     # All 4 drift checks (daily)
 uv run news-tracker drift report          # Weekly verbose report
 ```
 
-Test markers: `@pytest.mark.performance` (benchmarks), `@pytest.mark.integration` (requires running services).
+Test markers: `@pytest.mark.performance` (benchmarks), `@pytest.mark.integration` (requires running services). Postgres-backed integration tests (graph sync/propagation equivalence, drift on skewed data) take the `pg`/`pg_url` fixtures and skip unless `TEST_DATABASE_URL` points at a disposable database.
 
 **Apple Silicon: the venv must be native arm64.** `.python-version` pins 3.11 (torch 2.2.2 ships only cp311/cp312 wheels), and uv then picks its native arm64 build. A venv made from Intel Homebrew Python (`/usr/local/...`) runs under Rosetta 2, which has no AVX. Measured on an M2: torch CPU inference is 2.8–4.3x slower, NER 4.3x, pytest 1.4x. MPS inference, which `device=auto` already picks, is the same either way. `news-tracker health` warns when this happens. To rebuild: `rm -rf .venv && uv sync --extra dev`. Check with `file .venv/bin/python`.
 

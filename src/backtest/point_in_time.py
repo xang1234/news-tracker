@@ -6,7 +6,11 @@ publication time (timestamp), preventing look-ahead bias.
 """
 
 import logging
-from datetime import datetime, timedelta
+from bisect import bisect_left, bisect_right
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta
+from operator import attrgetter
 from typing import Any, Protocol
 
 from src.filing.sec_delta_models import SECFilingDeltaEvent
@@ -18,6 +22,8 @@ from src.themes.repository import ThemeRepository
 from src.themes.schemas import Theme, ThemeMetrics
 
 logger = logging.getLogger(__name__)
+
+_BY_DATE = attrgetter("date")
 
 
 class SecDeltaEventReader(Protocol):
@@ -83,6 +89,24 @@ class PointInTimeService:
         self._market_structure_repo = market_structure_repo or MarketStructureEventRepository(
             database
         )
+        self._metrics_window: tuple[date, date, dict[str, list[ThemeMetrics]]] | None = None
+
+    @asynccontextmanager
+    async def metrics_window(self, start: date, end: date) -> AsyncIterator[None]:
+        """Serve ``get_metrics_as_of`` from one bulk read of theme_metrics in [start, end].
+
+        theme_metrics holds one row per (theme_id, date), so a date slice of the
+        preloaded rows is exactly what ``get_metrics_range`` returns. Requests that
+        reach outside the window still go to the database.
+        """
+        by_theme: dict[str, list[ThemeMetrics]] = {}
+        for metrics in await self._theme_repo.get_all_metrics_range(start, end):
+            by_theme.setdefault(metrics.theme_id, []).append(metrics)
+        self._metrics_window = (start, end, by_theme)
+        try:
+            yield
+        finally:
+            self._metrics_window = None
 
     async def get_themes_as_of(
         self,
@@ -200,6 +224,11 @@ class PointInTimeService:
         """
         start = (as_of - timedelta(days=lookback_days)).date()
         end = as_of.date()
+        window = self._metrics_window
+        if window is not None and window[0] <= start and end <= window[1]:
+            rows = window[2].get(theme_id, [])
+            lo = bisect_left(rows, start, key=_BY_DATE)
+            return rows[lo : bisect_right(rows, end, lo, key=_BY_DATE)]
         return await self._theme_repo.get_metrics_range(
             theme_id=theme_id,
             start=start,
