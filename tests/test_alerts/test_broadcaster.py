@@ -379,3 +379,31 @@ class TestDispatchMessage:
         assert broadcaster.active_connections == 1
         healthy.send_text.assert_awaited_once()
         failing.close.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_alert_and_heartbeat_sends_to_one_client_take_turns(self):
+        broadcaster = AlertBroadcaster(max_connections=10, send_timeout=1.0)
+        received: list[str] = []
+
+        class OneSendAtATimeWS:
+            """Like the websockets server, which allows one pending drain per connection."""
+
+            sending = False
+
+            async def send_text(self, text: str) -> None:
+                assert not self.sending, "overlapping sends"
+                self.sending = True
+                await asyncio.sleep(0.05)
+                self.sending = False
+                received.append(json.loads(text)["type"])
+
+        ws = OneSendAtATimeWS()
+        broadcaster.connect(ws)  # type: ignore[arg-type]
+        await asyncio.gather(
+            broadcaster._dispatch_message(json.dumps({"type": "alert", "data": {}})),
+            broadcaster._fan_out([ws], json.dumps({"type": "heartbeat"})),  # type: ignore[list-item]
+        )
+
+        # Both arrive and the client stays: neither send timed out.
+        assert sorted(received) == ["alert", "heartbeat"]
+        assert broadcaster.active_connections == 1

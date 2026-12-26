@@ -33,6 +33,10 @@ class ClientConnection:
     severity: str | None = None
     theme_id: str | None = None
     connected_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    # Alerts and heartbeats come from two tasks, and the websockets server allows
+    # one pending drain per connection (a second one fails an assertion), so sends
+    # to one client take turns.
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
 
 class AlertBroadcaster:
@@ -235,7 +239,8 @@ class AlertBroadcaster:
         """Send one frame to all targets at once.
 
         Each send gets ``send_timeout`` seconds, so a client that stops reading
-        delays healthy clients (and the pub/sub listener) by at most that long.
+        delays healthy clients (and the pub/sub listener) by at most twice that:
+        its own send plus a heartbeat send to the same client that went first.
         A client whose send times out is evicted and its socket closed; one
         whose send fails is disconnected, as before.
         """
@@ -248,34 +253,42 @@ class AlertBroadcaster:
 
     async def _send(self, ws: WebSocket, message: str) -> Exception | None:
         """Send one frame; the error, if any, instead of raising it."""
-        try:
-            await asyncio.wait_for(ws.send_text(message), timeout=self._send_timeout)
-        except TimeoutError as e:
-            logger.warning("WebSocket send exceeded %.1fs; evicting client", self._send_timeout)
-            return e
-        except Exception as e:
-            return e
+        client = self._clients.get(ws)
+        if client is None:
+            return None
+        async with client.send_lock:  # the timeout below excludes this wait
+            if ws not in self._clients:  # evicted while waiting
+                return None
+            try:
+                await asyncio.wait_for(ws.send_text(message), timeout=self._send_timeout)
+            except TimeoutError as e:
+                logger.warning("WebSocket send exceeded %.1fs; evicting client", self._send_timeout)
+                return e
+            except Exception as e:
+                return e
         return None
 
     def _evict(self, ws: WebSocket) -> None:
         """Drop a client and close its socket in the background.
 
-        A timed-out send may have left a partial frame on the wire, so the
-        socket is closed rather than left registered-but-silent.
+        The client stopped reading, so the socket is closed rather than left
+        open but silent.
         """
-        if ws not in self._clients:
+        client = self._clients.get(ws)
+        if client is None:
             return
         self.disconnect(ws)
-        task = asyncio.create_task(self._close_quietly(ws))
+        task = asyncio.create_task(self._close_quietly(ws, client.send_lock))
         self._closing.add(task)
         task.add_done_callback(self._closing.discard)
 
-    async def _close_quietly(self, ws: WebSocket) -> None:
+    async def _close_quietly(self, ws: WebSocket, send_lock: asyncio.Lock) -> None:
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(
-                ws.close(code=1008, reason="Client too slow"),
-                timeout=self._send_timeout,
-            )
+            async with send_lock:
+                await asyncio.wait_for(
+                    ws.close(code=1008, reason="Client too slow"),
+                    timeout=self._send_timeout,
+                )
 
     @staticmethod
     def _matches_filters(
