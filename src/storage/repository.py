@@ -15,6 +15,7 @@ import asyncpg
 import numpy as np
 
 from src.ingestion.schemas import EngagementMetrics, NormalizedDocument, Platform
+from src.storage.aggregate_cache import AggregateCache, cached_aggregate
 from src.storage.database import Database
 from src.storage.migrations import apply_migrations
 from src.storage.pgvector import to_pgvector_literal
@@ -59,6 +60,7 @@ class DocumentRepository:
             database: Connected Database instance
         """
         self._db = database
+        self._aggregate_cache = AggregateCache()
 
     async def create_tables(self) -> None:
         """
@@ -584,6 +586,7 @@ class DocumentRepository:
 
         return [self._row_to_document(row) for row in rows]
 
+    @cached_aggregate
     async def get_entity_counts(
         self,
         entity_type: str | None = None,
@@ -1582,6 +1585,7 @@ class DocumentRepository:
         sql = f"SELECT COUNT(*) FROM documents WHERE {where_clause}"
         return await self._db.fetchval(sql, *params)
 
+    @cached_aggregate
     async def get_document_stats(self) -> dict[str, Any]:
         """
         Get aggregate document statistics for the explorer dashboard.
@@ -1632,6 +1636,7 @@ class DocumentRepository:
 
     # ── Entity Explorer Methods ─────────────────────────
 
+    @cached_aggregate
     async def list_entities(
         self,
         entity_type: str | None = None,
@@ -1702,6 +1707,14 @@ class DocumentRepository:
         ]
         return entities, total or 0
 
+    @cached_aggregate
+    async def count_documents_with_entities(self) -> int:
+        """Number of documents that mention at least one entity."""
+        return await self._db.fetchval(
+            "SELECT COUNT(*) FROM documents WHERE jsonb_array_length(entities_mentioned) > 0"
+        )
+
+    @cached_aggregate
     async def get_entity_detail(
         self,
         entity_type: str,
@@ -1948,6 +1961,7 @@ class DocumentRepository:
         result = await self._db.fetchval(
             sql, entity_filter, from_type, from_normalized, to_type, to_normalized
         )
+        self._aggregate_cache.clear()
         return result or 0
 
     async def get_documents_by_theme(
