@@ -19,6 +19,7 @@ from src.inference.runtime import (
     get_torch,
     is_onnx_available,
     is_torch_available,
+    onnx_session_options,
     resolve_runtime,
 )
 
@@ -185,6 +186,7 @@ class EmbeddingService:
 
         return ort_mod.InferenceSession(
             str(model_file),
+            sess_options=onnx_session_options(),
             providers=[runtime.onnx_provider or "CPUExecutionProvider"],
         )
 

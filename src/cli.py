@@ -14,6 +14,7 @@ Usage:
 
 import importlib
 import signal
+import subprocess
 import sys
 from datetime import UTC, datetime
 from typing import Any
@@ -304,6 +305,22 @@ def init_db() -> None:
     _run_async(run())
 
 
+def _rosetta_translated() -> bool:
+    """True when this Python is x86_64 running under Rosetta 2 on Apple Silicon."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        probe = subprocess.run(
+            ["/usr/sbin/sysctl", "-in", "sysctl.proc_translated"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    return probe.stdout.strip() == "1"
+
+
 @main.command()
 def health() -> None:
     """Check health of all dependencies."""
@@ -372,6 +389,15 @@ def health() -> None:
                 all_healthy = False
 
         click.echo("-" * 40)
+
+        if _rosetta_translated():
+            click.echo(
+                click.style(
+                    "  ! python is x86_64 under Rosetta 2: CPU inference and NER run 3-4x slower.\n"
+                    "    Rebuild natively: rm -rf .venv && uv sync --extra dev",
+                    fg="yellow",
+                )
+            )
 
         if all_healthy:
             click.echo(click.style("All core services healthy!", fg="green"))

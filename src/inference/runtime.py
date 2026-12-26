@@ -114,6 +114,22 @@ def gpu_available() -> bool:
     return torch_cuda_available()
 
 
+def onnx_session_options() -> Any:
+    """ORT session options whose intra-op pool honours OMP_NUM_THREADS.
+
+    ORT sizes its pool from the visible CPUs and ignores both OMP_NUM_THREADS and a
+    container's CPU quota, so under docker-compose's `cpus: 2` it runs one thread per
+    VM CPU and gets throttled. Unset, ORT keeps its own default.
+    """
+    import onnxruntime  # local: independent of how this module exposes `ort`
+
+    options = onnxruntime.SessionOptions()
+    threads = os.environ.get("OMP_NUM_THREADS", "").split(",")[0].strip()
+    if threads.isdigit():
+        options.intra_op_num_threads = int(threads)
+    return options
+
+
 def _ensure_torch_available() -> None:
     if not is_torch_available() or get_torch() is None:
         raise RuntimeError(
