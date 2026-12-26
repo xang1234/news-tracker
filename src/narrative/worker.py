@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -87,9 +88,10 @@ class NarrativeWorker:
         logger.info("Starting narrative worker")
         maintenance_task: asyncio.Task | None = None
         while self._running:
-            started = time.monotonic()
+            started = math.inf  # a failed connect is never a healthy run
             try:
                 await self._connect_dependencies()
+                started = time.monotonic()
                 maintenance_task = asyncio.create_task(self._maintenance_loop())
                 await self._process_loop()
                 if not self._running:

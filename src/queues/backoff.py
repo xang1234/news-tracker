@@ -72,7 +72,8 @@ class ExponentialBackoff:
         For supervisor loops whose work never returns: without this the
         counter only grows, so after one long outage every later blip waits
         the capped delay, and ``max_consecutive_failures`` counts lifetime
-        failures. ``started`` is a ``time.monotonic()`` reading.
+        failures. ``started`` is the ``time.monotonic()`` reading taken once
+        the run had connected (``math.inf`` if it never did).
         """
         if time.monotonic() - started >= HEALTHY_RUN_SECONDS:
             self.reset()
