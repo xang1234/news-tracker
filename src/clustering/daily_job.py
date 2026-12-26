@@ -139,6 +139,12 @@ async def run_daily_clustering(
     # Phase 6: Persist assignments
     all_assignments = strong_assignments + weak_assignments
     for doc_idx, theme_idx, _sim in all_assignments:
+        # Already assigned, by the real-time ClusteringWorker or an earlier run
+        # of this job: skip the write. theme_ids is GIN-indexed, so even a no-op
+        # UPDATE is usually non-HOT and re-inserts the row into the HNSW
+        # embedding index, tens of ms per row at 500k documents.
+        if themes[theme_idx].theme_id in docs[doc_idx]["theme_ids"]:
+            continue
         try:
             await doc_repo.update_themes(docs[doc_idx]["id"], [themes[theme_idx].theme_id])
         except Exception as e:
