@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -86,6 +87,7 @@ class NarrativeWorker:
         logger.info("Starting narrative worker")
         maintenance_task: asyncio.Task | None = None
         while self._running:
+            started = time.monotonic()
             try:
                 await self._connect_dependencies()
                 maintenance_task = asyncio.create_task(self._maintenance_loop())
@@ -95,6 +97,7 @@ class NarrativeWorker:
             except asyncio.CancelledError:
                 break
             except Exception as exc:
+                backoff.reset_after_healthy_run(started)
                 delay = backoff.next_delay()
                 logger.warning("Narrative worker error: %s; retrying in %.1fs", exc, delay)
                 await self._cleanup()

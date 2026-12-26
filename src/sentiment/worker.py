@@ -124,6 +124,7 @@ class SentimentWorker:
         logger.info("Starting sentiment worker")
 
         while self._running:
+            started = time.monotonic()
             try:
                 await self._connect_dependencies()
                 await self._process_loop()
@@ -133,6 +134,7 @@ class SentimentWorker:
                 logger.info("Sentiment worker cancelled")
                 break
             except Exception as e:
+                backoff.reset_after_healthy_run(started)
                 if backoff.attempt >= settings.worker_max_consecutive_failures:
                     logger.error(
                         "Sentiment worker exceeded max consecutive failures",
