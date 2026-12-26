@@ -33,7 +33,7 @@ export interface SearchResponse {
 export function useSearch(query: string, filters?: SearchFilters) {
   return useQuery({
     queryKey: queryKeys.search(query, filters as Record<string, unknown>),
-    queryFn: async (): Promise<SearchResponse> => {
+    queryFn: async ({ signal }): Promise<SearchResponse> => {
       const body: Record<string, unknown> = { query };
 
       if (filters) {
@@ -45,7 +45,7 @@ export function useSearch(query: string, filters?: SearchFilters) {
         if (filters.limit != null) body.limit = filters.limit;
       }
 
-      const { data } = await api.post<SearchResponse>('/search/similar', body);
+      const { data } = await api.post<SearchResponse>('/search/similar', body, { signal });
       return data;
     },
     enabled: query.trim().length > 0,

@@ -66,7 +66,7 @@ export interface AlertAcknowledgeResponse {
 export function useAlerts(filters?: AlertFilters) {
   return useQuery({
     queryKey: queryKeys.alerts(filters as Record<string, unknown>),
-    queryFn: async (): Promise<AlertsResponse> => {
+    queryFn: async ({ signal }): Promise<AlertsResponse> => {
       const params: Record<string, unknown> = {};
       if (filters) {
         if (filters.severity) params.severity = filters.severity;
@@ -77,7 +77,7 @@ export function useAlerts(filters?: AlertFilters) {
         if (filters.limit != null) params.limit = filters.limit;
         if (filters.offset != null) params.offset = filters.offset;
       }
-      const { data } = await api.get<AlertsResponse>('/alerts', { params });
+      const { data } = await api.get<AlertsResponse>('/alerts', { params, signal });
       return data;
     },
     staleTime: 15_000,

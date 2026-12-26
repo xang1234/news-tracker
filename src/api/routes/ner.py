@@ -1,6 +1,7 @@
 """NER extraction endpoint for playground."""
 
 import time
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from starlette.requests import Request
@@ -16,7 +17,6 @@ from src.api.models import (
 )
 from src.api.rate_limit import limiter
 from src.config.settings import get_settings as _get_settings
-from src.ner.service import NERService
 
 router = APIRouter()
 
@@ -41,7 +41,7 @@ async def extract_entities(
     request: Request,
     body: NERRequest,
     api_key: str = Depends(verify_api_key),
-    service: NERService = Depends(get_ner_service),
+    service: Any = Depends(get_ner_service),
 ) -> NERResponse:
     settings = _get_settings()
     if not settings.ner_enabled:

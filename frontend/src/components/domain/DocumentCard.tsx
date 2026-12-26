@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Link } from 'react-router-dom';
 import { User, BadgeCheck, Shield, AlertTriangle } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -11,7 +12,7 @@ interface DocumentCardProps {
 
 const MAX_TICKERS = 5;
 
-export function DocumentCard({ document: doc }: DocumentCardProps) {
+export const DocumentCard = memo(function DocumentCard({ document: doc }: DocumentCardProps) {
   const platform = doc.platform ? PLATFORMS[doc.platform] : null;
   const overflowCount = doc.tickers.length - MAX_TICKERS;
 
@@ -104,7 +105,7 @@ export function DocumentCard({ document: doc }: DocumentCardProps) {
       </div>
     </Link>
   );
-}
+});
 
 export function DocumentCardSkeleton() {
   return (

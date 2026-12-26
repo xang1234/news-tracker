@@ -1,13 +1,22 @@
-import { useState } from 'react';
+import {
+  Component,
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useState,
+  type ComponentProps,
+} from 'react';
 import { useParams, Link, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, FileText, Tag, Activity, Radar, Building2, GitBranch } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
+import { OffscreenList } from '@/components/ui/OffscreenList';
 import { cn } from '@/lib/utils';
 import { LIFECYCLE_COLORS, SENTIMENT_COLORS } from '@/lib/constants';
 import { timeAgo, pct, truncate, latency as fmtLatency } from '@/lib/formatters';
 import { BriefingPanel } from '@/components/domain/BriefingPanel';
 import { useThemeBriefing } from '@/api/hooks/useThemeBriefing';
-import { ThemeMetricsChart } from '@/components/domain/ThemeMetricsChart';
 import { ThemeSentimentPanel } from '@/components/domain/ThemeSentimentPanel';
 import { BasketColumns } from '@/components/domain/BasketColumns';
 import { PathExplanation } from '@/components/domain/PathExplanation';
@@ -19,9 +28,99 @@ import {
   useThemeEvents,
   useThemeNarratives,
   useThemeNarrativeDetail,
+  type ThemeEventItem,
 } from '@/api/hooks/useThemes';
 import { useDivergences } from '@/api/hooks/useDivergence';
 import { useThemeBasket, useBasketPaths } from '@/api/hooks/useThemeIntelligence';
+
+// recharts lives in its own chunk so other tabs never download it. The Metrics
+// tab starts the download on mount, in parallel with its query, not after it.
+const loadThemeMetricsChart = () => import('@/components/domain/ThemeMetricsChart');
+let ThemeMetricsChart = lazy(loadThemeMetricsChart);
+
+const chartPlaceholder = <div className="h-[350px] animate-pulse rounded bg-secondary" />;
+
+/** The lazy chart, with a retry in its place if its chunk fails to load, instead of losing the page. */
+class MetricsChart extends Component<ComponentProps<typeof ThemeMetricsChart>, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  retry = () => {
+    // React.lazy keeps a failed import for good, so the next render needs a fresh one.
+    ThemeMetricsChart = lazy(loadThemeMetricsChart);
+    this.setState({ failed: false });
+  };
+
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="flex h-[350px] flex-col items-center justify-center gap-3 rounded border border-destructive/30 bg-destructive/10 text-sm text-destructive">
+          Failed to load chart
+          <button
+            type="button"
+            onClick={this.retry}
+            className="rounded border border-border px-3 py-1.5 text-foreground hover:bg-secondary/50"
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
+    return (
+      <Suspense fallback={chartPlaceholder}>
+        <ThemeMetricsChart {...this.props} />
+      </Suspense>
+    );
+  }
+}
+
+function getThemeEventKey(evt: ThemeEventItem) {
+  return evt.event_id;
+}
+
+const ThemeEventCard = memo(function ThemeEventCard({ evt }: { evt: ThemeEventItem }) {
+  return (
+    <div className="rounded-lg border border-border bg-card p-3">
+      <div className="flex items-center gap-2 text-xs">
+        <span className="rounded-full bg-secondary px-2 py-0.5 text-muted-foreground">
+          {evt.event_type.replaceAll('_', ' ')}
+        </span>
+        <span className="text-muted-foreground">
+          confidence: {pct(evt.confidence, 0)}
+        </span>
+        {evt.time_ref && (
+          <span className="ml-auto text-muted-foreground">{evt.time_ref}</span>
+        )}
+      </div>
+      <div className="mt-2 text-sm text-foreground">
+        {evt.actor && <span className="font-medium">{evt.actor}</span>}
+        {evt.actor && ' '}
+        <span className="text-primary">{evt.action}</span>
+        {evt.object && ' '}
+        {evt.object && <span className="text-muted-foreground">{evt.object}</span>}
+      </div>
+      {evt.tickers.length > 0 && (
+        <div className="mt-2 flex gap-1">
+          {evt.tickers.map((t) => (
+            <span
+              key={t}
+              className="rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-foreground"
+            >
+              ${t}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
+function renderThemeEvent(evt: ThemeEventItem) {
+  return <ThemeEventCard evt={evt} />;
+}
 
 type Tab =
   | 'briefing'
@@ -52,7 +151,7 @@ export default function ThemeDetail() {
     { limit: 20, offset: docOffset },
   );
   const events = useThemeEvents(activeTab === 'events' ? themeId : undefined);
-  const narratives = useThemeNarratives(themeId);
+  const narratives = useThemeNarratives(activeTab === 'narratives' ? themeId : undefined);
   const themeBasket = useThemeBasket(activeTab === 'structural' ? themeId : undefined);
   const themeDivergences = useDivergences(activeTab === 'filing' ? { theme: themeId, limit: 20 } : undefined);
   const [selectedConceptId, setSelectedConceptId] = useState<string | null>(null);
@@ -65,7 +164,19 @@ export default function ThemeDetail() {
     ?? manualSelectedRunId
     ?? narratives.data?.runs[0]?.run_id
     ?? null;
-  const narrativeDetail = useThemeNarrativeDetail(themeId, selectedRunId ?? undefined);
+  const narrativeDetail = useThemeNarrativeDetail(
+    activeTab === 'narratives' ? themeId : undefined,
+    activeTab === 'narratives' ? (selectedRunId ?? undefined) : undefined,
+  );
+
+  const handleMemberClick = useCallback((conceptId: string) => {
+    setSelectedConceptId((prev) => (conceptId === prev ? null : conceptId));
+  }, []);
+
+  useEffect(() => {
+    // A failed prefetch shows up as MetricsChart's retry.
+    if (activeTab === 'metrics') loadThemeMetricsChart().catch(() => {});
+  }, [activeTab]);
 
   const theme = detail?.theme;
 
@@ -244,17 +355,13 @@ export default function ThemeDetail() {
               {/* Metrics tab */}
               {activeTab === 'metrics' && (
                 <>
-                  {metrics.isLoading && (
-                    <div className="h-[350px] animate-pulse rounded bg-secondary" />
-                  )}
+                  {metrics.isLoading && chartPlaceholder}
                   {metrics.isError && (
                     <div className="rounded border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
                       Failed to load metrics
                     </div>
                   )}
-                  {metrics.data && (
-                    <ThemeMetricsChart metrics={metrics.data.metrics} />
-                  )}
+                  {metrics.data && <MetricsChart metrics={metrics.data.metrics} />}
                 </>
               )}
 
@@ -708,7 +815,7 @@ export default function ThemeDetail() {
                     <div className="space-y-6">
                       <BasketColumns
                         members={themeBasket.data.members}
-                        onMemberClick={(conceptId) => setSelectedConceptId(conceptId === selectedConceptId ? null : conceptId)}
+                        onMemberClick={handleMemberClick}
                       />
                       {selectedConceptId && basketPaths.data && (
                         <div className="rounded-lg border border-border bg-card p-4">
@@ -757,45 +864,13 @@ export default function ThemeDetail() {
                           Investment Signal: <strong>{events.data.investment_signal.replaceAll('_', ' ')}</strong>
                         </div>
                       )}
-                      <div className="space-y-2">
-                        {events.data.events.map((evt) => (
-                          <div
-                            key={evt.event_id}
-                            className="rounded-lg border border-border bg-card p-3"
-                          >
-                            <div className="flex items-center gap-2 text-xs">
-                              <span className="rounded-full bg-secondary px-2 py-0.5 text-muted-foreground">
-                                {evt.event_type.replaceAll('_', ' ')}
-                              </span>
-                              <span className="text-muted-foreground">
-                                confidence: {pct(evt.confidence, 0)}
-                              </span>
-                              {evt.time_ref && (
-                                <span className="ml-auto text-muted-foreground">{evt.time_ref}</span>
-                              )}
-                            </div>
-                            <div className="mt-2 text-sm text-foreground">
-                              {evt.actor && <span className="font-medium">{evt.actor}</span>}
-                              {evt.actor && ' '}
-                              <span className="text-primary">{evt.action}</span>
-                              {evt.object && ' '}
-                              {evt.object && <span className="text-muted-foreground">{evt.object}</span>}
-                            </div>
-                            {evt.tickers.length > 0 && (
-                              <div className="mt-2 flex gap-1">
-                                {evt.tickers.map((t) => (
-                                  <span
-                                    key={t}
-                                    className="rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-foreground"
-                                  >
-                                    ${t}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                      </div>
+                      <OffscreenList
+                        items={events.data.events}
+                        estimateSize={106}
+                        gap={8}
+                        getItemKey={getThemeEventKey}
+                        renderItem={renderThemeEvent}
+                      />
                     </div>
                   )}
                 </>

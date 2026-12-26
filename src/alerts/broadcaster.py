@@ -132,6 +132,11 @@ class AlertBroadcaster:
             )
         except Exception as e:
             self._running = False
+            pubsub = self._pubsub
+            self._pubsub = None
+            if pubsub is not None:
+                with contextlib.suppress(Exception):
+                    await pubsub.close()
             logger.error("Failed to start AlertBroadcaster: %s", e)
 
     async def stop(self) -> None:

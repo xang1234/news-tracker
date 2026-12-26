@@ -28,19 +28,13 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from opentelemetry import trace
-from opentelemetry.context import Context
-from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import (
-    BatchSpanProcessor,
-    SimpleSpanProcessor,
-    SpanExporter,
-)
-from opentelemetry.trace import StatusCode, Tracer
-from opentelemetry.trace.propagation import get_current_span
+if TYPE_CHECKING:
+    from opentelemetry.context import Context
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SpanExporter
+    from opentelemetry.trace import Tracer
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +66,14 @@ def setup_tracing(
         The configured TracerProvider.
     """
     global _tracing_enabled
+
+    from opentelemetry import trace
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import (
+        BatchSpanProcessor,
+        SimpleSpanProcessor,
+    )
 
     resource = Resource.create({"service.name": service_name})
     provider = TracerProvider(resource=resource)
@@ -114,6 +116,8 @@ def get_tracer(name: str) -> Tracer:
     Returns:
         Tracer instance.
     """
+    from opentelemetry import trace
+
     return trace.get_tracer(name)
 
 
@@ -132,6 +136,11 @@ def inject_trace_context() -> dict[str, str]:
     Returns a dict with a single ``traceparent`` key in W3C format, or an
     empty dict if no active span exists.
     """
+    if not _tracing_enabled:
+        return {}
+
+    from opentelemetry.trace.propagation import get_current_span
+
     span = get_current_span()
     ctx = span.get_span_context()
 
@@ -162,6 +171,7 @@ def extract_trace_context(fields: dict[str, str]) -> Context | None:
         return None
 
     try:
+        from opentelemetry import trace
         from opentelemetry.trace import SpanContext, TraceFlags
 
         parts = traceparent.split("-")
@@ -209,6 +219,8 @@ def traced(
         attributes: Optional span attributes.
         parent_context: Optional parent context (from extract_trace_context).
     """
+    from opentelemetry.trace import StatusCode
+
     kwargs: dict[str, Any] = {}
     if parent_context is not None:
         kwargs["context"] = parent_context
@@ -242,6 +254,11 @@ def add_trace_context(logger_: Any, method: str, event_dict: dict[str, Any]) -> 
             ...,
         ])
     """
+    if not _tracing_enabled:
+        return event_dict
+
+    from opentelemetry.trace.propagation import get_current_span
+
     span = get_current_span()
     ctx = span.get_span_context()
 

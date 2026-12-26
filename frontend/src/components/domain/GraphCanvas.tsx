@@ -1,10 +1,12 @@
-import { useCallback, useMemo } from 'react';
+import { memo, useCallback, useMemo } from 'react';
 import ForceGraph2D, { type NodeObject } from 'react-force-graph-2d';
 import { NODE_TYPE_COLORS, RELATION_COLORS } from '@/lib/constants';
 import type { GraphNodeItem, GraphEdgeItem } from '@/api/hooks/useGraph';
 
 const POSITIVE_PREDICATES = new Set(['supplies_to', 'depends_on', 'enables', 'derived_from', 'drives']);
 const NEGATIVE_PREDICATES = new Set(['competes_with', 'blocks']);
+const LABEL_MIN_SCALE = 0.8;
+const LABEL_FONT = '10px sans-serif';
 
 interface GraphCanvasProps {
   nodes: GraphNodeItem[];
@@ -29,7 +31,23 @@ interface GraphLink {
   confidence: number;
 }
 
-export function GraphCanvas({
+function getNodeLabel(node: GraphNode): string {
+  return `${node.name} (${node.node_type})`;
+}
+
+function getLinkWidth(link: GraphLink): number {
+  return Math.max(1, link.confidence * 3);
+}
+
+function getLinkLabel(link: GraphLink): string {
+  return `${link.relation} (${Math.round(link.confidence * 100)}%)`;
+}
+
+function getNodeCanvasObjectMode(): 'after' {
+  return 'after';
+}
+
+export const GraphCanvas = memo(function GraphCanvas({
   nodes,
   edges,
   selectedNodeId,
@@ -79,6 +97,24 @@ export function GraphCanvas({
     return RELATION_COLORS[link.relation] ?? '#4b5563';
   }, []);
 
+  const nodeVal = useCallback(
+    (node: GraphNode) => (node.id === selectedNodeId ? 2 : 1),
+    [selectedNodeId],
+  );
+
+  const nodeCanvasObject = useCallback(
+    (node: NodeObject<GraphNode>, ctx: CanvasRenderingContext2D, globalScale: number) => {
+      if (globalScale < LABEL_MIN_SCALE && node.id !== selectedNodeId) return;
+      const label = node.name;
+      ctx.font = LABEL_FONT;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = node.id === selectedNodeId ? '#fbbf24' : '#9ca3af';
+      ctx.fillText(label, node.x ?? 0, (node.y ?? 0) + 8);
+    },
+    [selectedNodeId],
+  );
+
   if (nodes.length === 0) {
     return (
       <div className="flex items-center justify-center rounded-lg border border-border bg-card" style={{ height }}>
@@ -93,29 +129,21 @@ export function GraphCanvas({
         graphData={graphData}
         width={width}
         height={height}
-        nodeLabel={(node: GraphNode) => `${node.name} (${node.node_type})`}
+        nodeLabel={getNodeLabel}
         nodeColor={nodeColor}
         nodeRelSize={6}
-        nodeVal={(node: GraphNode) => (node.id === selectedNodeId ? 2 : 1)}
+        nodeVal={nodeVal}
         linkColor={linkColor}
-        linkWidth={(link: GraphLink) => Math.max(1, link.confidence * 3)}
+        linkWidth={getLinkWidth}
         linkDirectionalArrowLength={4}
         linkDirectionalArrowRelPos={0.9}
-        linkLabel={(link: GraphLink) => `${link.relation} (${Math.round(link.confidence * 100)}%)`}
+        linkLabel={getLinkLabel}
         onNodeClick={handleNodeClick}
         cooldownTicks={100}
         backgroundColor="#0f1117"
-        nodeCanvasObjectMode={() => 'after'}
-        nodeCanvasObject={(node: NodeObject<GraphNode>, ctx: CanvasRenderingContext2D) => {
-          const label = node.name;
-          const fontSize = 10;
-          ctx.font = `${fontSize}px sans-serif`;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'top';
-          ctx.fillStyle = node.id === selectedNodeId ? '#fbbf24' : '#9ca3af';
-          ctx.fillText(label, node.x ?? 0, (node.y ?? 0) + 8);
-        }}
+        nodeCanvasObjectMode={getNodeCanvasObjectMode}
+        nodeCanvasObject={nodeCanvasObject}
       />
     </div>
   );
-}
+});
