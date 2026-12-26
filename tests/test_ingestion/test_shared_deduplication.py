@@ -316,3 +316,38 @@ async def test_shared_deduplicator_contested_lock_falls_back_safely(duplicate_do
     held = sorted(k for k in won_while_contested if k != contested_key)
     assert held == lock_keys[: len(held)]
     assert not any(k.endswith(":lock") for k in redis_client.values)  # all released
+
+
+@pytest.mark.asyncio
+async def test_shared_deduplicator_releases_locks_when_the_pipeline_reply_is_lost(
+    duplicate_documents,
+) -> None:
+    """The SETs ran but execute() raised: no lock may stay held until its TTL."""
+    import redis.asyncio as aioredis
+
+    redis_client = FakeRedis()
+    dedup = SharedDeduplicator(FakeDatabase(), redis_client=redis_client, threshold=0.5)
+    signature = dedup.create_signature(duplicate_documents[0].content)
+    real_pipeline = redis_client.pipeline
+    first = True
+
+    def pipeline(transaction: bool = False) -> FakePipeline:
+        nonlocal first
+        pipe = real_pipeline(transaction)
+        if first:  # only the acquiring pipeline loses its reply
+            first = False
+            run = pipe.execute
+
+            async def execute() -> list:
+                await run()
+                raise aioredis.ConnectionError("reply lost")
+
+            pipe.execute = execute
+        return pipe
+
+    redis_client.pipeline = pipeline
+
+    with pytest.raises(aioredis.ConnectionError):
+        await dedup._acquire_locks(dedup._bucket_keys(signature))
+
+    assert not any(key.endswith(":lock") for key in redis_client.values)

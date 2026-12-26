@@ -11,6 +11,7 @@ Uses the datasketch library for efficient MinHash LSH implementation.
 """
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import json
@@ -603,7 +604,15 @@ class SharedDeduplicator:
         pipe = redis_client.pipeline(transaction=False)
         for lock_key, token in tokens.items():
             pipe.set(lock_key, token, nx=True, ex=self.lock_ttl_seconds)
-        won = await pipe.execute()
+        try:
+            won = await pipe.execute()
+        except BaseException:
+            # The SETs may have run even though the reply was lost: give back
+            # every token (compare-and-delete never frees another owner's lock).
+            # If Redis is unreachable for that too, the lock TTL frees them.
+            with contextlib.suppress(Exception):
+                await self._release_locks(tokens)
+            raise
         if all(won):
             return tokens
         await self._release_locks(

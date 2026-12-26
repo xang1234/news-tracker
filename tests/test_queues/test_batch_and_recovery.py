@@ -206,3 +206,70 @@ async def test_dropped_redis_reconnect_recovery_in_consume_batches() -> None:
     assert [j.data for j in batches[0]] == ["before_drop", "after_reconnect"]
     # Reclaim runs on start and again right after the reconnect.
     assert q._redis.xautoclaim.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_reclaim_after_reconnect_does_not_duplicate_a_buffered_job() -> None:
+    """A job still in the open batch, reclaimed after the reconnect, is not added twice."""
+    q = _make_queue(
+        QueueConfig(backoff_base_delay=0.01, backoff_max_delay=0.05, reclaim_interval_seconds=60.0)
+    )
+    q._redis.xautoclaim = AsyncMock(
+        side_effect=[["0-0", [], []], ["0-0", [("1-0", {"data": "before_drop"})], []]]
+    )
+    q._get_delivery_counts = AsyncMock(return_value={"1-0": 2})  # type: ignore[method-assign]
+    q._reconnect = AsyncMock()  # type: ignore[method-assign]
+    reads = 0
+
+    async def flaky_xreadgroup(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return [("batch_stream", [("1-0", {"data": "before_drop"})])]
+        if reads == 2:
+            raise aioredis.ConnectionError("Simulated Redis disconnect")
+        return [("batch_stream", [("2-0", {"data": "after_reconnect"})])]
+
+    q._redis.xreadgroup = flaky_xreadgroup
+
+    gen = q.consume_batches(batch_size=2, batch_timeout=5.0, block_ms=100)
+    batch = await anext(gen)
+    await gen.aclose()
+
+    assert [j.message_id for j in batch] == ["1-0", "2-0"]
+
+
+@pytest.mark.asyncio
+async def test_consume_batches_runs_the_batch_under_a_message_trace_context(monkeypatch) -> None:
+    """Like consume(): the caller's work on a batch is linked to a producer trace."""
+    from opentelemetry import context as otel_context
+
+    import src.queues.base as base
+
+    monkeypatch.setattr(base, "is_tracing_enabled", lambda: True)
+    monkeypatch.setattr(
+        base,
+        "extract_trace_context",
+        lambda fields: otel_context.set_value("tp", fields.get("traceparent")),
+    )
+    q = _make_queue(QueueConfig(reclaim_interval_seconds=60.0))
+    q._redis.xautoclaim = AsyncMock(return_value=["0-0", [], []])
+    q._redis.xreadgroup = AsyncMock(
+        return_value=[
+            (
+                "batch_stream",
+                [
+                    ("1-0", {"data": "a", "traceparent": "tp-a"}),
+                    ("1-1", {"data": "b", "traceparent": "tp-b"}),
+                ],
+            )
+        ]
+    )
+
+    gen = q.consume_batches(batch_size=2, batch_timeout=5.0, block_ms=100)
+    await anext(gen)
+    seen = otel_context.get_value("tp")
+    await gen.aclose()
+
+    assert seen == "tp-b"
+    assert otel_context.get_value("tp") is None  # detached once the batch is done

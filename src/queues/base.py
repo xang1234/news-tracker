@@ -393,19 +393,32 @@ class BaseRedisQueue(ABC, Generic[T]):
         last_reclaim: float | None = None
         batch: list[T] = []
         deadline = 0.0
+        # ponytail: a batch runs under its last job's trace context, as the old
+        # consume()-and-buffer loops did; span links if every parent must show.
+        trace_ctx = None
 
         while True:
             try:
                 if batch and (len(batch) >= batch_size or time.monotonic() >= deadline):
                     ready, batch = batch, []
-                    yield ready
+                    token = otel_context.attach(trace_ctx) if trace_ctx is not None else None
+                    trace_ctx = None
+                    try:
+                        yield ready
+                    finally:
+                        if token is not None:
+                            otel_context.detach(token)
 
                 if self._reclaim_due(last_reclaim):
                     last_reclaim = time.monotonic()
                     async for job in self._reclaim_pending(batch_size - len(batch)):
+                        if any(j.message_id == job.message_id for j in batch):  # type: ignore[attr-defined]
+                            continue  # still in this batch: idle past the timeout mid-reconnect
                         if not batch:
                             deadline = time.monotonic() + batch_timeout
                         batch.append(job)
+                        if is_tracing_enabled():  # _reclaim_pending attached its context
+                            trace_ctx = otel_context.get_current()
                     if len(batch) >= batch_size:
                         continue
 
@@ -434,6 +447,8 @@ class BaseRedisQueue(ABC, Generic[T]):
                         if not batch:
                             deadline = time.monotonic() + batch_timeout
                         batch.append(job)
+                        if is_tracing_enabled():
+                            trace_ctx = extract_trace_context(fields)
 
             except asyncio.CancelledError:
                 logger.info("Consumer cancelled, stopping gracefully")
