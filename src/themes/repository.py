@@ -8,6 +8,7 @@ storage, HNSW similarity search, and daily metrics time series.
 import json
 import logging
 import time
+from collections import OrderedDict
 from datetime import date, datetime
 from typing import Any
 
@@ -37,18 +38,31 @@ _UPDATABLE_FIELDS = frozenset(
 # Default TTL for centroid cache (10 minutes). Centroids drift slowly
 # via EMA updates, so a 10-minute window is safe for batch lookups.
 _CENTROID_CACHE_TTL = 600.0
+_CENTROID_CACHE_MAXSIZE = 1_000
+
+_THEME_COLUMNS_WITHOUT_CENTROID = (
+    "theme_id, name, description, top_keywords, top_tickers, "
+    "top_entities, document_count, lifecycle_stage, "
+    "created_at, updated_at, metadata, deleted_at"
+)
 
 
 class _TTLCache:
-    """Minimal TTL cache for centroid vectors.
+    """Bounded LRU+TTL cache for centroid vectors.
 
-    Avoids adding an external dependency (cachetools) for a simple
-    key→(value, expiry) map with lazy eviction on read.
+    Avoids adding an external dependency (cachetools) while bounding memory
+    usage under key churn by evicting expired entries and least-recently-used
+    entries once ``maxsize`` is reached.
     """
 
-    def __init__(self, ttl: float = _CENTROID_CACHE_TTL) -> None:
+    def __init__(
+        self,
+        ttl: float = _CENTROID_CACHE_TTL,
+        maxsize: int = _CENTROID_CACHE_MAXSIZE,
+    ) -> None:
         self._ttl = ttl
-        self._store: dict[str, tuple[np.ndarray, float]] = {}
+        self._maxsize = maxsize
+        self._store: OrderedDict[str, tuple[np.ndarray, float]] = OrderedDict()
 
     def get(self, key: str) -> np.ndarray | None:
         entry = self._store.get(key)
@@ -58,16 +72,45 @@ class _TTLCache:
         if time.monotonic() > expiry:
             del self._store[key]
             return None
+        self._store.move_to_end(key)
         return value
 
     def put(self, key: str, value: np.ndarray) -> None:
-        self._store[key] = (value, time.monotonic() + self._ttl)
+        if self._maxsize <= 0 or self._ttl <= 0:
+            return
+        now = time.monotonic()
+
+        # Opportunistically evict expired entries at the oldest end so churned
+        # keys are reclaimed even while below maxsize.
+        while self._store:
+            _, oldest_expiry = next(iter(self._store.values()))
+            if now > oldest_expiry:
+                self._store.popitem(last=False)
+            else:
+                break
+
+        if key in self._store:
+            self._store[key] = (value, now + self._ttl)
+            self._store.move_to_end(key)
+            return
+
+        if len(self._store) >= self._maxsize:
+            expired_keys = [k for k, (_, expiry) in self._store.items() if now > expiry]
+            for k in expired_keys:
+                del self._store[k]
+            while len(self._store) >= self._maxsize:
+                self._store.popitem(last=False)
+
+        self._store[key] = (value, now + self._ttl)
 
     def invalidate(self, key: str) -> None:
         self._store.pop(key, None)
 
     def clear(self) -> None:
         self._store.clear()
+
+    def __len__(self) -> int:
+        return len(self._store)
 
 
 class ThemeRepository:
@@ -83,9 +126,13 @@ class ThemeRepository:
         self,
         database: Database,
         centroid_cache_ttl: float = _CENTROID_CACHE_TTL,
+        centroid_cache_maxsize: int = _CENTROID_CACHE_MAXSIZE,
     ) -> None:
         self._db = database
-        self._centroid_cache = _TTLCache(ttl=centroid_cache_ttl)
+        self._centroid_cache = _TTLCache(
+            ttl=centroid_cache_ttl,
+            maxsize=centroid_cache_maxsize,
+        )
 
     # ── Create ──────────────────────────────────────────────
 
@@ -128,26 +175,63 @@ class ThemeRepository:
 
     # ── Read ────────────────────────────────────────────────
 
-    async def get_by_id(self, theme_id: str) -> Theme | None:
+    async def get_by_id(
+        self,
+        theme_id: str,
+        *,
+        include_centroid: bool = True,
+    ) -> Theme | None:
         """
         Get a theme by ID.
 
         Args:
             theme_id: Theme identifier.
+            include_centroid: Whether to fetch and parse the 768-dim centroid.
 
         Returns:
             Theme or None if not found.
         """
-        sql = "SELECT * FROM themes WHERE theme_id = $1 AND deleted_at IS NULL"
+        columns = "*" if include_centroid else _THEME_COLUMNS_WITHOUT_CENTROID
+        sql = f"SELECT {columns} FROM themes WHERE theme_id = $1 AND deleted_at IS NULL"
         row = await self._db.fetchrow(sql, theme_id)
         if row is None:
             return None
         return _row_to_theme(row)
 
+    async def get_by_ids(
+        self,
+        theme_ids: list[str],
+        *,
+        include_centroid: bool = True,
+    ) -> dict[str, Theme]:
+        """Bulk fetch active themes by IDs.
+
+        Args:
+            theme_ids: Theme identifiers to fetch.
+            include_centroid: Whether to fetch and parse 768-dim centroids.
+
+        Returns:
+            Dict mapping theme_id → Theme. Missing or deleted themes are omitted.
+        """
+        if not theme_ids:
+            return {}
+
+        columns = "*" if include_centroid else _THEME_COLUMNS_WITHOUT_CENTROID
+        sql = f"""
+            SELECT {columns}
+            FROM themes
+            WHERE theme_id = ANY($1::text[])
+              AND deleted_at IS NULL
+        """
+        rows = await self._db.fetch(sql, theme_ids)
+        return {row["theme_id"]: _row_to_theme(row) for row in rows}
+
     async def get_all(
         self,
         lifecycle_stages: list[str] | None = None,
         limit: int = 100,
+        *,
+        include_centroid: bool = True,
     ) -> list[Theme]:
         """
         Get all themes, optionally filtered by lifecycle stage.
@@ -155,13 +239,15 @@ class ThemeRepository:
         Args:
             lifecycle_stages: Optional list of stages to filter by.
             limit: Maximum number of themes to return.
+            include_centroid: Whether to fetch and parse 768-dim centroids.
 
         Returns:
             List of themes ordered by updated_at descending.
         """
+        columns = "*" if include_centroid else _THEME_COLUMNS_WITHOUT_CENTROID
         if lifecycle_stages:
-            sql = """
-                SELECT * FROM themes
+            sql = f"""
+                SELECT {columns} FROM themes
                 WHERE lifecycle_stage = ANY($1)
                   AND deleted_at IS NULL
                 ORDER BY updated_at DESC
@@ -169,8 +255,8 @@ class ThemeRepository:
             """
             rows = await self._db.fetch(sql, lifecycle_stages, limit)
         else:
-            sql = """
-                SELECT * FROM themes
+            sql = f"""
+                SELECT {columns} FROM themes
                 WHERE deleted_at IS NULL
                 ORDER BY updated_at DESC
                 LIMIT $1
@@ -519,6 +605,39 @@ class ThemeRepository:
         rows = await self._db.fetch(sql, theme_id, start, end)
         return [_row_to_metrics(row) for row in rows]
 
+    async def get_latest_metrics_batch(
+        self,
+        theme_ids: list[str],
+        start: date,
+        end: date,
+    ) -> dict[str, ThemeMetrics]:
+        """Fetch the latest metrics row within [start, end] for each theme.
+
+        Uses ``SELECT DISTINCT ON (theme_id)`` ordered by ``date DESC`` so
+        multiple themes are resolved in a single query.
+
+        Args:
+            theme_ids: Theme identifiers to fetch metrics for.
+            start: Inclusive start date.
+            end: Inclusive end date.
+
+        Returns:
+            Dict mapping theme_id → latest ThemeMetrics in range.
+        """
+        if not theme_ids:
+            return {}
+
+        sql = """
+            SELECT DISTINCT ON (theme_id) *
+            FROM theme_metrics
+            WHERE theme_id = ANY($1::text[])
+              AND date >= $2
+              AND date <= $3
+            ORDER BY theme_id, date DESC
+        """
+        rows = await self._db.fetch(sql, theme_ids, start, end)
+        return {row["theme_id"]: _row_to_metrics(row) for row in rows}
+
 
 # ── Helpers (module-level for testability) ──────────────────
 
@@ -563,9 +682,13 @@ def _row_to_theme(row: Any) -> Theme:
     """Convert an asyncpg Record to a Theme.
 
     Handles pgvector string → ndarray, JSONB string → dict/list,
-    and TEXT[] → list passthrough.
+    and TEXT[] → list passthrough. When ``centroid`` was omitted from
+    the SQL projection, uses an empty float32 array.
     """
-    centroid = _parse_centroid(row["centroid"])
+    raw_centroid = row.get("centroid")
+    centroid = (
+        _parse_centroid(raw_centroid) if raw_centroid is not None else np.empty(0, dtype=np.float32)
+    )
 
     # JSONB fields may come back as strings or already-parsed
     top_entities = row.get("top_entities", [])

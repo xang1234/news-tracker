@@ -19,6 +19,11 @@ from src.storage.pgvector import to_pgvector_literal
 
 logger = logging.getLogger(__name__)
 
+# The exact re-rank computes one distance per filtered claim, so it runs only
+# when the filters leave at most this many claims; a larger set keeps the first
+# query's rows, exactly as on main.
+_EXACT_RERANK_MAX_ROWS = 2_000
+
 
 class ClaimRetrievalRepository:
     """Embedding persistence + semantic search over evidence claims."""
@@ -111,4 +116,32 @@ class ClaimRetrievalRepository:
             LIMIT ${limit_idx}
         """
         rows = await self._db.fetch(sql, *params)
+
+        if len(rows) < limit and filters is not None and filters.theme_id is not None:
+            # HNSW yields only its ef_search nearest candidates before filters
+            # apply, so a theme filter can come back short or empty. Rank a
+            # small filtered set exactly instead; over the cap it returns no
+            # rows and main's stand. MATERIALIZED keeps the planner from
+            # routing the ORDER BY back through the HNSW index.
+            exact = await self._db.fetch(
+                f"""
+                WITH candidates AS MATERIALIZED (
+                    SELECT claim_id FROM news_intel.evidence_claims
+                    WHERE {where_clause}
+                    LIMIT {_EXACT_RERANK_MAX_ROWS + 1}
+                ), ranked AS MATERIALIZED (
+                    SELECT *, embedding <=> $1 AS distance
+                    FROM news_intel.evidence_claims
+                    WHERE claim_id IN (SELECT claim_id FROM candidates)
+                      AND (SELECT count(*) FROM candidates) <= {_EXACT_RERANK_MAX_ROWS}
+                )
+                SELECT *, 1 - distance AS similarity
+                FROM ranked
+                WHERE 1 - distance >= ${threshold_idx}
+                ORDER BY distance
+                LIMIT ${limit_idx}
+                """,
+                *params,
+            )
+            rows = exact or rows
         return [(claim_from_row(row), float(row["similarity"])) for row in rows]

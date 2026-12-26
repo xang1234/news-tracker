@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any
 
 import asyncpg
+import numpy as np
 
 from src.ingestion.schemas import EngagementMetrics, NormalizedDocument, Platform
 from src.storage.database import Database
@@ -401,7 +402,7 @@ class DocumentRepository:
         if since:
             sql = """
                 SELECT * FROM documents
-                WHERE $1 = ANY(tickers) AND timestamp >= $2
+                WHERE tickers @> ARRAY[$1]::text[] AND timestamp >= $2
                 ORDER BY timestamp DESC
                 LIMIT $3
             """
@@ -409,7 +410,7 @@ class DocumentRepository:
         else:
             sql = """
                 SELECT * FROM documents
-                WHERE $1 = ANY(tickers)
+                WHERE tickers @> ARRAY[$1]::text[]
                 ORDER BY timestamp DESC
                 LIMIT $2
             """
@@ -1021,9 +1022,8 @@ class DocumentRepository:
         """
         Get lightweight document projections with FinBERT embeddings in a time window.
 
-        Returns only the fields needed for batch clustering (6 fields vs 24+
-        in full NormalizedDocument), avoiding materialization of large JSONB
-        blobs and engagement objects for memory efficiency at scale.
+        Returns only the fields batch clustering reads, avoiding materialization
+        of large JSONB blobs and engagement objects for memory efficiency at scale.
 
         Args:
             since: Start of time window (inclusive).
@@ -1032,10 +1032,14 @@ class DocumentRepository:
 
         Returns:
             List of dicts with keys: id, content, embedding, authority_score,
-            sentiment, theme_ids. Embedding is parsed to list[float].
+            theme_ids. Embedding is a float32 ndarray.
         """
+        # vector_send() is pgvector's binary wire format (uint16 dim, uint16
+        # unused, big-endian float4s): reading it as bytea avoids parsing ~9 KB
+        # of text per row and the 768 boxed floats a list[float] costs.
         sql = """
-            SELECT id, content, embedding, authority_score, sentiment, theme_ids
+            SELECT id, content, vector_send(embedding) AS embedding,
+                   authority_score, theme_ids
             FROM documents
             WHERE embedding IS NOT NULL
               AND timestamp >= $1
@@ -1044,25 +1048,18 @@ class DocumentRepository:
             LIMIT $3
         """
         rows = await self._db.fetch(sql, since, until, limit)
-
-        results = []
-        for row in rows:
-            sentiment = row.get("sentiment")
-            if isinstance(sentiment, str):
-                sentiment = json.loads(sentiment)
-
-            results.append(
-                {
-                    "id": row["id"],
-                    "content": row["content"],
-                    "embedding": self._parse_embedding(row["embedding"]),
-                    "authority_score": row.get("authority_score"),
-                    "sentiment": sentiment,
-                    "theme_ids": list(row.get("theme_ids", [])),
-                }
-            )
-
-        return results
+        return [
+            {
+                "id": row["id"],
+                "content": row["content"],
+                "embedding": np.frombuffer(row["embedding"], dtype=">f4", offset=4).astype(
+                    np.float32
+                ),
+                "authority_score": row["authority_score"],
+                "theme_ids": list(row["theme_ids"]),
+            }
+            for row in rows
+        ]
 
     # Sentiment aggregation query methods
 
@@ -1084,43 +1081,10 @@ class DocumentRepository:
 
         Returns:
             List of sentiment records with fields:
-            - document_id, timestamp, platform, authority_score, sentiment (JSONB)
+            - document_id, timestamp, platform, authority_score,
+              sentiment (dict of the stored label/confidence/scores keys)
         """
-        ticker = ticker.upper()
-        until = until or datetime.now()
-
-        sql = """
-            SELECT
-                id AS document_id,
-                timestamp,
-                platform,
-                authority_score,
-                sentiment
-            FROM documents
-            WHERE $1 = ANY(tickers)
-              AND sentiment IS NOT NULL
-              AND timestamp >= $2
-              AND timestamp <= $3
-            ORDER BY timestamp DESC
-        """
-        rows = await self._db.fetch(sql, ticker, since, until)
-
-        results = []
-        for row in rows:
-            sentiment = row["sentiment"]
-            if isinstance(sentiment, str):
-                sentiment = json.loads(sentiment)
-            results.append(
-                {
-                    "document_id": row["document_id"],
-                    "timestamp": row["timestamp"],
-                    "platform": row["platform"],
-                    "authority_score": row["authority_score"],
-                    "sentiment": sentiment,
-                }
-            )
-
-        return results
+        return await self._fetch_sentiments("tickers", ticker.upper(), since, until)
 
     async def get_sentiments_for_theme(
         self,
@@ -1140,42 +1104,63 @@ class DocumentRepository:
 
         Returns:
             List of sentiment records with fields:
-            - document_id, timestamp, platform, authority_score, sentiment (JSONB)
+            - document_id, timestamp, platform, authority_score,
+              sentiment (dict of the stored label/confidence/scores keys)
         """
-        until = until or datetime.now()
+        return await self._fetch_sentiments("theme_ids", theme_id, since, until)
 
-        sql = """
+    async def _fetch_sentiments(
+        self,
+        array_column: str,
+        value: str,
+        since: datetime,
+        until: datetime | None,
+    ) -> list[dict[str, Any]]:
+        """Sentiment rows for documents whose ``array_column`` contains ``value``.
+
+        ``@>`` (not ``= ANY``) lets the GIN index on the array column drive the
+        scan. Only the keys aggregation reads leave the database: the stored
+        payload also carries per-entity sentiments with context text, which
+        dominated transfer and decode cost. A payload with none of those keys
+        comes back whole, as before, so consumers' truthiness checks see the
+        same value (non-object payloads are skipped by every consumer either
+        way).
+        """
+        sql = f"""
             SELECT
                 id AS document_id,
                 timestamp,
                 platform,
                 authority_score,
-                sentiment
+                sentiment->'label' AS label,
+                sentiment->'confidence' AS confidence,
+                sentiment->'scores' AS scores,
+                CASE WHEN sentiment ?| ARRAY['label', 'confidence', 'scores']
+                     THEN NULL ELSE sentiment END AS raw_sentiment
             FROM documents
-            WHERE $1 = ANY(theme_ids)
+            WHERE {array_column} @> ARRAY[$1]::text[]
               AND sentiment IS NOT NULL
               AND timestamp >= $2
               AND timestamp <= $3
             ORDER BY timestamp DESC
         """
-        rows = await self._db.fetch(sql, theme_id, since, until)
-
-        results = []
-        for row in rows:
-            sentiment = row["sentiment"]
-            if isinstance(sentiment, str):
-                sentiment = json.loads(sentiment)
-            results.append(
-                {
-                    "document_id": row["document_id"],
-                    "timestamp": row["timestamp"],
-                    "platform": row["platform"],
-                    "authority_score": row["authority_score"],
-                    "sentiment": sentiment,
-                }
-            )
-
-        return results
+        rows = await self._db.fetch(sql, value, since, until or datetime.now())
+        return [
+            {
+                "document_id": row["document_id"],
+                "timestamp": row["timestamp"],
+                "platform": row["platform"],
+                "authority_score": row["authority_score"],
+                "sentiment": json.loads(row["raw_sentiment"])
+                if row["raw_sentiment"] is not None
+                else {
+                    key: json.loads(row[key])
+                    for key in ("label", "confidence", "scores")
+                    if row[key] is not None
+                },
+            }
+            for row in rows
+        ]
 
     async def get_events_by_tickers(
         self,
@@ -1253,6 +1238,82 @@ class DocumentRepository:
             for row in rows
         ]
 
+    async def get_events_by_tickers_batch(
+        self,
+        ticker_groups: dict[str, list[str]],
+        since: datetime,
+        until: datetime | None = None,
+        event_type: str | None = None,
+        limit_per_group: int = 60,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """``get_events_by_tickers`` for several ticker groups in one round trip.
+
+        Each group runs that method's query (``tickers && group ORDER BY
+        created_at DESC LIMIT n``) as a LATERAL subquery, so at most
+        ``len(ticker_groups) * limit_per_group`` rows leave the database.
+        """
+        result: dict[str, list[dict[str, Any]]] = {gid: [] for gid in ticker_groups}
+        pairs = [(gid, ticker) for gid, tickers in ticker_groups.items() for ticker in tickers]
+        if not pairs or limit_per_group <= 0:
+            return result
+
+        params: list[Any] = [
+            [gid for gid, _ in pairs],
+            [ticker for _, ticker in pairs],
+            since,
+            until or datetime.now(),
+            limit_per_group,
+        ]
+        event_type_clause = ""
+        if event_type:
+            event_type_clause = "AND event_type = $6"
+            params.append(event_type)
+
+        sql = f"""
+            WITH groups AS (
+                SELECT group_id, array_agg(ticker) AS tickers
+                FROM unnest($1::text[], $2::text[]) AS g(group_id, ticker)
+                GROUP BY group_id
+            )
+            SELECT g.group_id, e.*
+            FROM groups g
+            CROSS JOIN LATERAL (
+                SELECT event_id, doc_id, event_type, actor, action, object,
+                       time_ref, quantity, tickers, confidence, span_start,
+                       span_end, extractor_version, created_at
+                FROM events
+                WHERE tickers && g.tickers
+                  AND created_at >= $3
+                  AND created_at <= $4
+                  {event_type_clause}
+                ORDER BY created_at DESC
+                LIMIT $5
+            ) e
+            ORDER BY g.group_id, e.created_at DESC
+        """
+
+        rows = await self._db.fetch(sql, *params)
+        for row in rows:
+            result[row["group_id"]].append(
+                {
+                    "event_id": row["event_id"],
+                    "doc_id": row["doc_id"],
+                    "event_type": row["event_type"],
+                    "actor": row["actor"],
+                    "action": row["action"],
+                    "object": row["object"],
+                    "time_ref": row["time_ref"],
+                    "quantity": row["quantity"],
+                    "tickers": list(row.get("tickers", [])),
+                    "confidence": row["confidence"],
+                    "span_start": row["span_start"],
+                    "span_end": row["span_end"],
+                    "extractor_version": row["extractor_version"],
+                    "created_at": row["created_at"],
+                }
+            )
+        return result
+
     def _build_document_filters(
         self,
         *,
@@ -1287,7 +1348,7 @@ class DocumentRepository:
             param_idx += 1
 
         if ticker is not None:
-            conditions.append(f"${param_idx} = ANY(tickers)")
+            conditions.append(f"tickers @> ARRAY[${param_idx}]::text[]")
             params.append(ticker.upper())
             param_idx += 1
 
@@ -1798,7 +1859,7 @@ class DocumentRepository:
         Returns:
             List of documents ordered by timestamp descending
         """
-        conditions = ["$1 = ANY(theme_ids)"]
+        conditions = ["theme_ids @> ARRAY[$1]::text[]"]
         params: list[Any] = [theme_id]
         param_idx = 2
 
@@ -1823,3 +1884,114 @@ class DocumentRepository:
 
         rows = await self._db.fetch(sql, *params)
         return [self._row_to_document(row) for row in rows]
+
+    async def list_documents_by_theme(
+        self,
+        theme_id: str,
+        limit: int = 50,
+        offset: int = 0,
+        platform: str | None = None,
+        min_authority: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """List lightweight document projections assigned to a theme.
+
+        Omits embedding, embedding_minilm, raw_data, and full content
+        (truncating content to 300 chars in SQL). ``@>`` (not ``= ANY``) lets a
+        GIN index on ``theme_ids`` drive the scan.
+        """
+        conditions = ["theme_ids @> ARRAY[$1]::text[]"]
+        params: list[Any] = [theme_id]
+        param_idx = 2
+
+        if platform:
+            conditions.append(f"platform = ${param_idx}")
+            params.append(platform)
+            param_idx += 1
+
+        if min_authority is not None:
+            conditions.append(f"authority_score >= ${param_idx}")
+            params.append(min_authority)
+            param_idx += 1
+
+        where_clause = " AND ".join(conditions)
+        sql = f"""
+            SELECT id, platform, title, LEFT(content, 300) AS content_preview,
+                   url, author_name, tickers, authority_score, sentiment, timestamp
+            FROM documents
+            WHERE {where_clause}
+            ORDER BY timestamp DESC
+            LIMIT ${param_idx} OFFSET ${param_idx + 1}
+        """
+        params.extend([limit, offset])
+
+        rows = await self._db.fetch(sql, *params)
+        return [self._row_to_slim_document(row) for row in rows]
+
+    async def list_documents_by_entity(
+        self,
+        entity_type: str,
+        entity_normalized: str,
+        limit: int = 50,
+        offset: int = 0,
+        platform: str | None = None,
+        since: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """List lightweight document projections mentioning an entity.
+
+        Pushes platform filter, LIMIT, and OFFSET into SQL and omits
+        embedding, embedding_minilm, raw_data, and full content.
+        """
+        entity_filter = json.dumps([{"type": entity_type, "normalized": entity_normalized}])
+        conditions = ["entities_mentioned @> $1::jsonb"]
+        params: list[Any] = [entity_filter]
+        param_idx = 2
+
+        if platform:
+            conditions.append(f"platform = ${param_idx}")
+            params.append(platform)
+            param_idx += 1
+
+        if since is not None:
+            conditions.append(f"timestamp >= ${param_idx}")
+            params.append(since)
+            param_idx += 1
+
+        where_clause = " AND ".join(conditions)
+        sql = f"""
+            SELECT id, platform, title, LEFT(content, 300) AS content_preview,
+                   url, author_name, tickers, authority_score, sentiment, timestamp
+            FROM documents
+            WHERE {where_clause}
+            ORDER BY timestamp DESC
+            LIMIT ${param_idx} OFFSET ${param_idx + 1}
+        """
+        params.extend([limit, offset])
+
+        rows = await self._db.fetch(sql, *params)
+        return [self._row_to_slim_document(row) for row in rows]
+
+    @staticmethod
+    def _row_to_slim_document(row: asyncpg.Record) -> dict[str, Any]:
+        """Convert a slim document projection row to a dict."""
+        sentiment = row.get("sentiment")
+        if isinstance(sentiment, str):
+            sentiment = json.loads(sentiment)
+        tickers: list[str] = []
+        seen_tickers: set[str] = set()
+        for raw_ticker in row.get("tickers") or ():
+            ticker = raw_ticker.upper().strip().lstrip("$")
+            if ticker and ticker not in seen_tickers:
+                seen_tickers.add(ticker)
+                tickers.append(ticker)
+        return {
+            "id": row["id"],
+            "platform": row["platform"],
+            "title": row["title"],
+            "content_preview": row["content_preview"] or None,
+            "url": row["url"],
+            "author_name": row["author_name"],
+            "tickers": tickers,
+            "authority_score": row["authority_score"],
+            "sentiment": sentiment,
+            "timestamp": row["timestamp"],
+        }

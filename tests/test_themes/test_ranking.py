@@ -332,7 +332,7 @@ class TestGetActionable:
 
     @pytest.mark.asyncio
     async def test_basic_orchestration(self) -> None:
-        """Fetches themes, gets metrics, returns ranked list."""
+        """Fetches themes without centroids, batches metrics, returns ranked list."""
         themes = [
             _make_theme("t1", lifecycle_stage="accelerating"),
             _make_theme("t2", lifecycle_stage="fading"),
@@ -341,9 +341,7 @@ class TestGetActionable:
 
         mock_repo = AsyncMock()
         mock_repo.get_all = AsyncMock(return_value=themes)
-        mock_repo.get_metrics_range = AsyncMock(
-            side_effect=lambda tid, start, end: ([metrics_t1] if tid == "t1" else [])
-        )
+        mock_repo.get_latest_metrics_batch = AsyncMock(return_value={"t1": metrics_t1})
 
         service = ThemeRankingService(theme_repo=mock_repo)
         result = await service.get_actionable(strategy="swing", max_tier=3)
@@ -351,6 +349,30 @@ class TestGetActionable:
         assert len(result) >= 1
         # t1 (accelerating, z=2.0) should rank above t2 (fading, no metrics)
         assert result[0].theme_id == "t1"
+        mock_repo.get_all.assert_awaited_once_with(limit=1000, include_centroid=False)
+        mock_repo.get_latest_metrics_batch.assert_awaited_once()
+        mock_repo.get_metrics_range.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_o1_queries_regardless_of_theme_count(self) -> None:
+        """Ranking 250 themes uses exactly 1 get_all + 1 batch metrics call."""
+        themes = [_make_theme(f"t{i:03d}", lifecycle_stage="accelerating") for i in range(250)]
+        metrics_map = {
+            t.theme_id: _make_metrics(t.theme_id, volume_zscore=float(i) * 0.02)
+            for i, t in enumerate(themes)
+        }
+
+        mock_repo = AsyncMock()
+        mock_repo.get_all = AsyncMock(return_value=themes)
+        mock_repo.get_latest_metrics_batch = AsyncMock(return_value=metrics_map)
+
+        service = ThemeRankingService(theme_repo=mock_repo)
+        result = await service.get_actionable(strategy="swing", max_tier=3)
+
+        assert len(result) == 250
+        assert mock_repo.get_all.await_count == 1
+        assert mock_repo.get_latest_metrics_batch.await_count == 1
+        mock_repo.get_metrics_range.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_tier_filtering(self) -> None:
@@ -361,7 +383,7 @@ class TestGetActionable:
 
         mock_repo = AsyncMock()
         mock_repo.get_all = AsyncMock(return_value=[theme])
-        mock_repo.get_metrics_range = AsyncMock(return_value=[metrics])
+        mock_repo.get_latest_metrics_batch = AsyncMock(return_value={"t1": metrics})
 
         service = ThemeRankingService(theme_repo=mock_repo)
 
@@ -386,7 +408,7 @@ class TestGetActionable:
 
         mock_repo = AsyncMock()
         mock_repo.get_all = AsyncMock(return_value=[theme])
-        mock_repo.get_metrics_range = AsyncMock(return_value=[metrics])
+        mock_repo.get_latest_metrics_batch = AsyncMock(return_value={theme.theme_id: metrics})
 
         service = ThemeRankingService(config=config, theme_repo=mock_repo)
         result = await service.get_actionable()
@@ -396,7 +418,7 @@ class TestGetActionable:
 
     @pytest.mark.asyncio
     async def test_empty_themes(self) -> None:
-        """No themes → empty result."""
+        """No themes → empty result without querying metrics."""
         mock_repo = AsyncMock()
         mock_repo.get_all = AsyncMock(return_value=[])
 
@@ -404,6 +426,7 @@ class TestGetActionable:
         result = await service.get_actionable()
 
         assert result == []
+        mock_repo.get_latest_metrics_batch.assert_not_called()
 
 
 # ── TestRankingConfig ────────────────────────────────────

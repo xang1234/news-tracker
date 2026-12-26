@@ -394,7 +394,8 @@ class _FakeDB:
         if "intel_pub.read_model" not in query:
             return []
 
-        if "claim_dedupe_id" in query and "object_type = 'claim'" in query:
+        # Assertion detail's linked-claims query: the only unpaginated claim read.
+        if "claim_dedupe_id" in query and "LIMIT $" not in query:
             assertion_id = str(params[0])
             embedded_claim_ids = set(params[1])
             rows = self._active_rows("claim")
@@ -427,6 +428,12 @@ class _FakeDB:
         if "intel_pub.read_model" not in query:
             return None
 
+        if "SELECT count(*) AS cnt" in query and "assertion_dedupe_id" in query:
+            return {"cnt": len(self._filtered_assertions(query, params))}
+
+        if "SELECT count(*) AS cnt" in query and "claim_dedupe_id" in query:
+            return {"cnt": len(self._filtered_claims(query, params))}
+
         if "SELECT payload" in query and "object_type = 'assertion'" in query:
             assertion_id = params[0]
             assertions = [
@@ -455,12 +462,6 @@ class _FakeDB:
             if not assertions:
                 return None
             return sorted(assertions, key=lambda r: r["created_at"], reverse=True)[0]
-
-        if "SELECT count(*) AS cnt" in query and "assertion_dedupe_id" in query:
-            return {"cnt": len(self._filtered_assertions(query, params))}
-
-        if "SELECT count(*) AS cnt" in query and "claim_dedupe_id" in query:
-            return {"cnt": len(self._filtered_claims(query, params))}
 
         return None
 

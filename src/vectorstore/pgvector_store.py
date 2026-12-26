@@ -18,6 +18,11 @@ from src.vectorstore.config import VectorStoreConfig
 
 logger = structlog.get_logger(__name__)
 
+# The exact re-rank computes one distance per filtered doc (~12 us each), so it
+# runs only when the filters leave at most this many docs (~25 ms worst case).
+# A larger filtered set keeps the first query's rows, exactly as on main.
+_EXACT_RERANK_MAX_ROWS = 2_000
+
 
 class PgVectorStore(VectorStore):
     """
@@ -180,6 +185,41 @@ class PgVectorStore(VectorStore):
         params.extend([threshold, limit])
 
         rows = await self._db.fetch(sql, *params)
+
+        if len(rows) < limit and filters and (filters.tickers or filters.theme_ids):
+            # HNSW yields only its ef_search nearest candidates before filters
+            # apply, so a ticker/theme filter can come back short or empty. Rank
+            # a small GIN-filtered set exactly instead; over the cap it returns
+            # no rows and main's stand. MATERIALIZED keeps the planner from
+            # routing the ORDER BY back through the HNSW index.
+            # ponytail: move to hnsw.iterative_scan once its bounded scan
+            # returns rows reliably.
+            columns = """
+                id, platform, url, title, content, author_name, author_verified,
+                author_followers, tickers, theme_ids, spam_score, authority_score,
+                engagement, timestamp
+            """
+            exact = await self._db.fetch(
+                f"""
+                WITH candidates AS MATERIALIZED (
+                    SELECT id FROM documents
+                    WHERE {where_clause}
+                    LIMIT {_EXACT_RERANK_MAX_ROWS + 1}
+                ), ranked AS MATERIALIZED (
+                    SELECT {columns}, embedding <=> $1 AS distance
+                    FROM documents
+                    WHERE id IN (SELECT id FROM candidates)
+                      AND (SELECT count(*) FROM candidates) <= {_EXACT_RERANK_MAX_ROWS}
+                )
+                SELECT *, 1 - distance AS similarity
+                FROM ranked
+                WHERE 1 - distance >= ${param_idx}
+                ORDER BY distance
+                LIMIT ${param_idx + 1}
+                """,
+                *params,
+            )
+            rows = exact or rows
 
         return [self._row_to_result(row) for row in rows]
 

@@ -146,3 +146,26 @@ class TestDocumentSentimentsFromRows:
         ]
         docs = document_sentiments_from_rows(rows)
         assert [d.document_id for d in docs] == ["ok"]
+
+
+def test_bounded_ranking_matches_full_sort_prefix() -> None:
+    """``limit`` returns exactly the head of the unbounded ranking, ties in input order."""
+    import random
+    from datetime import timedelta
+
+    rng = random.Random(7)
+    labels = ["positive", "negative", "neutral"]
+    # Few distinct weights force many exact ties on both sort keys.
+    weights = {f"d{i}": rng.choice([0.5, 1.0, 1.0, 2.0]) for i in range(500)}
+    docs = [_doc(f"d{i}", rng.choice(labels), ts=REF - timedelta(minutes=i)) for i in range(500)]
+
+    def weigher(doc, _ref):
+        return weights[doc.document_id]
+
+    full = attribute_documents(docs, weigher=weigher, reference_time=REF, limit=None)
+    assert len(full) == 500
+    for limit in (1, 10, 37, 499, 500, 800):
+        assert (
+            attribute_documents(docs, weigher=weigher, reference_time=REF, limit=limit)
+            == (full[:limit])
+        )
