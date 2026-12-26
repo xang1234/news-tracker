@@ -164,6 +164,7 @@ class Config: ...  # ❌ Never use this
 
 - **Worker Supervisor Loop**: `start()` wraps `_connect_dependencies()` + `_process_loop()` in a retry loop with `ExponentialBackoff`; `_cleanup()` between retries
 - **Queue Exponential Backoff**: `consume()` uses `ExponentialBackoff` from `QueueConfig` on error, with dedicated `_reconnect()` for Redis connection failures
+- **Bounded-Latency Batches**: workers use `BaseRedisQueue.consume_batches(batch_size, batch_timeout)` — yields a full batch, or a partial one `batch_timeout`s after its first job (XREADGROUP blocks only for the time left), then settle it with one variadic `ack_batch()`. XAUTOCLAIM runs on start, after a reconnect, and every `reclaim_interval_seconds` (not before every read); jobs buffered across a dropped connection stay pending, so delivery is still at-least-once
 - **Adapter Pattern**: Extend `BaseAdapter`, implement `_fetch_raw()` (with rate limiting) and `_transform()`
 - **Lazy Model Loading**: All ML services defer model loading until first use
 - **Redis SET NX Idempotency**: Prevents reprocessing in ClusteringWorker and alert dedup
@@ -171,7 +172,7 @@ class Config: ...  # ❌ Never use this
 - **EMA Centroid Update**: `(1 - lr) * old + lr * new` adapts themes with O(1) cost
 - **Three-Tier Assignment**: Strong (centroid update) / Weak (assign only) / New candidate
 - **Batch Cosine Similarity**: `emb_norm @ centroid_norm.T` — numpy matrix multiply, no Python loops
-- **Dual-Path Clustering**: Real-time (pgvector HNSW per-doc) vs Batch (numpy per-day)
+- **Dual-Path Clustering**: Real-time (per batch: one query for each doc's HNSW top-8 themes, exact cosine re-rank with in-batch EMA folded in, then one `UPDATE themes SET centroid = centroid * decay + delta` relative to the row's current value so concurrent workers compose) vs Batch (numpy per-day)
 - **Stateless Services**: LifecycleClassifier, VolumeMetricsService, trigger functions — no instance state, trivially testable
 - **Phase-Resilient Errors**: Each daily clustering phase has independent try/except
 - **Content-Hash Caching**: `emb:{model}:{sha256}` keys for embedding and sentiment cache

@@ -6,6 +6,7 @@ upserts keyed by claim_key.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from typing import Any
@@ -14,6 +15,10 @@ from src.claims.schemas import VALID_CLAIM_STATUSES, EvidenceClaim
 from src.storage.database import Database
 
 logger = logging.getLogger(__name__)
+
+# Every column claim_from_row reads; skips the 384-dim retrieval embedding,
+# which reconciliation candidate scans would otherwise ship and discard.
+_CLAIM_COLUMNS = ", ".join(f.name for f in dataclasses.fields(EvidenceClaim))
 
 
 def _parse_json(value: Any) -> dict[str, Any]:
@@ -215,8 +220,8 @@ class ClaimRepository:
         ``idx_claims_numeric_subject_metric_period`` (migration 044).
         """
         rows = await self._db.fetch(
-            """
-            SELECT * FROM news_intel.evidence_claims
+            f"""
+            SELECT {_CLAIM_COLUMNS} FROM news_intel.evidence_claims
             WHERE subject_concept_id = $1
               AND metric = $2
               AND period IS NOT DISTINCT FROM $3
@@ -244,8 +249,8 @@ class ClaimRepository:
         overlap is applied by the caller.
         """
         rows = await self._db.fetch(
-            """
-            SELECT * FROM news_intel.evidence_claims
+            f"""
+            SELECT {_CLAIM_COLUMNS} FROM news_intel.evidence_claims
             WHERE subject_concept_id = $1
               AND predicate = ANY($2)
               AND status = 'active'

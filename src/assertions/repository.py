@@ -270,6 +270,38 @@ class AssertionRepository:
         )
         return _row_to_link(row)
 
+    async def upsert_links_batch(self, links: list[AssertionClaimLink]) -> list[AssertionClaimLink]:
+        """Upsert many claim links in one statement; same semantics as ``upsert_link``.
+
+        A link repeated in ``links`` keeps its last value, as sequential
+        upserts would (one INSERT ... ON CONFLICT cannot touch a row twice).
+        """
+        by_key = {(link.assertion_id, link.claim_id): link for link in links}
+        # Insert (and so lock) in key order: concurrent batches cannot deadlock.
+        unique = [by_key[key] for key in sorted(by_key)]
+        if not unique:
+            return []
+        rows = await self._db.fetch(
+            """
+            INSERT INTO news_intel.assertion_claim_links (
+                assertion_id, claim_id, link_type,
+                contribution_weight, metadata
+            )
+            SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::real[], $5::jsonb[])
+            ON CONFLICT (assertion_id, claim_id) DO UPDATE SET
+                link_type = EXCLUDED.link_type,
+                contribution_weight = EXCLUDED.contribution_weight,
+                metadata = EXCLUDED.metadata
+            RETURNING *
+            """,
+            [link.assertion_id for link in unique],
+            [link.claim_id for link in unique],
+            [link.link_type for link in unique],
+            [link.contribution_weight for link in unique],
+            [json.dumps(link.metadata) for link in unique],
+        )
+        return [_row_to_link(row) for row in rows]
+
     async def get_links_for_assertion(self, assertion_id: str) -> list[AssertionClaimLink]:
         """Get all claim links for an assertion."""
         rows = await self._db.fetch(

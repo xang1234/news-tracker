@@ -247,8 +247,7 @@ class ClaimReconciliationEngine:
         )
 
         await self._assertion_repo.upsert_assertion(assertion)
-        for link in links:
-            await self._assertion_repo.upsert_link(link)
+        await self._assertion_repo.upsert_links_batch(links)
 
         if assertion.status == "disputed":
             logger.info(

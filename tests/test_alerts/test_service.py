@@ -1,7 +1,7 @@
 """Tests for AlertService with mocked Redis and repository."""
 
 from datetime import UTC, date, datetime
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
@@ -27,10 +27,30 @@ def mock_repo():
     return repo
 
 
+class _Pipeline:
+    """redis.asyncio pipeline stand-in: queues calls, replays them on the mock in order."""
+
+    def __init__(self, client) -> None:
+        self._client = client
+        self._calls: list[tuple[str, tuple, dict]] = []
+
+    def __getattr__(self, name):
+        def queue(*args, **kwargs):
+            self._calls.append((name, args, kwargs))
+            return self
+
+        return queue
+
+    async def execute(self) -> list:
+        calls, self._calls = self._calls, []
+        return [await getattr(self._client, n)(*a, **kw) for n, a, kw in calls]
+
+
 @pytest.fixture
 def mock_redis():
     r = AsyncMock()
     r.set.return_value = True  # SET NX succeeds (no duplicate)
+    r.pipeline = MagicMock(side_effect=lambda transaction=False: _Pipeline(r))
     return r
 
 
@@ -343,3 +363,93 @@ class TestEvidenceEnrichment:
         assert result[0].trigger_type == "new_theme"
         assert result[0].supporting_evidence == {}  # not a metric decomposition
         assert attribution.calls == []  # never queried
+
+    @pytest.mark.asyncio
+    async def test_one_attribution_per_theme_and_pipelined_redis(
+        self, config, mock_repo, mock_redis, theme
+    ):
+        """Three evidence alerts on one theme: one attribution, two Redis round trips."""
+        mock_repo.create_batch.side_effect = lambda alerts: alerts
+        attribution = _FakeAttribution([_contrib("d1")])
+        svc = AlertService(
+            config=config,
+            alert_repo=mock_repo,
+            redis_client=mock_redis,
+            attribution_service=attribution,
+        )
+        today = _make_metrics(volume_zscore=4.2, sentiment_score=0.8, bullish_ratio=0.9)
+        yesterday = _make_metrics(sentiment_score=-0.3, bullish_ratio=0.3)
+
+        result = await svc.generate_alerts(
+            themes=[theme],
+            today_metrics_map={theme.theme_id: today},
+            yesterday_metrics_map={theme.theme_id: yesterday},
+        )
+
+        assert {a.trigger_type for a in result} == {
+            "sentiment_velocity",
+            "extreme_sentiment",
+            "volume_surge",
+        }
+        assert attribution.calls == [(theme.theme_id, 7, 5)]
+        assert all(a.supporting_evidence["documents"][0]["document_id"] == "d1" for a in result)
+        # One pipeline for the dedup SET NXs, one for the broadcast PUBLISHes.
+        assert mock_redis.pipeline.call_count == 2
+        assert mock_redis.set.await_count == 3
+        assert mock_redis.publish.await_count == 3
+        # Rate limit read once per distinct severity, not once per alert.
+        severities = {a.severity for a in result}
+        assert mock_repo.count_today_by_severity.await_count == len(severities)
+
+
+class TestBatchedFilterParity:
+    """_filter_alerts must decide exactly as main's one-alert-at-a-time loop."""
+
+    @pytest.mark.asyncio
+    async def test_same_key_twice_in_one_batch_keeps_only_the_first(self, service, mock_redis):
+        claimed: set[str] = set()
+
+        async def set_nx(key, value, *, nx=False, ex=None):
+            if key in claimed:
+                return None
+            claimed.add(key)
+            return True
+
+        mock_redis.set.side_effect = set_nx
+        first = _alert("t1", "volume_surge", "warning")
+        second = _alert("t1", "volume_surge", "warning")
+
+        assert await service._filter_alerts([first, second]) == [first]
+
+    @pytest.mark.asyncio
+    async def test_rate_limited_alert_still_claims_its_dedup_key(
+        self, service, mock_repo, mock_redis
+    ):
+        mock_repo.count_today_by_severity.side_effect = lambda sev: 100 if sev == "critical" else 0
+        critical = _alert("t1", "volume_surge", "critical")
+        warning = _alert("t2", "volume_surge", "warning")
+
+        assert await service._filter_alerts([critical, warning]) == [warning]
+        keys = [call.args[0] for call in mock_redis.set.await_args_list]
+        assert keys == [
+            "alert:dedup:theme:t1:volume_surge",
+            "alert:dedup:theme:t2:volume_surge",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_redis_failure_lets_every_alert_through(self, service, mock_redis):
+        mock_redis.set.side_effect = ConnectionError("Redis down")
+        alerts = [_alert(f"t{i}", "volume_surge", "warning") for i in range(3)]
+        assert await service._filter_alerts(alerts) == alerts
+
+
+def _alert(theme_id, trigger_type, severity):
+    from src.alerts.schemas import Alert
+
+    return Alert(
+        theme_id=theme_id,
+        trigger_type=trigger_type,
+        severity=severity,
+        title="t",
+        message="m",
+    )

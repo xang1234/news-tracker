@@ -94,6 +94,7 @@ class FakeAssertionRepo:
     def __init__(self) -> None:
         self.assertions: dict[str, ResolvedAssertion] = {}
         self.links: list = []
+        self.batches: list[list] = []
 
     async def get_assertion(self, assertion_id):
         return self.assertions.get(assertion_id)
@@ -105,6 +106,11 @@ class FakeAssertionRepo:
     async def upsert_link(self, link):
         self.links.append(link)
         return link
+
+    async def upsert_links_batch(self, links):
+        self.batches.append(list(links))
+        self.links.extend(links)
+        return list(links)
 
 
 def _engine(claims: list[EvidenceClaim]) -> tuple[ClaimReconciliationEngine, FakeAssertionRepo]:
@@ -288,3 +294,34 @@ async def test_unary_claim_with_no_object_still_reconciles():
     result = await engine.reconcile_claim(c1)
 
     assert result is not None
+
+
+@pytest.mark.asyncio
+async def test_hot_entity_150_claims_upserts_each_assertions_links_in_one_batch() -> None:
+    """150 claims on one subject: same final state as per-link upserts, one batch per claim."""
+    crepo = FakeClaimRepo([])
+    arepo = FakeAssertionRepo()
+    arepo.upsert_link = None  # the engine must not fall back to per-link upserts
+    engine = ClaimReconciliationEngine(
+        crepo, arepo, tiers=[NumericTier(), PredicateContradictionTier(), CorroborationTier()]
+    )
+
+    for i in range(150):
+        predicate = "constrains_capacity" if i % 5 == 0 else "expands_capacity"
+        claim = _claim(f"nvda_{i}", predicate, subject_concept_id="concept_nvda")
+        crepo._claims.append(claim)
+        await engine.reconcile_claim(claim)
+
+    assert len(arepo.batches) == 150
+    # Last write per (assertion, claim) is what a per-link upsert loop would leave behind.
+    final = {(link.assertion_id, link.claim_id): link.link_type for link in arepo.links}
+    by_assertion = {a.predicate: a for a in arepo.assertions.values()}
+    expands, constrains = by_assertion["expands_capacity"], by_assertion["constrains_capacity"]
+    assert (expands.support_count, expands.contradiction_count) == (120, 30)
+    assert (constrains.support_count, constrains.contradiction_count) == (30, 116)
+    assert constrains.status == "disputed"
+    assert sum(1 for (aid, _), t in final.items() if aid == expands.assertion_id) == 150
+    # Each batch carries one link per candidate claim, never a duplicate key.
+    for batch in arepo.batches:
+        keys = [(link.assertion_id, link.claim_id) for link in batch]
+        assert len(keys) == len(set(keys))

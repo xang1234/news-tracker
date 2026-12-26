@@ -190,6 +190,25 @@ class AlertBroadcaster:
             logger.warning("Failed to publish alert to broadcast channel: %s", e)
             return False
 
+    @staticmethod
+    async def publish_batch(redis_client: Any, alerts: list[Alert]) -> bool:
+        """Publish alerts to the broadcast channel in one pipeline.
+
+        Returns:
+            True if published successfully.
+        """
+        if not alerts:
+            return True
+        try:
+            pipe = redis_client.pipeline(transaction=False)
+            for alert in alerts:
+                pipe.publish(CHANNEL_NAME, json.dumps({"type": "alert", "data": alert.to_dict()}))
+            await pipe.execute()
+            return True
+        except Exception as e:
+            logger.warning("Failed to publish %d alerts to broadcast channel: %s", len(alerts), e)
+            return False
+
     async def _listen(self) -> None:
         """Background task: read messages from Redis pub/sub and dispatch."""
         try:

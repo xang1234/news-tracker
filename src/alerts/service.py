@@ -5,6 +5,7 @@ rate limiting and persistence. Trigger logic is delegated to stateless
 functions in ``triggers.py``.
 """
 
+import asyncio
 import logging
 from typing import Any
 
@@ -20,6 +21,10 @@ from src.themes.schemas import Theme, ThemeMetrics
 from src.themes.transitions import LifecycleTransition
 
 logger = logging.getLogger(__name__)
+
+# ponytail: fixed bound below the DB pool's min_size (5) so enrichment never grows a
+# cold pool (each new asyncpg connection costs more than the attribution query).
+_EVIDENCE_CONCURRENCY = 4
 
 
 class AlertService:
@@ -66,20 +71,29 @@ class AlertService:
         Returns:
             True if a recent alert exists for this combination.
         """
-        if self._redis is None:
-            return False
+        return (await self._find_duplicates([(subject_type, subject_id, trigger_type)]))[0]
 
-        key = f"alert:dedup:{subject_type}:{subject_id}:{trigger_type}"
+    async def _find_duplicates(self, keys: list[tuple[str, str, str]]) -> list[bool]:
+        """SET NX each ``(subject_type, subject_id, trigger_type)`` key in one pipeline.
+
+        Returns, per key, True if a recent alert exists. All False if Redis is
+        unavailable or fails — duplicates beat silence.
+        """
+        if self._redis is None or not keys:
+            return [False] * len(keys)
+
         ttl_seconds = self._config.dedup_ttl_hours * 3600
-
         try:
-            was_set = await self._redis.set(key, "1", nx=True, ex=ttl_seconds)
+            pipe = self._redis.pipeline(transaction=False)
+            for subject_type, subject_id, trigger_type in keys:
+                key = f"alert:dedup:{subject_type}:{subject_id}:{trigger_type}"
+                pipe.set(key, "1", nx=True, ex=ttl_seconds)
             # SET NX returns True if the key was set (no duplicate),
             # None/False if it already existed (duplicate).
-            return not was_set
+            return [not was_set for was_set in await pipe.execute()]
         except Exception as e:
-            logger.warning("Redis dedup check failed, allowing alert: %s", e)
-            return False
+            logger.warning("Redis dedup check failed, allowing alerts: %s", e)
+            return [False] * len(keys)
 
     async def _is_rate_limited(self, severity: str) -> bool:
         """Check if the daily rate limit for this severity is exhausted.
@@ -110,59 +124,89 @@ class AlertService:
             logger.warning("Rate limit check failed, allowing alert: %s", e)
             return False
 
-    async def _filter_alert(self, alert: Alert) -> bool:
-        """Apply dedup and rate limiting to an alert.
+    async def _filter_alerts(self, alerts: list[Alert]) -> list[Alert]:
+        """Apply dedup and rate limiting to candidate alerts.
+
+        Same outcome as checking each alert in turn: dedup keys are claimed in
+        order (an alert dropped by the rate limit still claims its key), and
+        each severity's daily count is read once, since nothing is persisted
+        until the whole list is filtered.
 
         Args:
-            alert: Candidate alert.
+            alerts: Candidate alerts.
 
         Returns:
-            True if the alert should be persisted (passed all filters).
+            The alerts that should be persisted (passed all filters).
         """
-        subject_id = alert.subject_id or alert.theme_id
+        duplicates = await self._find_duplicates(
+            [(a.subject_type, a.subject_id or a.theme_id, a.trigger_type) for a in alerts]
+        )
+        fresh: list[Alert] = []
+        for alert, duplicate in zip(alerts, duplicates, strict=True):
+            if duplicate:
+                logger.debug(
+                    "Alert deduplicated: %s/%s/%s",
+                    alert.subject_type,
+                    alert.subject_id or alert.theme_id,
+                    alert.trigger_type,
+                )
+            else:
+                fresh.append(alert)
 
-        if await self._is_duplicate(alert.subject_type, subject_id, alert.trigger_type):
-            logger.debug(
-                "Alert deduplicated: %s/%s/%s",
-                alert.subject_type,
-                subject_id,
-                alert.trigger_type,
-            )
-            return False
+        limited = {
+            severity: await self._is_rate_limited(severity)
+            for severity in {a.severity for a in fresh}
+        }
+        passed: list[Alert] = []
+        for alert in fresh:
+            if limited[alert.severity]:
+                logger.debug("Alert rate limited: %s severity", alert.severity)
+            else:
+                passed.append(alert)
+        return passed
 
-        if await self._is_rate_limited(alert.severity):
-            logger.debug(
-                "Alert rate limited: %s severity",
-                alert.severity,
-            )
-            return False
+    async def _enrich_evidence(self, alerts: list[Alert]) -> None:
+        """Attach contributing-document evidence to theme-metric alerts.
 
-        return True
-
-    async def _enrich_evidence(self, alert: Alert) -> None:
-        """Attach contributing-document evidence to a theme-metric alert.
-
-        No-op unless an attribution service is wired and the trigger is one whose
-        cause decomposes into documents. Best-effort: any failure leaves the
-        alert un-enriched rather than blocking it.
+        No-op unless an attribution service is wired; only triggers whose cause
+        decomposes into documents are enriched. Each theme is attributed once
+        (a few themes at a time) and shared by its alerts. Best-effort: a
+        failure leaves that theme's alerts un-enriched rather than blocking them.
         """
         if self._attribution is None:
             return
         from src.alerts.evidence import EVIDENCE_TRIGGER_TYPES, document_evidence_payload
 
-        if alert.trigger_type not in EVIDENCE_TRIGGER_TYPES:
-            return
-        try:
-            contributions = await self._attribution.attribute_theme(
-                alert.theme_id,
-                window_days=self._config.evidence_window_days,
-                limit=self._config.evidence_top_k,
-            )
-            alert.supporting_evidence = document_evidence_payload(
+        eligible = [a for a in alerts if a.trigger_type in EVIDENCE_TRIGGER_TYPES]
+        theme_ids = list(dict.fromkeys(a.theme_id for a in eligible))
+
+        bound = asyncio.Semaphore(_EVIDENCE_CONCURRENCY)
+
+        async def evidence_for(theme_id: str) -> dict[str, Any] | None:
+            try:
+                async with bound:
+                    contributions = await self._attribution.attribute_theme(
+                        theme_id,
+                        window_days=self._config.evidence_window_days,
+                        limit=self._config.evidence_top_k,
+                    )
+            except Exception as e:
+                logger.warning("Evidence enrichment failed for theme %s: %s", theme_id, e)
+                return None
+            return document_evidence_payload(
                 contributions, window_days=self._config.evidence_window_days
             )
-        except Exception as e:
-            logger.warning("Evidence enrichment failed for alert %s: %s", alert.alert_id, e)
+
+        payloads = dict(
+            zip(
+                theme_ids,
+                await asyncio.gather(*(evidence_for(tid) for tid in theme_ids)),
+                strict=True,
+            )
+        )
+        for alert in eligible:
+            if payloads[alert.theme_id] is not None:
+                alert.supporting_evidence = payloads[alert.theme_id]
 
     async def generate_alerts(
         self,
@@ -217,14 +261,10 @@ class AlertService:
             candidates.append(check_new_theme(tid, theme_name))
 
         # Filter: dedup + rate limit
-        filtered: list[Alert] = []
-        for alert in candidates:
-            if await self._filter_alert(alert):
-                filtered.append(alert)
+        filtered = await self._filter_alerts(candidates)
 
         # Enrich survivors with supporting evidence (only ones we'll persist).
-        for alert in filtered:
-            await self._enrich_evidence(alert)
+        await self._enrich_evidence(filtered)
 
         # Persist
         if filtered:
@@ -247,11 +287,7 @@ class AlertService:
             if self._redis is not None and persisted:
                 from src.alerts.broadcaster import AlertBroadcaster
 
-                for alert in persisted:
-                    try:
-                        await AlertBroadcaster.publish(self._redis, alert)
-                    except Exception as e:
-                        logger.warning("WS broadcast failed for %s: %s", alert.alert_id, e)
+                await AlertBroadcaster.publish_batch(self._redis, persisted)
 
             return persisted
 
@@ -263,10 +299,7 @@ class AlertService:
 
     async def publish_alerts(self, alerts: list[Alert]) -> list[Alert]:
         """Persist and dispatch arbitrary alerts through the shared pipeline."""
-        filtered: list[Alert] = []
-        for alert in alerts:
-            if await self._filter_alert(alert):
-                filtered.append(alert)
+        filtered = await self._filter_alerts(alerts)
 
         if not filtered:
             return []
@@ -282,10 +315,6 @@ class AlertService:
         if self._redis is not None and persisted:
             from src.alerts.broadcaster import AlertBroadcaster
 
-            for alert in persisted:
-                try:
-                    await AlertBroadcaster.publish(self._redis, alert)
-                except Exception as e:
-                    logger.warning("WS broadcast failed for %s: %s", alert.alert_id, e)
+            await AlertBroadcaster.publish_batch(self._redis, persisted)
 
         return persisted

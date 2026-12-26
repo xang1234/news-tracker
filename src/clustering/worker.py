@@ -4,7 +4,7 @@ Clustering worker - assigns documents to themes via pgvector similarity.
 Runs as a standalone service that:
 1. Consumes document IDs from the clustering queue (Redis Stream)
 2. Fetches document embeddings from PostgreSQL
-3. Finds similar theme centroids via pgvector HNSW search
+3. Finds the most similar theme centroid (pgvector HNSW candidates, cosine re-rank)
 4. Assigns documents to matching themes
 5. Updates theme centroids via EMA (exponential moving average)
 6. Increments theme document_count atomically
@@ -14,6 +14,7 @@ per-document assignment using pre-computed centroids in the themes table.
 """
 
 import asyncio
+import contextlib
 import time
 from typing import Any
 
@@ -36,6 +37,17 @@ logger = structlog.get_logger(__name__)
 # Idempotency key prefix and TTL (7 days)
 _IDEMPOTENCY_PREFIX = "idempotent:cluster"
 _IDEMPOTENCY_TTL = 7 * 24 * 3600
+# ponytail: fixed top-k per doc. A theme outside a doc's pre-batch top 8 can't be
+# picked even if earlier EMA steps in the same batch made it the best match (each
+# step moves a centroid by learning_rate); raise k if that ever shows up.
+_CANDIDATES_PER_DOC = 8
+
+
+def _unit_rows(vectors: np.ndarray) -> np.ndarray:
+    """Rows scaled to unit L2 norm (float64); zero rows stay zero, so score 0."""
+    rows = np.atleast_2d(vectors).astype(np.float64)
+    norms = np.linalg.norm(rows, axis=1, keepdims=True)
+    return np.divide(rows, norms, out=np.zeros_like(rows), where=norms > 0)
 
 
 class ClusteringWorker:
@@ -176,81 +188,95 @@ class ClusteringWorker:
         logger.info("Clustering worker cleaned up")
 
     async def _process_loop(self) -> None:
-        """Main processing loop — accumulate batches, then process."""
-        batch: list[ClusteringJob] = []
-        batch_start = time.monotonic()
-        batch_timeout = self._config.worker_batch_timeout
+        """Main processing loop — full batches, or partial ones after the timeout."""
         metrics = get_metrics()
 
-        async for job in self._queue.consume(
-            count=self._batch_size,
+        async for batch in self._queue.consume_batches(
+            batch_size=self._batch_size,
+            batch_timeout=self._config.worker_batch_timeout,
             block_ms=5000,
         ):
+            await self._process_batch(batch)
+
+            # Update queue depth metric
+            try:
+                pending = await self._queue.get_pending_count()
+                metrics.set_clustering_queue_depth(pending)
+            except Exception:
+                pass  # Don't fail on metrics
+
             if not self._running:
                 break
-
-            batch.append(job)
-
-            # Process when batch is full or timeout exceeded
-            if len(batch) >= self._batch_size or (time.monotonic() - batch_start) > batch_timeout:
-                await self._process_batch(batch)
-                batch = []
-                batch_start = time.monotonic()
-
-                # Update queue depth metric
-                try:
-                    pending = await self._queue.get_pending_count()
-                    metrics.set_clustering_queue_depth(pending)
-                except Exception:
-                    pass  # Don't fail on metrics
-
-        # Drain remaining
-        if batch:
-            await self._process_batch(batch)
 
     async def _process_batch(self, batch: list[ClusteringJob]) -> None:
         """
         Process a batch of clustering jobs.
 
         For each job: check idempotency → fetch doc → get embedding →
-        find_similar themes → update document theme_ids → EMA centroid →
-        atomic document_count increment → ack.
+        find the most similar theme → assign → EMA centroid update →
+        document_count increment → narrative job → ack.
+
+        Each step runs once per batch (one Redis pipeline, one query, one
+        statement), not once per job. Matching uses the live themes' centroids
+        loaded at the start of the batch, and every assignment updates its
+        theme's centroid in memory before the next job is matched, so the
+        outcome is the one-job-at-a-time outcome.
         """
         if not batch:
             return
 
         start_time = time.monotonic()
-        processed = 0
         skipped = 0
-        errors = 0
         metrics = get_metrics()
+        lr = self._config.centroid_learning_rate
+        threshold = self._config.similarity_threshold_assign
 
-        for job in batch:
-            try:
-                # --- Idempotency check ---
-                idem_key = f"{_IDEMPOTENCY_PREFIX}:{job.document_id}:{job.embedding_model}"
-                was_set = await self._redis.set(idem_key, "1", nx=True, ex=_IDEMPOTENCY_TTL)
-                if not was_set:
+        handled: list[str] = []  # message ids to ack
+        assigned: list[tuple[ClusteringJob, str, float]] = []
+        jobs: list[tuple[ClusteringJob, str]] = []  # (job, idempotency key we set)
+        retry_singly: list[ClusteringJob] = []
+        try:
+            # --- Idempotency check ---
+            idem_keys = [
+                f"{_IDEMPOTENCY_PREFIX}:{job.document_id}:{job.embedding_model}" for job in batch
+            ]
+            pipe = self._redis.pipeline(transaction=False)
+            for key in idem_keys:
+                pipe.set(key, "1", nx=True, ex=_IDEMPOTENCY_TTL)
+            claimed = await pipe.execute()
+
+            for job, key, was_set in zip(batch, idem_keys, claimed, strict=True):
+                if was_set:
+                    jobs.append((job, key))
+                else:
                     logger.debug(
                         "Clustering job already processed",
                         document_id=job.document_id,
                     )
                     skipped += 1
-                    await self._queue.ack(job.message_id)
-                    continue
+                    handled.append(job.message_id)
 
-                # --- Fetch document ---
-                doc = await self._doc_repo.get_by_id(job.document_id)
+            # --- Fetch documents ---
+            docs = {
+                doc.id: doc
+                for doc in await self._doc_repo.get_by_ids(
+                    list(dict.fromkeys(job.document_id for job, _ in jobs))
+                )
+            }
+
+            to_match: list[tuple[ClusteringJob, Any, np.ndarray]] = []
+            retry_keys: list[str] = []
+            for job, key in jobs:
+                doc = docs.get(job.document_id)
                 if doc is None:
                     logger.warning(
                         "Document not found for clustering",
                         document_id=job.document_id,
                     )
                     skipped += 1
-                    await self._queue.ack(job.message_id)
+                    handled.append(job.message_id)
                     continue
 
-                # --- Get FinBERT embedding ---
                 embedding = self._get_embedding(doc, job.embedding_model)
                 if embedding is None:
                     logger.warning(
@@ -260,9 +286,9 @@ class ClusteringWorker:
                     )
                     # Clear idempotency key so it can be retried when
                     # the embedding becomes available
-                    await self._redis.delete(idem_key)
+                    retry_keys.append(key)
                     skipped += 1
-                    await self._queue.ack(job.message_id)
+                    handled.append(job.message_id)
                     continue
 
                 # --- Skip MiniLM-only docs (centroids are 768-dim) ---
@@ -272,91 +298,130 @@ class ClusteringWorker:
                         document_id=job.document_id,
                     )
                     skipped += 1
-                    await self._queue.ack(job.message_id)
+                    handled.append(job.message_id)
                     continue
 
-                # --- Find similar themes via pgvector HNSW ---
-                embedding_array = np.array(embedding, dtype=np.float32)
-                similar = await self._theme_repo.find_similar(
-                    centroid=embedding_array,
-                    limit=1,
-                    threshold=self._config.similarity_threshold_assign,
-                )
+                to_match.append((job, doc, np.array(embedding, dtype=np.float32)))
 
-                if not similar:
+            if retry_keys:
+                await self._redis.delete(*retry_keys)
+
+            # --- Match against candidate centroids (cosine, like pgvector <=>) ---
+            # Candidates: each doc's nearest themes via the HNSW index, so the
+            # work per batch is bounded by its size, not by the theme count.
+            theme_ids, centroids = (
+                await self._theme_repo.nearest_centroids(
+                    [embedding for _, _, embedding in to_match], _CANDIDATES_PER_DOC
+                )
+                if to_match
+                else ([], None)
+            )
+            if theme_ids:
+                unit = _unit_rows(centroids)
+            # Per touched theme: [documents, decay, delta] with this batch's EMA
+            # steps equal to decay * centroid + delta (see apply_assignments).
+            touched: dict[int, list[Any]] = {}
+            for job, _, embedding in to_match:
+                similarity = -np.inf
+                if theme_ids:
+                    similarities = unit @ _unit_rows(embedding)[0]
+                    best = int(np.argmax(similarities))
+                    similarity = float(similarities[best])
+                if similarity < threshold:
                     logger.debug(
                         "No matching theme for document",
                         document_id=job.document_id,
                     )
-                    # Record the best similarity even for non-matches
                     skipped += 1
-                    await self._queue.ack(job.message_id)
+                    handled.append(job.message_id)
                     continue
 
-                theme, similarity = similar[0]
+                # --- EMA centroid update, visible to the next job ---
+                centroids[best] = self._ema_centroid_update(centroids[best], embedding, lr)
+                unit[best] = _unit_rows(centroids[best])[0]
+                step = touched.setdefault(best, [0, 1.0, np.zeros(len(embedding))])
+                step[0] += 1
+                step[1] *= 1.0 - lr
+                step[2] = (1.0 - lr) * step[2] + lr * embedding.astype(np.float64)
 
-                # Record similarity distribution
-                metrics.clustering_similarity.observe(similarity)
-
-                # --- Assign document to theme ---
-                await self._doc_repo.update_themes(job.document_id, [theme.theme_id])
-
-                # --- EMA centroid update ---
-                new_centroid = self._ema_centroid_update(
-                    theme.centroid,
-                    embedding_array,
-                    self._config.centroid_learning_rate,
-                )
-                await self._theme_repo.update_centroid(theme.theme_id, new_centroid)
-
-                # --- Atomic document_count increment ---
-                await self._database.execute(
-                    "UPDATE themes SET document_count = document_count + 1 WHERE theme_id = $1",
-                    theme.theme_id,
-                )
-
-                processed += 1
-                metrics.record_clustering_assigned(
-                    platform=doc.platform,
-                )
-
+                assigned.append((job, theme_ids[best], similarity))
                 logger.debug(
                     "Document assigned to theme",
                     document_id=job.document_id,
-                    theme_id=theme.theme_id,
+                    theme_id=theme_ids[best],
                     similarity=round(similarity, 4),
                 )
 
-                if self._narrative_queue is not None:
-                    try:
-                        await self._narrative_queue.publish(
-                            document_id=job.document_id,
-                            theme_id=theme.theme_id,
-                            theme_similarity=similarity,
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Failed to enqueue narrative job",
-                            document_id=job.document_id,
-                            theme_id=theme.theme_id,
-                        )
+            # --- Persist in one transaction: theme_ids per doc, then centroid +
+            # document_count per theme, so a failed batch leaves nothing behind ---
+            if assigned:
+                async with self._database.transaction() as conn:
+                    await self._doc_repo.add_theme_batch(
+                        [(job.document_id, theme_id) for job, theme_id, _ in assigned],
+                        conn=conn,
+                    )
+                    await self._theme_repo.apply_assignments(
+                        [
+                            (theme_ids[i], decay, delta, count)
+                            for i, (count, decay, delta) in touched.items()
+                        ],
+                        conn=conn,
+                    )
+            handled.extend(job.message_id for job, _, _ in assigned)
 
-                await self._queue.ack(job.message_id)
-
-            except Exception as e:
-                logger.error(
-                    "Error processing clustering job",
-                    document_id=job.document_id,
+        except Exception as e:
+            done = set(handled)
+            failed = [job for job in batch if job.message_id not in done]
+            assigned = []
+            errors = 0
+            # Free the failed jobs' idempotency keys: a retry (below, or a DLQ
+            # replay) must not be skipped as "already processed" for 7 days.
+            keys = [key for job, key in jobs if job.message_id not in done]
+            if keys:
+                with contextlib.suppress(Exception):
+                    await self._redis.delete(*keys)
+            if len(batch) > 1:
+                # One bad job must not fail, and dead-letter, the whole batch:
+                # retry its jobs one at a time, as before batching.
+                logger.warning(
+                    "Clustering batch failed, retrying its jobs one at a time",
+                    jobs=len(failed),
                     error=str(e),
                 )
-                errors += 1
-                metrics.record_clustering_error(type(e).__name__)
-                await self._queue.nack(job.message_id, str(e))
+                retry_singly = failed
+            else:
+                logger.error(
+                    "Error processing clustering batch",
+                    document_ids=[job.document_id for job in failed],
+                    error=str(e),
+                )
+                for job in failed:
+                    metrics.record_clustering_error(type(e).__name__)
+                    await self._queue.nack(job.message_id, str(e))
+                errors = len(failed)
+        else:
+            errors = 0
+            # Only committed assignments count (a rolled-back batch is retried per job).
+            for job, _, similarity in assigned:
+                metrics.clustering_similarity.observe(similarity)
+                metrics.record_clustering_assigned(platform=docs[job.document_id].platform)
+            if self._narrative_queue is not None and assigned:
+                try:
+                    await self._narrative_queue.publish_batch(
+                        [(job.document_id, theme_id, sim) for job, theme_id, sim in assigned]
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to enqueue narrative jobs",
+                        document_ids=[job.document_id for job, _, _ in assigned],
+                    )
+
+        await self._queue.ack_batch(handled)
 
         # Batch metrics
         elapsed = time.monotonic() - start_time
         metrics.record_clustering_batch(
-            processed=processed,
+            processed=len(assigned),
             skipped=skipped,
             errors=errors,
             latency=elapsed,
@@ -365,11 +430,13 @@ class ClusteringWorker:
         logger.info(
             "Clustering batch processed",
             total=len(batch),
-            processed=processed,
+            processed=len(assigned),
             skipped=skipped,
             errors=errors,
             elapsed_seconds=round(elapsed, 2),
         )
+        for job in retry_singly:
+            await self._process_batch([job])
 
     @staticmethod
     def _get_embedding(doc: Any, embedding_model: str) -> list[float] | None:

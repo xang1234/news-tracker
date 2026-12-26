@@ -96,8 +96,25 @@ def compute_bundle_checksum(lines: list[str]) -> str:
     Returns:
         Checksum string in format 'sha256:<hex>'.
     """
-    content = "\n".join(lines).encode("utf-8")
-    return f"sha256:{hashlib.sha256(content).hexdigest()}"
+    return _checksum_and_size(lines)[0]
+
+
+def _checksum_and_size(lines: list[str], chunk_lines: int = 1024) -> tuple[str, int]:
+    """SHA-256 and byte length of ``"\n".join(lines).encode("utf-8")``.
+
+    Hashes ``chunk_lines`` lines at a time, so the joined string and its bytes
+    (two more copies of the whole bundle) are never built, while the hashing
+    still runs in a few large C calls rather than one per line.
+    """
+    digest = hashlib.sha256()
+    size = 0
+    for start in range(0, len(lines), chunk_lines):
+        data = "\n".join(lines[start : start + chunk_lines]).encode("utf-8")
+        if start:
+            data = b"\n" + data
+        digest.update(data)
+        size += len(data)
+    return f"sha256:{digest.hexdigest()}", size
 
 
 def parse_bundle_lines(
@@ -191,8 +208,7 @@ class BundleExporter:
         objects = await self._repo.list_objects_by_manifest(manifest_id)
 
         lines = build_bundle_lines(manifest, objects)
-        checksum = compute_bundle_checksum(lines)
-        content_bytes = "\n".join(lines).encode("utf-8")
+        checksum, size_bytes = _checksum_and_size(lines)
 
         # Record the export
         bundle = ExportBundle(
@@ -202,7 +218,7 @@ class BundleExporter:
             contract_version=manifest.contract_version,
             format="jsonl",
             object_count=len(objects),
-            size_bytes=len(content_bytes),
+            size_bytes=size_bytes,
             checksum=checksum,
             exported_by=exported_by,
             metadata=metadata or {},
@@ -214,6 +230,6 @@ class BundleExporter:
             saved.bundle_id,
             manifest_id,
             len(objects),
-            len(content_bytes),
+            size_bytes,
         )
         return saved, lines
