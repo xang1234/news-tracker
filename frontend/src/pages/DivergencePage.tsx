@@ -1,8 +1,11 @@
-import { useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, ChevronLeft, ChevronRight, Info, ShieldAlert, Split } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
 import { MetricCard, MetricCardSkeleton } from '@/components/domain/MetricCard';
+import { OffscreenList } from '@/components/ui/OffscreenList';
+import { useDebouncedValue } from '@/hooks/useDebouncedValue';
+import { useFilterOffset } from '@/hooks/useFilterOffset';
 import { cn } from '@/lib/utils';
 import { timeAgo, latency } from '@/lib/formatters';
 import { SEVERITY_COLORS, DIVERGENCE_REASON_COLORS } from '@/lib/constants';
@@ -10,27 +13,37 @@ import { useDivergences, type DivergenceFilters, type DivergenceItem } from '@/a
 
 const PAGE_SIZE = 20;
 
+function getDivergenceKey(d: DivergenceItem) {
+  return d.id;
+}
+
+function renderDivergenceCard(d: DivergenceItem) {
+  return <DivergenceCard divergence={d} />;
+}
+
 export default function DivergencePage() {
   const [severity, setSeverity] = useState('');
   const [reasonCode, setReasonCode] = useState('');
   const [issuer, setIssuer] = useState('');
   const [theme, setTheme] = useState('');
-  const [offset, setOffset] = useState(0);
 
-  const filters: DivergenceFilters = {
-    severity: severity || undefined,
-    reason_code: reasonCode || undefined,
-    issuer: issuer || undefined,
-    theme: theme || undefined,
-    limit: PAGE_SIZE,
-    offset,
-  };
+  const debouncedIssuer = useDebouncedValue(issuer, 250);
+  const debouncedTheme = useDebouncedValue(theme, 250);
+
+  const queryFilters = useMemo<DivergenceFilters>(
+    () => ({
+      severity: severity || undefined,
+      reason_code: reasonCode || undefined,
+      issuer: debouncedIssuer || undefined,
+      theme: debouncedTheme || undefined,
+      limit: PAGE_SIZE,
+    }),
+    [severity, reasonCode, debouncedIssuer, debouncedTheme],
+  );
+  const [offset, setOffset] = useFilterOffset(queryFilters);
+  const filters = useMemo(() => ({ ...queryFilters, offset }), [queryFilters, offset]);
 
   const { data, isLoading, isError, error } = useDivergences(filters);
-
-  function handleFilterChange() {
-    setOffset(0);
-  }
 
   // Pagination
   const total = data?.total ?? 0;
@@ -89,10 +102,7 @@ export default function DivergencePage() {
             <label className="text-xs text-muted-foreground">Severity</label>
             <select
               value={severity}
-              onChange={(e) => {
-                setSeverity(e.target.value);
-                handleFilterChange();
-              }}
+              onChange={(e) => setSeverity(e.target.value)}
               className="h-8 w-32 rounded border border-border bg-card px-2 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
             >
               <option value="">All</option>
@@ -105,10 +115,7 @@ export default function DivergencePage() {
             <label className="text-xs text-muted-foreground">Reason Code</label>
             <select
               value={reasonCode}
-              onChange={(e) => {
-                setReasonCode(e.target.value);
-                handleFilterChange();
-              }}
+              onChange={(e) => setReasonCode(e.target.value)}
               className="h-8 w-52 rounded border border-border bg-card px-2 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
             >
               <option value="">All</option>
@@ -125,10 +132,7 @@ export default function DivergencePage() {
               type="text"
               placeholder="e.g. TSMC"
               value={issuer}
-              onChange={(e) => {
-                setIssuer(e.target.value);
-                handleFilterChange();
-              }}
+              onChange={(e) => setIssuer(e.target.value)}
               className="h-8 w-36 rounded border border-border bg-card px-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
             />
           </div>
@@ -138,10 +142,7 @@ export default function DivergencePage() {
               type="text"
               placeholder="e.g. AI chips"
               value={theme}
-              onChange={(e) => {
-                setTheme(e.target.value);
-                handleFilterChange();
-              }}
+              onChange={(e) => setTheme(e.target.value)}
               className="h-8 w-36 rounded border border-border bg-card px-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
             />
           </div>
@@ -198,11 +199,13 @@ export default function DivergencePage() {
           )}
 
           {data && data.divergences.length > 0 && (
-            <div className="space-y-3">
-              {data.divergences.map((d) => (
-                <DivergenceCard key={d.id} divergence={d} />
-              ))}
-            </div>
+            <OffscreenList
+              items={data.divergences}
+              estimateSize={180}
+              gap={12}
+              getItemKey={getDivergenceKey}
+              renderItem={renderDivergenceCard}
+            />
           )}
         </div>
 
@@ -241,7 +244,11 @@ export default function DivergencePage() {
 
 // ── Divergence Card ──
 
-function DivergenceCard({ divergence }: { divergence: DivergenceItem }) {
+const DivergenceCard = memo(function DivergenceCard({
+  divergence,
+}: {
+  divergence: DivergenceItem;
+}) {
   const d = divergence;
   const reasonClass = DIVERGENCE_REASON_COLORS[d.reason] ?? 'bg-slate-500/20 text-slate-400';
   const severityClass = SEVERITY_COLORS[d.severity] ?? 'bg-slate-500/20 text-slate-400';
@@ -322,4 +329,4 @@ function DivergenceCard({ divergence }: { divergence: DivergenceItem }) {
       )}
     </div>
   );
-}
+});

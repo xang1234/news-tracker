@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Link } from 'react-router-dom';
 import { Bell, CheckCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -11,14 +12,20 @@ interface AlertCardProps {
   isAcknowledging?: boolean;
 }
 
-export function AlertCard({ alert, onAcknowledge, isAcknowledging }: AlertCardProps) {
+const SUBJECT_LABELS: Record<string, string> = {
+  theme: 'Theme',
+  narrative_run: 'Narrative Run',
+  graph_node: 'Graph Node',
+};
+
+export const AlertCard = memo(function AlertCard({
+  alert,
+  onAcknowledge,
+  isAcknowledging,
+}: AlertCardProps) {
   const severityColor = SEVERITY_COLORS[alert.severity] ?? 'bg-slate-500/20 text-slate-400';
   const triggerLabel = TRIGGER_TYPE_LABELS[alert.trigger_type] ?? alert.trigger_type;
-  const subjectLabel = {
-    theme: 'Theme',
-    narrative_run: 'Narrative Run',
-    graph_node: 'Graph Node',
-  }[alert.subject_type] ?? alert.subject_type;
+  const subjectLabel = SUBJECT_LABELS[alert.subject_type] ?? alert.subject_type;
   const isDivergence = alert.trigger_type === 'divergence';
   const destination = isDivergence
     ? '/divergence'
@@ -132,7 +139,7 @@ export function AlertCard({ alert, onAcknowledge, isAcknowledging }: AlertCardPr
       </div>
     </div>
   );
-}
+});
 
 export function AlertCardSkeleton() {
   return (

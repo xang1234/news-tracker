@@ -100,7 +100,7 @@ export function useAssertions(filters?: AssertionFilters) {
   return useQuery({
     queryKey: queryKeys.assertions(filters as Record<string, unknown>),
     enabled: !!filters,
-    queryFn: async (): Promise<AssertionListResponse> => {
+    queryFn: async ({ signal }): Promise<AssertionListResponse> => {
       const params: Record<string, unknown> = {};
       if (filters) {
         if (filters.concept_id) params.concept_id = filters.concept_id;
@@ -110,7 +110,7 @@ export function useAssertions(filters?: AssertionFilters) {
         if (filters.limit != null) params.limit = filters.limit;
         if (filters.offset != null) params.offset = filters.offset;
       }
-      const { data } = await api.get<AssertionListResponse>('/intel/assertions', { params });
+      const { data } = await api.get<AssertionListResponse>('/intel/assertions', { params, signal });
       return data;
     },
     staleTime: 30_000,
@@ -132,13 +132,13 @@ export function useReconciledAssertions(filters?: ReconciledFilters, enabled = t
   return useQuery({
     queryKey: queryKeys.reconciledAssertions(filters as Record<string, unknown>),
     enabled,
-    queryFn: async (): Promise<AssertionListResponse> => {
+    queryFn: async ({ signal }): Promise<AssertionListResponse> => {
       const params: Record<string, unknown> = {};
       if (filters?.status) params.status = filters.status;
       if (filters?.limit != null) params.limit = filters.limit;
       const { data } = await api.get<AssertionListResponse>(
         '/intel/assertions/reconciled',
-        { params },
+        { params, signal },
       );
       return data;
     },
@@ -150,8 +150,8 @@ export function useReconciledAssertions(filters?: ReconciledFilters, enabled = t
 export function useAssertionDetail(id?: string) {
   return useQuery({
     queryKey: queryKeys.assertionDetail(id ?? ''),
-    queryFn: async (): Promise<AssertionDetailResponse> => {
-      const { data } = await api.get<AssertionDetailResponse>(`/intel/assertions/${id}`);
+    queryFn: async ({ signal }): Promise<AssertionDetailResponse> => {
+      const { data } = await api.get<AssertionDetailResponse>(`/intel/assertions/${id}`, { signal });
       return data;
     },
     enabled: !!id,
@@ -164,7 +164,7 @@ export function useClaims(filters?: ClaimFilters) {
   return useQuery({
     queryKey: queryKeys.claims(filters as Record<string, unknown>),
     enabled: !!filters,
-    queryFn: async (): Promise<ClaimListResponse> => {
+    queryFn: async ({ signal }): Promise<ClaimListResponse> => {
       const params: Record<string, unknown> = {};
       if (filters) {
         if (filters.assertion_id) params.assertion_id = filters.assertion_id;
@@ -174,7 +174,7 @@ export function useClaims(filters?: ClaimFilters) {
         if (filters.limit != null) params.limit = filters.limit;
         if (filters.offset != null) params.offset = filters.offset;
       }
-      const { data } = await api.get<ClaimListResponse>('/intel/claims', { params });
+      const { data } = await api.get<ClaimListResponse>('/intel/claims', { params, signal });
       return data;
     },
     staleTime: 30_000,
