@@ -1,4 +1,13 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useState } from 'react';
+import {
+  Component,
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useState,
+  type ComponentProps,
+} from 'react';
 import { useParams, Link, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, FileText, Tag, Activity, Radar, Building2, GitBranch } from 'lucide-react';
 import { Header } from '@/components/layout/Header';
@@ -27,7 +36,46 @@ import { useThemeBasket, useBasketPaths } from '@/api/hooks/useThemeIntelligence
 // recharts lives in its own chunk so other tabs never download it. The Metrics
 // tab starts the download on mount, in parallel with its query, not after it.
 const loadThemeMetricsChart = () => import('@/components/domain/ThemeMetricsChart');
-const ThemeMetricsChart = lazy(loadThemeMetricsChart);
+let ThemeMetricsChart = lazy(loadThemeMetricsChart);
+
+const chartPlaceholder = <div className="h-[350px] animate-pulse rounded bg-secondary" />;
+
+/** The lazy chart, with a retry in its place if its chunk fails to load, instead of losing the page. */
+class MetricsChart extends Component<ComponentProps<typeof ThemeMetricsChart>, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  retry = () => {
+    // React.lazy keeps a failed import for good, so the next render needs a fresh one.
+    ThemeMetricsChart = lazy(loadThemeMetricsChart);
+    this.setState({ failed: false });
+  };
+
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="flex h-[350px] flex-col items-center justify-center gap-3 rounded border border-destructive/30 bg-destructive/10 text-sm text-destructive">
+          Failed to load chart
+          <button
+            type="button"
+            onClick={this.retry}
+            className="rounded border border-border px-3 py-1.5 text-foreground hover:bg-secondary/50"
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
+    return (
+      <Suspense fallback={chartPlaceholder}>
+        <ThemeMetricsChart {...this.props} />
+      </Suspense>
+    );
+  }
+}
 
 function getThemeEventKey(evt: ThemeEventItem) {
   return evt.event_id;
@@ -126,7 +174,8 @@ export default function ThemeDetail() {
   }, []);
 
   useEffect(() => {
-    if (activeTab === 'metrics') void loadThemeMetricsChart();
+    // A failed prefetch shows up as MetricsChart's retry.
+    if (activeTab === 'metrics') loadThemeMetricsChart().catch(() => {});
   }, [activeTab]);
 
   const theme = detail?.theme;
@@ -306,19 +355,13 @@ export default function ThemeDetail() {
               {/* Metrics tab */}
               {activeTab === 'metrics' && (
                 <>
-                  {metrics.isLoading && (
-                    <div className="h-[350px] animate-pulse rounded bg-secondary" />
-                  )}
+                  {metrics.isLoading && chartPlaceholder}
                   {metrics.isError && (
                     <div className="rounded border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
                       Failed to load metrics
                     </div>
                   )}
-                  {metrics.data && (
-                    <Suspense fallback={<div className="h-[350px] animate-pulse rounded bg-secondary" />}>
-                      <ThemeMetricsChart metrics={metrics.data.metrics} />
-                    </Suspense>
-                  )}
+                  {metrics.data && <MetricsChart metrics={metrics.data.metrics} />}
                 </>
               )}
 
