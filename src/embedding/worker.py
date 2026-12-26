@@ -23,6 +23,7 @@ from src.embedding.service import EmbeddingService, ModelType
 from src.ingestion.schemas import Platform
 from src.observability.metrics import get_metrics
 from src.queues.backoff import ExponentialBackoff
+from src.queues.batch_ack import ack_all
 from src.storage.database import Database
 from src.storage.repository import DocumentRepository
 
@@ -335,63 +336,11 @@ class EmbeddingWorker:
         if not jobs:
             return 0
 
-        processed = 0
-
         try:
             texts = [text for _, text in jobs]
             embeddings = await self._embedding_service.embed_batch(
                 texts, model_type=model_type, show_progress=True
             )
-
-            # Update documents with embeddings
-            for (job, _), embedding in zip(jobs, embeddings, strict=True):
-                try:
-                    if model_type == ModelType.MINILM:
-                        success = await self._repository.update_embedding_minilm(
-                            job.document_id, embedding
-                        )
-                    else:
-                        success = await self._repository.update_embedding(
-                            job.document_id, embedding
-                        )
-
-                    if success:
-                        processed += 1
-                        self._metrics.record_embedding_generated(
-                            doc_map[job.document_id].platform,
-                            model=model_type.value,
-                        )
-
-                        # Enqueue for clustering if enabled
-                        if self._clustering_enabled and self._clustering_queue:
-                            try:
-                                await self._clustering_queue.publish(
-                                    job.document_id, model_type.value
-                                )
-                            except Exception as enqueue_err:
-                                logger.warning(
-                                    "Failed to enqueue for clustering",
-                                    document_id=job.document_id,
-                                    error=str(enqueue_err),
-                                )
-                    else:
-                        logger.error(
-                            "Failed to update embedding",
-                            document_id=job.document_id,
-                            model=model_type.value,
-                        )
-
-                    await self._queue.ack(job.message_id)
-
-                except Exception as e:
-                    logger.error(
-                        "Error updating embedding",
-                        document_id=job.document_id,
-                        model=model_type.value,
-                        error=str(e),
-                    )
-                    await self._queue.nack(job.message_id, str(e))
-
         except Exception as e:
             # Batch embedding failed - nack all jobs
             logger.error(
@@ -401,8 +350,74 @@ class EmbeddingWorker:
             )
             for job, _ in jobs:
                 await self._queue.nack(job.message_id, str(e))
+            return 0
 
-        return processed
+        pairs = [
+            (job.document_id, embedding)
+            for (job, _), embedding in zip(jobs, embeddings, strict=True)
+        ]
+        try:
+            updated_ids = await self._repository.update_embedding_batch(
+                pairs, minilm=model_type == ModelType.MINILM
+            )
+        except Exception as e:
+            # nack dead-letters, so one bad row must not take the whole batch with it:
+            # write one by one and nack only the documents that fail, as before batching.
+            logger.warning(
+                "Batch embedding write failed; retrying per document",
+                model=model_type.value,
+                error=str(e),
+            )
+            update_one = (
+                self._repository.update_embedding_minilm
+                if model_type == ModelType.MINILM
+                else self._repository.update_embedding
+            )
+            updated_ids = set()
+            kept: list[tuple[EmbeddingJob, str]] = []
+            for (job, text), (doc_id, embedding) in zip(jobs, pairs, strict=True):
+                try:
+                    if await update_one(doc_id, embedding):
+                        updated_ids.add(doc_id)
+                except Exception as doc_err:
+                    logger.error(
+                        "Error updating embedding",
+                        document_id=doc_id,
+                        model=model_type.value,
+                        error=str(doc_err),
+                    )
+                    await self._queue.nack(job.message_id, str(doc_err))
+                else:
+                    kept.append((job, text))
+            jobs = kept
+
+        updated_doc_ids: list[str] = []
+        for job, _ in jobs:
+            if job.document_id in updated_ids:
+                updated_doc_ids.append(job.document_id)
+                self._metrics.record_embedding_generated(
+                    doc_map[job.document_id].platform,
+                    model=model_type.value,
+                )
+            else:
+                logger.error(
+                    "Failed to update embedding",
+                    document_id=job.document_id,
+                    model=model_type.value,
+                )
+
+        if updated_doc_ids and self._clustering_enabled and self._clustering_queue:
+            try:
+                await self._clustering_queue.publish_batch(updated_doc_ids, model_type.value)
+            except Exception as enqueue_err:
+                logger.warning(
+                    "Failed to enqueue for clustering",
+                    document_ids=updated_doc_ids,
+                    error=str(enqueue_err),
+                )
+
+        await ack_all(self._queue, [job.message_id for job, _ in jobs])
+        return len(updated_doc_ids)
 
     async def _fetch_documents(self, doc_ids: list[str]) -> list[Any]:
         """Fetch documents from database by IDs."""

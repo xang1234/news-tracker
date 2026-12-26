@@ -78,6 +78,31 @@ class TestStoreEmbedding:
         assert await repo.store_embedding("nope", [0.1]) is False
 
 
+class TestStoreEmbeddingsBatch:
+    async def test_bulk_unnest_updates_and_returns_count(self) -> None:
+        db = AsyncMock()
+        db.fetch = AsyncMock(return_value=[{"claim_id": "c1"}, {"claim_id": "c2"}])
+        repo = ClaimRetrievalRepository(db)
+
+        count = await repo.store_embeddings_batch([("c1", [0.1, 0.2]), ("c2", [0.3, 0.4])])
+
+        assert count == 2
+        db.fetch.assert_awaited_once()
+        sql, claim_ids, vecs = db.fetch.await_args.args
+        assert "FROM unnest($1::text[], $2::text[])" in sql
+        assert "vector(384)" in sql
+        assert claim_ids == ["c1", "c2"]
+        assert vecs == ["[0.1,0.2]", "[0.3,0.4]"]
+
+    async def test_empty_batch_skips_db_query(self) -> None:
+        db = AsyncMock()
+        db.fetch = AsyncMock()
+        repo = ClaimRetrievalRepository(db)
+
+        assert await repo.store_embeddings_batch([]) == 0
+        db.fetch.assert_not_awaited()
+
+
 class TestListUnembedded:
     async def test_filters_null_embedding_active_and_maps(self) -> None:
         db = AsyncMock()

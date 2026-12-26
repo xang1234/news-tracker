@@ -80,10 +80,14 @@ class PgVectorStore(VectorStore):
                 f"ids and embeddings must have same length: {len(ids)} != {len(embeddings)}"
             )
 
-        updated = 0
-        for doc_id, embedding in zip(ids, embeddings, strict=True):
-            if await self._repo.update_embedding(doc_id, embedding):
-                updated += 1
+        if not ids:
+            return 0
+
+        updated_ids = await self._repo.update_embedding_batch(
+            list(zip(ids, embeddings, strict=True)),
+            minilm=False,
+        )
+        updated = sum(doc_id in updated_ids for doc_id in ids)  # per input id, as before
 
         logger.info(f"Upserted {updated}/{len(ids)} embeddings")
         return updated

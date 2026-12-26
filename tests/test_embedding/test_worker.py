@@ -59,6 +59,9 @@ def mock_repository(sample_documents):
     repo.get_by_ids = AsyncMock(side_effect=get_by_ids)
     repo.get_by_id = AsyncMock()
     repo.update_embedding = AsyncMock(return_value=True)
+    repo.update_embedding_batch = AsyncMock(
+        side_effect=lambda updates, minilm=False: {doc_id for doc_id, _ in updates}
+    )
     return repo
 
 
@@ -70,6 +73,7 @@ def mock_queue():
     queue.close = AsyncMock()
     queue.ack = AsyncMock()
     queue.nack = AsyncMock()
+    queue.redis = MagicMock(xack=AsyncMock())
     queue.health_check = AsyncMock(return_value=True)
     return queue
 
@@ -162,14 +166,16 @@ class TestEmbeddingWorkerProcessing:
 
         await worker._process_batch(jobs)
 
-        # All jobs should be acknowledged
-        assert mock_queue.ack.call_count == 3
+        # All jobs should be acknowledged in one XACK
+        assert mock_queue.redis.xack.await_args.args[2:] == ("msg_0", "msg_1", "msg_2")
 
         # Embeddings should be generated
         mock_embedding_service_for_worker.embed_batch.assert_called_once()
 
-        # Documents should be updated
-        assert mock_repository.update_embedding.call_count == 3
+        # Documents should be updated in one bulk write
+        mock_repository.update_embedding_batch.assert_awaited_once()
+        updates = mock_repository.update_embedding_batch.await_args.args[0]
+        assert [doc_id for doc_id, _ in updates] == ["doc_0", "doc_1", "doc_2"]
 
     @pytest.mark.asyncio
     async def test_process_batch_document_not_found(
@@ -380,7 +386,7 @@ class TestEmbeddingWorkerClusteringIntegration:
     ):
         """Should enqueue to clustering queue after successful embedding."""
         mock_clustering_queue = AsyncMock(spec=ClusteringQueue)
-        mock_clustering_queue.publish = AsyncMock(return_value="clust_msg_1")
+        mock_clustering_queue.publish_batch = AsyncMock(return_value=["c0", "c1", "c2"])
 
         config = EmbeddingConfig(batch_size=4)
 
@@ -403,14 +409,10 @@ class TestEmbeddingWorkerClusteringIntegration:
 
             await worker._process_batch(jobs)
 
-            # All 3 documents should be enqueued for clustering
-            assert mock_clustering_queue.publish.call_count == 3
-
-            # Verify the publish calls include doc_id and model type
-            for call in mock_clustering_queue.publish.call_args_list:
-                args = call[0]
-                assert args[0].startswith("doc_")
-                assert args[1] == "finbert"
+            # All 3 documents should be enqueued for clustering in one pipelined call
+            mock_clustering_queue.publish_batch.assert_awaited_once_with(
+                ["doc_0", "doc_1", "doc_2"], "finbert"
+            )
 
     @pytest.mark.asyncio
     async def test_no_enqueue_when_clustering_disabled(
@@ -446,6 +448,7 @@ class TestEmbeddingWorkerClusteringIntegration:
 
             # Should NOT enqueue since clustering is disabled
             mock_clustering_queue.publish.assert_not_called()
+            mock_clustering_queue.publish_batch.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_clustering_enqueue_failure_does_not_fail_embedding(
@@ -458,7 +461,9 @@ class TestEmbeddingWorkerClusteringIntegration:
     ):
         """Clustering enqueue failure should not affect embedding processing."""
         mock_clustering_queue = AsyncMock(spec=ClusteringQueue)
-        mock_clustering_queue.publish = AsyncMock(side_effect=Exception("Redis connection lost"))
+        mock_clustering_queue.publish_batch = AsyncMock(
+            side_effect=Exception("Redis connection lost")
+        )
 
         config = EmbeddingConfig(batch_size=4)
 
@@ -483,10 +488,10 @@ class TestEmbeddingWorkerClusteringIntegration:
             await worker._process_batch(jobs)
 
             # Embedding should still be acknowledged
-            mock_queue.ack.assert_called_once()
+            assert mock_queue.redis.xack.await_args.args[2:] == ("msg_0",)
 
             # Embedding should still be stored
-            mock_repository.update_embedding.assert_called_once()
+            mock_repository.update_embedding_batch.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_no_enqueue_when_embedding_update_fails(
@@ -507,7 +512,7 @@ class TestEmbeddingWorkerClusteringIntegration:
         mock_repo.get_by_ids = AsyncMock(
             side_effect=lambda ids: [doc_map[id] for id in ids if id in doc_map]
         )
-        mock_repo.update_embedding = AsyncMock(return_value=False)
+        mock_repo.update_embedding_batch = AsyncMock(return_value=set())
 
         with patch("src.embedding.worker.get_settings") as mock_settings:
             settings = MagicMock()
@@ -528,7 +533,8 @@ class TestEmbeddingWorkerClusteringIntegration:
 
             await worker._process_batch(jobs)
 
-            # Should NOT enqueue since embedding update returned False
+            # Should NOT enqueue since the embedding update matched no row
+            mock_clustering_queue.publish_batch.assert_not_called()
             mock_clustering_queue.publish.assert_not_called()
 
     def test_worker_init_reads_clustering_enabled(self):
@@ -574,3 +580,62 @@ class TestEmbeddingWorkerClusteringIntegration:
             await worker._cleanup()
 
             mock_clustering_queue.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_bad_row_dead_letters_only_itself_and_redelivery_converges(
+    mock_queue, mock_database, sample_documents
+):
+    """A failed batch write falls back to per-document writes (main's semantics): only the
+    bad document is nacked, and redelivering the batch converges to the all-written state."""
+    stored: dict[str, list[float]] = {}
+    poison = {"doc_2"}
+
+    async def get_by_ids(ids):
+        return [
+            d.model_copy(update={"embedding": stored.get(d.id)})
+            for d in sample_documents
+            if d.id in ids
+        ]
+
+    async def write_batch(updates, minilm=False):
+        if any(doc_id in poison for doc_id, _ in updates):
+            raise ValueError("expected 768 dimensions")  # one statement: the batch fails whole
+        stored.update(updates)
+        return {doc_id for doc_id, _ in updates}
+
+    async def write_one(doc_id, embedding):
+        if doc_id in poison:
+            raise ValueError("expected 768 dimensions")
+        stored[doc_id] = embedding
+        return True
+
+    repo = AsyncMock(spec=DocumentRepository)
+    repo.get_by_ids = AsyncMock(side_effect=get_by_ids)
+    repo.update_embedding_batch = AsyncMock(side_effect=write_batch)
+    repo.update_embedding = AsyncMock(side_effect=write_one)
+    service = AsyncMock(spec=EmbeddingService)
+    service.embed_batch = AsyncMock(
+        side_effect=lambda texts, model_type=None, show_progress=False: [
+            [float(len(t))] * 4 for t in texts
+        ]
+    )
+    worker = EmbeddingWorker(queue=mock_queue, database=mock_database, embedding_service=service)
+    worker._repository = repo
+    jobs = [EmbeddingJob(message_id=f"msg_{i}", document_id=f"doc_{i}") for i in range(4)]
+    expected = {
+        f"doc_{i}": [float(len(f"Article Title {i}. {sample_documents[i].content}"))] * 4
+        for i in range(4)
+    }
+
+    await worker._process_batch(jobs)
+
+    assert [c.args[0] for c in mock_queue.nack.await_args_list] == ["msg_2"]
+    assert mock_queue.redis.xack.await_args.args[2:] == ("msg_0", "msg_1", "msg_3")
+    assert stored == {k: v for k, v in expected.items() if k != "doc_2"}
+
+    poison.clear()  # the bad row is fixed and the whole batch is redelivered
+    await worker._process_batch(jobs)
+
+    assert stored == expected
+    assert mock_queue.nack.await_count == 1

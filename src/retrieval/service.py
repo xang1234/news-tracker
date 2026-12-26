@@ -100,10 +100,10 @@ class ClaimRetrievalService:
             return 0
         texts = [claim_embedding_text(claim) for claim in claims]
         embeddings = await self._embedding.embed_batch(texts, RETRIEVAL_MODEL)
-        indexed = 0
-        for claim, embedding in zip(claims, embeddings, strict=True):
-            if await self._repo.store_embedding(claim.claim_id, embedding):
-                indexed += 1
+        pairs = [
+            (claim.claim_id, embedding) for claim, embedding in zip(claims, embeddings, strict=True)
+        ]
+        indexed = await self._repo.store_embeddings_batch(pairs)
         if indexed < len(claims):
             # Stores can fail only if a claim vanished between fetch and write
             # (delete race). Log it so a `--all` backfill that stops on a

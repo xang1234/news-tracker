@@ -22,6 +22,20 @@ from src.storage.pgvector import to_pgvector_literal
 logger = logging.getLogger(__name__)
 
 
+WRITE_CHUNK_ROWS = 500
+
+
+def batch_write_chunks(pairs: list[tuple[str, Any]]) -> list[list[tuple[str, Any]]]:
+    """Prepare ``(id, value)`` pairs for ``UPDATE ... FROM unnest()`` statements.
+
+    A repeated id keeps its last value, as one write per id did (a join would pick
+    an arbitrary row). Ids are sorted so concurrent batch writers lock rows in one
+    order, and each statement carries at most ``WRITE_CHUNK_ROWS`` rows.
+    """
+    ordered = sorted(dict(pairs).items(), key=lambda pair: pair[0])
+    return [ordered[i : i + WRITE_CHUNK_ROWS] for i in range(0, len(ordered), WRITE_CHUNK_ROWS)]
+
+
 class DocumentRepository:
     """
     Repository for document storage and retrieval.
@@ -669,6 +683,42 @@ class DocumentRepository:
         result = await self._db.fetchval(sql, doc_id, embedding_str)
         return result is not None
 
+    async def update_embedding_batch(
+        self,
+        updates: list[tuple[str, list[float]]],
+        *,
+        minilm: bool = False,
+    ) -> set[str]:
+        """
+        Batch update document embeddings using a single UNNEST query.
+
+        Args:
+            updates: List of (doc_id, embedding) tuples
+            minilm: If True, update ``embedding_minilm``; otherwise ``embedding``
+
+        Returns:
+            Set of document IDs that were updated
+        """
+        if not updates:
+            return set()
+        column = "embedding_minilm" if minilm else "embedding"
+        sql = f"""
+            UPDATE documents AS d
+            SET {column} = v.emb::vector, updated_at = NOW()
+            FROM unnest($1::text[], $2::text[]) AS v(id, emb)
+            WHERE d.id = v.id
+            RETURNING d.id
+        """
+        updated: set[str] = set()
+        for chunk in batch_write_chunks(updates):
+            rows = await self._db.fetch(
+                sql,
+                [doc_id for doc_id, _ in chunk],
+                [to_pgvector_literal(embedding) for _, embedding in chunk],
+            )
+            updated.update(row["id"] for row in rows)
+        return updated
+
     async def update_sentiment(
         self,
         doc_id: str,
@@ -692,6 +742,38 @@ class DocumentRepository:
         """
         result = await self._db.fetchval(sql, doc_id, json.dumps(sentiment))
         return result is not None
+
+    async def update_sentiment_batch(
+        self,
+        updates: list[tuple[str, dict[str, Any]]],
+    ) -> set[str]:
+        """
+        Batch update document sentiment results using a single UNNEST query.
+
+        Args:
+            updates: List of (doc_id, sentiment_dict) tuples
+
+        Returns:
+            Set of document IDs that were updated
+        """
+        if not updates:
+            return set()
+        sql = """
+            UPDATE documents AS d
+            SET sentiment = v.sent::jsonb, updated_at = NOW()
+            FROM unnest($1::text[], $2::text[]) AS v(id, sent)
+            WHERE d.id = v.id
+            RETURNING d.id
+        """
+        updated: set[str] = set()
+        for chunk in batch_write_chunks(updates):
+            rows = await self._db.fetch(
+                sql,
+                [doc_id for doc_id, _ in chunk],
+                [json.dumps(sentiment) for _, sentiment in chunk],
+            )
+            updated.update(row["id"] for row in rows)
+        return updated
 
     async def update_themes(
         self,

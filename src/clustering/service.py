@@ -14,6 +14,7 @@ Architecture:
 
 import logging
 import time
+from collections import deque
 from datetime import UTC, datetime
 from typing import Any
 
@@ -57,7 +58,13 @@ class BERTopicService:
         self._model: Any = None
         self._themes: dict[str, ThemeCluster] = {}
         self._initialized = False
-        self._new_theme_candidates: list[tuple[str, np.ndarray]] = []
+        self._new_theme_candidates: deque[tuple[str, np.ndarray]] = deque(
+            maxlen=self.config.max_new_theme_candidates
+        )
+        self._evicted_candidates = 0
+        # (theme ids, centroid arrays, L2-normalized centroid rows); reused while
+        # every theme id and centroid array is the one the rows were built from.
+        self._centroid_cache: tuple[list[str], list[np.ndarray], np.ndarray] | None = None
 
     @property
     def is_initialized(self) -> bool:
@@ -219,22 +226,17 @@ class BERTopicService:
         Returns:
             List of (doc_id, [theme_ids], max_similarity) tuples.
         """
-        theme_ids_ordered = list(self._themes.keys())
-        themes_ordered = [self._themes[tid] for tid in theme_ids_ordered]
-
-        # Build centroid matrix (n_themes, dim)
-        centroid_matrix = np.vstack([t.centroid for t in themes_ordered])
+        theme_ids_ordered = list(self._themes)
+        themes_ordered = list(self._themes.values())
+        cached_centroids, cen_normalized = self._normalized_centroids(
+            theme_ids_ordered, themes_ordered
+        )
 
         # Batch cosine similarity via normalized dot product
         # Normalize embeddings
         emb_norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
         emb_norms = np.where(emb_norms == 0, 1.0, emb_norms)
         emb_normalized = embeddings / emb_norms
-
-        # Normalize centroids
-        cen_norms = np.linalg.norm(centroid_matrix, axis=1, keepdims=True)
-        cen_norms = np.where(cen_norms == 0, 1.0, cen_norms)
-        cen_normalized = centroid_matrix / cen_norms
 
         # Similarity matrix: (n_docs, n_themes)
         sim_matrix = emb_normalized @ cen_normalized.T
@@ -257,6 +259,12 @@ class BERTopicService:
                 theme.document_count += 1
                 theme.centroid = (1 - lr) * theme.centroid + lr * embeddings[i]
                 theme.updated_at = now
+                # Keep the cached row current (sim_matrix above is already computed).
+                # A dtype change would be cast away, so leave it stale to force a rebuild.
+                if theme.centroid.dtype == cen_normalized.dtype:
+                    theme.centroid.setflags(write=False)
+                    cached_centroids[max_idx] = theme.centroid
+                    cen_normalized[max_idx] = _normalize_rows(theme.centroid[np.newaxis, :])[0]
                 results.append((doc_id, [theme_ids_ordered[max_idx]], max_sim))
 
             elif max_sim >= new_threshold:
@@ -267,11 +275,46 @@ class BERTopicService:
                 results.append((doc_id, [theme_ids_ordered[max_idx]], max_sim))
 
             else:
-                # New theme candidate: buffer for future theme creation
-                self._new_theme_candidates.append((doc_id, embeddings[i].copy()))
+                # New theme candidate, kept in a bounded buffer. The daily new-theme
+                # check reads unassigned docs from the DB, not this buffer, so an
+                # eviction cannot change which themes it creates.
+                buffer = self._new_theme_candidates
+                if len(buffer) == buffer.maxlen:
+                    self._evicted_candidates += 1
+                    if self._evicted_candidates % buffer.maxlen == 1 or buffer.maxlen == 1:
+                        logger.warning(
+                            "New-theme candidate buffer full (%d); evicted %d oldest so far",
+                            buffer.maxlen,
+                            self._evicted_candidates,
+                        )
+                buffer.append((doc_id, embeddings[i].copy()))
                 results.append((doc_id, [], max_sim))
 
         return results
+
+    def _normalized_centroids(
+        self, theme_ids: list[str], themes: list[ThemeCluster]
+    ) -> tuple[list[np.ndarray], np.ndarray]:
+        """Return the cached centroid arrays and normalized rows, rebuilding on any change.
+
+        Rebuilding vstacks and normalizes every centroid, which dominates a
+        single-document ``transform``. Any theme added, removed, renamed, or given
+        a new centroid array (merge, daily job) misses the identity check. Cached
+        arrays are made read-only, so an in-place write raises instead of leaving
+        the normalized rows stale.
+        """
+        cache = self._centroid_cache
+        if (
+            cache is None
+            or cache[0] != theme_ids
+            or any(c is not t.centroid for c, t in zip(cache[1], themes, strict=True))
+        ):
+            centroids = [t.centroid for t in themes]
+            for centroid in centroids:
+                centroid.setflags(write=False)
+            cache = (theme_ids, centroids, _normalize_rows(np.vstack(centroids)))
+            self._centroid_cache = cache
+        return cache[1], cache[2]
 
     def _create_model(self) -> Any:
         """
@@ -605,9 +648,10 @@ class BERTopicService:
 
         # Clear ALL passed-in candidate doc_ids from _new_theme_candidates
         passed_doc_ids = set(doc_ids)
-        self._new_theme_candidates = [
-            (did, emb) for did, emb in self._new_theme_candidates if did not in passed_doc_ids
-        ]
+        self._new_theme_candidates = deque(
+            ((did, emb) for did, emb in self._new_theme_candidates if did not in passed_doc_ids),
+            maxlen=self.config.max_new_theme_candidates,
+        )
 
         logger.info(
             f"New theme check complete: {len(new_themes)} themes created "
@@ -691,6 +735,7 @@ class BERTopicService:
                 "n_themes": 0,
                 "n_documents": 0,
                 "n_new_theme_candidates": len(self._new_theme_candidates),
+                "n_new_theme_candidates_evicted": self._evicted_candidates,
             }
 
         total_docs = sum(t.document_count for t in self._themes.values())
@@ -699,6 +744,7 @@ class BERTopicService:
             "n_themes": len(self._themes),
             "n_documents": total_docs,
             "n_new_theme_candidates": len(self._new_theme_candidates),
+            "n_new_theme_candidates_evicted": self._evicted_candidates,
             "themes": [
                 {
                     "theme_id": t.theme_id,
@@ -709,3 +755,9 @@ class BERTopicService:
                 for t in self._themes.values()
             ],
         }
+
+
+def _normalize_rows(matrix: np.ndarray) -> np.ndarray:
+    """L2-normalize each row, leaving all-zero rows unchanged."""
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    return matrix / np.where(norms == 0, 1.0, norms)

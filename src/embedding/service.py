@@ -13,6 +13,7 @@ import redis.asyncio as redis
 import structlog
 
 from src.embedding.config import EmbeddingConfig, ModelType
+from src.inference.redis_cache import mget_json, setex_json
 from src.inference.runtime import (
     RuntimeSelection,
     get_ort,
@@ -22,6 +23,7 @@ from src.inference.runtime import (
     onnx_session_options,
     resolve_runtime,
 )
+from src.inference.token_batching import pack_token_budget_batches
 
 if TYPE_CHECKING:
     from transformers import AutoTokenizer
@@ -276,6 +278,37 @@ class EmbeddingService:
         except Exception as e:
             logger.warning("Cache storage failed", error=str(e))
 
+    async def _get_cached_embeddings(
+        self, texts: list[str], model_type: ModelType
+    ) -> list[list[float] | None]:
+        """Fetch cached embeddings for many texts with chunked MGETs."""
+        if not texts or not self._config.cache_enabled or not self._redis:
+            return [None] * len(texts)
+
+        try:
+            return await mget_json(
+                self._redis, [self._make_cache_key(text, model_type) for text in texts]
+            )
+        except Exception as e:
+            logger.warning("Cache retrieval failed", error=str(e))
+            return [None] * len(texts)
+
+    async def _cache_embeddings(
+        self, items: list[tuple[str, list[float]]], model_type: ModelType
+    ) -> None:
+        """Store many embeddings with chunked, pipelined SETEXs."""
+        if not items or not self._config.cache_enabled or not self._redis:
+            return
+
+        try:
+            await setex_json(
+                self._redis,
+                [(self._make_cache_key(text, model_type), emb) for text, emb in items],
+                self._config.cache_ttl_seconds,
+            )
+        except Exception as e:
+            logger.warning("Cache storage failed", error=str(e))
+
     def _chunk_text(self, text: str, model_type: ModelType = ModelType.FINBERT) -> list[str]:
         """Split text into overlapping chunks that fit within model context."""
         tokenizer = self._get_tokenizer(model_type)
@@ -388,6 +421,39 @@ class EmbeddingService:
         attention_mask = session_inputs["attention_mask"]
         return self._mean_pool_token_embeddings(token_embeddings, attention_mask)
 
+    def _embed_texts(self, texts: list[str], model_type: ModelType) -> np.ndarray:
+        """Embed non-empty texts, one row per text in input order.
+
+        Chunks of every text run together in length-sorted token-budget
+        micro-batches through ``_embed_text_batch``: tweets are not padded to
+        article length, and a long filing's chunks never run as one oversized
+        forward pass. Multi-chunk texts are mean-pooled as before.
+        """
+        chunks: list[str] = []
+        spans: list[tuple[int, int]] = []
+        for text in texts:
+            text_chunks = self._chunk_text(text, model_type)
+            spans.append((len(chunks), len(chunks) + len(text_chunks)))
+            chunks.extend(text_chunks)
+
+        max_length = 256 if model_type == ModelType.MINILM else self._config.max_sequence_length
+        tokenizer = self._get_tokenizer(model_type)
+        token_ids = tokenizer(chunks, truncation=True, max_length=max_length)["input_ids"]
+        dim = (
+            self._config.embedding_dim
+            if model_type == ModelType.FINBERT
+            else self._config.minilm_embedding_dim
+        )
+        chunk_embeddings = np.empty((len(chunks), dim), dtype=np.float32)
+        for idxs in pack_token_budget_batches(
+            [len(ids) for ids in token_ids],
+            max_tokens=self._config.max_batch_tokens,
+            max_batch_size=self._config.batch_size,
+        ):
+            chunk_embeddings[idxs] = self._embed_text_batch([chunks[i] for i in idxs], model_type)
+
+        return np.stack([self._mean_pool(chunk_embeddings[a:b]) for a, b in spans])
+
     async def embed(
         self,
         text: str,
@@ -406,11 +472,7 @@ class EmbeddingService:
         if cached is not None:
             return cached
 
-        chunks = self._chunk_text(text, model_type)
-        chunk_embeddings = self._embed_text_batch(chunks, model_type)
-        embedding = chunk_embeddings[0] if len(chunks) == 1 else self._mean_pool(chunk_embeddings)
-
-        result = embedding.tolist()
+        result = self._embed_texts([text], model_type)[0].tolist()
         await self._cache_embedding(text, result, model_type)
         return result
 
@@ -438,18 +500,20 @@ class EmbeddingService:
             else self._config.minilm_embedding_dim
         )
         results: list[list[float] | None] = [None] * len(texts)
-        to_embed: list[tuple[int, str]] = []
-
+        non_empty: list[int] = []
         for i, text in enumerate(texts):
-            if not text.strip():
-                results[i] = [0.0] * dim
-                continue
-
-            cached = await self._get_cached_embedding(text, model_type)
-            if cached is not None:
-                results[i] = cached
+            if text.strip():
+                non_empty.append(i)
             else:
-                to_embed.append((i, text))
+                results[i] = [0.0] * dim
+
+        to_embed: list[int] = []
+        cached = await self._get_cached_embeddings([texts[i] for i in non_empty], model_type)
+        for i, embedding in zip(non_empty, cached, strict=True):
+            if embedding is not None:
+                results[i] = embedding
+            else:
+                to_embed.append(i)
 
         if show_progress:
             logger.info(
@@ -461,35 +525,11 @@ class EmbeddingService:
                 backend=self._resolve_runtime().backend,
             )
 
-        batch_size = self._config.batch_size
-        for batch_start in range(0, len(to_embed), batch_size):
-            batch = to_embed[batch_start : batch_start + batch_size]
-            single_chunk_items: list[tuple[int, str]] = []
-            chunked_items: list[tuple[int, list[str], str]] = []
-
-            for idx, text in batch:
-                chunks = self._chunk_text(text, model_type)
-                if len(chunks) == 1:
-                    single_chunk_items.append((idx, chunks[0]))
-                else:
-                    chunked_items.append((idx, chunks, text))
-
-            if single_chunk_items:
-                embeddings = self._embed_text_batch(
-                    [chunk for _, chunk in single_chunk_items],
-                    model_type,
-                )
-                for emb_idx, (result_idx, _) in enumerate(single_chunk_items):
-                    embedding_list = embeddings[emb_idx].tolist()
-                    original_text = texts[result_idx]
-                    results[result_idx] = embedding_list
-                    await self._cache_embedding(original_text, embedding_list, model_type)
-
-            for result_idx, chunks, original_text in chunked_items:
-                chunk_embeddings = self._embed_text_batch(chunks, model_type)
-                embedding = self._mean_pool(chunk_embeddings).tolist()
-                results[result_idx] = embedding
-                await self._cache_embedding(original_text, embedding, model_type)
+        if to_embed:
+            embeddings = self._embed_texts([texts[i] for i in to_embed], model_type)
+            for i, embedding in zip(to_embed, embeddings, strict=True):
+                results[i] = embedding.tolist()
+            await self._cache_embeddings([(texts[i], results[i]) for i in to_embed], model_type)
 
         return results  # type: ignore[return-value]
 

@@ -41,7 +41,7 @@ class TestPgVectorStoreUpsert:
         sample_embedding,
     ):
         """Test upserting a single embedding."""
-        mock_repository.update_embedding = AsyncMock(return_value=True)
+        mock_repository.update_embedding_batch = AsyncMock(return_value={"doc_1"})
         store = PgVectorStore(
             database=mock_database,
             repository=mock_repository,
@@ -53,7 +53,10 @@ class TestPgVectorStoreUpsert:
         )
 
         assert result == 1
-        mock_repository.update_embedding.assert_called_once_with("doc_1", sample_embedding)
+        mock_repository.update_embedding_batch.assert_awaited_once_with(
+            [("doc_1", sample_embedding)],
+            minilm=False,
+        )
 
     @pytest.mark.asyncio
     async def test_upsert_multiple_embeddings(
@@ -62,18 +65,21 @@ class TestPgVectorStoreUpsert:
         mock_repository,
         sample_embeddings,
     ):
-        """Test upserting multiple embeddings."""
-        mock_repository.update_embedding = AsyncMock(return_value=True)
+        """Test upserting multiple embeddings in a single bulk call."""
+        ids = [f"doc_{i}" for i in range(5)]
+        mock_repository.update_embedding_batch = AsyncMock(return_value=set(ids))
         store = PgVectorStore(
             database=mock_database,
             repository=mock_repository,
         )
 
-        ids = [f"doc_{i}" for i in range(5)]
         result = await store.upsert(ids=ids, embeddings=sample_embeddings)
 
         assert result == 5
-        assert mock_repository.update_embedding.call_count == 5
+        mock_repository.update_embedding_batch.assert_awaited_once_with(
+            list(zip(ids, sample_embeddings, strict=True)),
+            minilm=False,
+        )
 
     @pytest.mark.asyncio
     async def test_upsert_partial_success(
@@ -82,9 +88,8 @@ class TestPgVectorStoreUpsert:
         mock_repository,
         sample_embeddings,
     ):
-        """Test upsert with some failures."""
-        # First and third succeed, others fail
-        mock_repository.update_embedding = AsyncMock(side_effect=[True, False, True, False, False])
+        """Test upsert with some missing document IDs."""
+        mock_repository.update_embedding_batch = AsyncMock(return_value={"doc_0", "doc_2"})
         store = PgVectorStore(
             database=mock_database,
             repository=mock_repository,
@@ -94,6 +99,21 @@ class TestPgVectorStoreUpsert:
         result = await store.upsert(ids=ids, embeddings=sample_embeddings)
 
         assert result == 2  # Only 2 succeeded
+
+    @pytest.mark.asyncio
+    async def test_upsert_counts_each_input_id_like_sequential_writes(
+        self,
+        mock_database,
+        mock_repository,
+        sample_embeddings,
+    ):
+        """A repeated id counts once per occurrence, as one write per id did."""
+        mock_repository.update_embedding_batch = AsyncMock(return_value={"doc_0"})
+        store = PgVectorStore(database=mock_database, repository=mock_repository)
+
+        result = await store.upsert(ids=["doc_0", "doc_0"], embeddings=sample_embeddings[:2])
+
+        assert result == 2
 
     @pytest.mark.asyncio
     async def test_upsert_mismatched_lengths(
