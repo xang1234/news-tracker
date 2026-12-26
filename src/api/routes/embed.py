@@ -3,6 +3,7 @@ Embedding endpoint for batch text embedding.
 """
 
 import time
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from starlette.requests import Request
@@ -12,7 +13,7 @@ from src.api.dependencies import get_embedding_service
 from src.api.models import APIModelType, EmbedRequest, EmbedResponse, ErrorResponse
 from src.api.rate_limit import limiter
 from src.config.settings import get_settings
-from src.embedding.service import EmbeddingService, ModelType
+from src.embedding.config import ModelType
 
 router = APIRouter()
 
@@ -55,7 +56,7 @@ async def embed_texts(
     request: Request,
     body: EmbedRequest,
     api_key: str = Depends(verify_api_key),
-    service: EmbeddingService = Depends(get_embedding_service),
+    service: Any = Depends(get_embedding_service),
 ) -> EmbedResponse:
     """
     Generate embeddings for a batch of texts.

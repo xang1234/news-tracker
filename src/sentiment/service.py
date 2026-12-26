@@ -8,24 +8,27 @@ import re
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import redis.asyncio as redis
 import structlog
-from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from src.inference.runtime import (
-    ONNX_AVAILABLE,
-    TORCH_AVAILABLE,
     RuntimeSelection,
-    ort,
+    get_ort,
+    get_torch,
+    is_onnx_available,
+    is_torch_available,
+    onnx_session_options,
     resolve_runtime,
-    torch,
 )
 from src.observability.metrics import get_metrics
 from src.sentiment.config import SentimentConfig
 from src.sentiment.emoji_lookup import compute_emoji_modifier
+
+if TYPE_CHECKING:
+    from transformers import AutoTokenizer
 
 logger = structlog.get_logger(__name__)
 
@@ -67,8 +70,9 @@ class SentimentService:
 
         runtime = self._resolve_runtime()
         if runtime.backend == "torch":
-            assert TORCH_AVAILABLE
-            self._device = torch.device(runtime.torch_device)
+            torch_mod = get_torch()
+            assert torch_mod is not None
+            self._device = torch_mod.device(runtime.torch_device)
         else:
             self._device = runtime.accelerator
         return self._device
@@ -84,7 +88,7 @@ class SentimentService:
             if (
                 self._config.backend == "auto"
                 and runtime.backend == "onnx"
-                and TORCH_AVAILABLE
+                and is_torch_available()
                 and not self._config.onnx_model_path
             ):
                 runtime = resolve_runtime(
@@ -114,7 +118,7 @@ class SentimentService:
 
         # Force torch backend when ONNX was selected but exported models are missing
         if runtime.backend == "onnx" and not onnx_path:
-            if not TORCH_AVAILABLE:
+            if not is_torch_available():
                 raise RuntimeError(
                     f"ONNX model path '{self._config.onnx_model_path}' not found and "
                     "torch is not available as a fallback. Please provide a valid "
@@ -135,13 +139,17 @@ class SentimentService:
             backend=runtime.backend,
         )
 
+        from transformers import AutoTokenizer
+
         self._tokenizer = AutoTokenizer.from_pretrained(
             model_source,
             model_max_length=self._config.max_sequence_length,
         )
 
         if runtime.backend == "torch":
-            assert TORCH_AVAILABLE
+            assert is_torch_available()
+            from transformers import AutoModelForSequenceClassification
+
             device = self._detect_device()
             self._model = AutoModelForSequenceClassification.from_pretrained(
                 self._config.model_name,
@@ -166,7 +174,8 @@ class SentimentService:
 
     def _load_onnx_session(self, runtime: RuntimeSelection, onnx_path: str | None = None) -> Any:
         """Load an ONNX Runtime session for a pre-exported sentiment model."""
-        if not ONNX_AVAILABLE:
+        ort_mod = get_ort() if is_onnx_available() else None
+        if ort_mod is None:
             raise RuntimeError("ONNX backend selected but onnxruntime is not installed.")
         effective_path = onnx_path or self._config.onnx_model_path
         if not effective_path:
@@ -186,8 +195,9 @@ class SentimentService:
                     "but could not find model.onnx."
                 )
 
-        return ort.InferenceSession(
+        return ort_mod.InferenceSession(
             str(model_file),
+            sess_options=onnx_session_options(),
             providers=[runtime.onnx_provider or "CPUExecutionProvider"],
         )
 
@@ -278,7 +288,8 @@ class SentimentService:
         runtime = self._resolve_runtime()
 
         if runtime.backend == "torch":
-            assert TORCH_AVAILABLE
+            torch_mod = get_torch()
+            assert torch_mod is not None
             inputs = tokenizer(
                 texts,
                 return_tensors="pt",
@@ -288,9 +299,9 @@ class SentimentService:
             )
             inputs = {k: v.to(self.device) for k, v in inputs.items()}
 
-            with torch.no_grad():
+            with torch_mod.no_grad():
                 outputs = model(**inputs)
-                probs = torch.softmax(outputs.logits, dim=-1)
+                probs = torch_mod.softmax(outputs.logits, dim=-1)
             return probs.cpu().numpy()
 
         inputs = tokenizer(

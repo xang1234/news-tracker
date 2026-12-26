@@ -107,10 +107,11 @@ export interface EntityMergeResponse {
 
 // ── Hooks ──
 
-export function useEntities(filters?: EntityFilters) {
+export function useEntities(filters?: EntityFilters, enabled = true) {
   return useQuery({
     queryKey: queryKeys.entities(filters as Record<string, unknown>),
-    queryFn: async (): Promise<EntityListResponse> => {
+    enabled,
+    queryFn: async ({ signal }): Promise<EntityListResponse> => {
       const params: Record<string, unknown> = {};
       if (filters) {
         if (filters.entity_type) params.entity_type = filters.entity_type;
@@ -119,7 +120,7 @@ export function useEntities(filters?: EntityFilters) {
         if (filters.limit != null) params.limit = filters.limit;
         if (filters.offset != null) params.offset = filters.offset;
       }
-      const { data } = await api.get<EntityListResponse>('/entities', { params });
+      const { data } = await api.get<EntityListResponse>('/entities', { params, signal });
       return data;
     },
     staleTime: 15_000,
@@ -130,8 +131,8 @@ export function useEntities(filters?: EntityFilters) {
 export function useEntityStats() {
   return useQuery({
     queryKey: queryKeys.entityStats(),
-    queryFn: async (): Promise<EntityStatsResponse> => {
-      const { data } = await api.get<EntityStatsResponse>('/entities/stats');
+    queryFn: async ({ signal }): Promise<EntityStatsResponse> => {
+      const { data } = await api.get<EntityStatsResponse>('/entities/stats', { signal });
       return data;
     },
     staleTime: 30_000,
@@ -139,11 +140,12 @@ export function useEntityStats() {
   });
 }
 
-export function useTrendingEntities() {
+export function useTrendingEntities(enabled = true) {
   return useQuery({
     queryKey: queryKeys.trendingEntities(),
-    queryFn: async (): Promise<TrendingEntitiesResponse> => {
-      const { data } = await api.get<TrendingEntitiesResponse>('/entities/trending');
+    enabled,
+    queryFn: async ({ signal }): Promise<TrendingEntitiesResponse> => {
+      const { data } = await api.get<TrendingEntitiesResponse>('/entities/trending', { signal });
       return data;
     },
     staleTime: 30_000,
@@ -154,9 +156,10 @@ export function useTrendingEntities() {
 export function useEntityDetail(type: string, normalized: string) {
   return useQuery({
     queryKey: queryKeys.entityDetail(type, normalized),
-    queryFn: async (): Promise<EntityDetailResponse> => {
+    queryFn: async ({ signal }): Promise<EntityDetailResponse> => {
       const { data } = await api.get<EntityDetailResponse>(
         `/entities/${encodeURIComponent(type)}/${encodeURIComponent(normalized)}`,
+        { signal },
       );
       return data;
     },
@@ -170,51 +173,54 @@ export function useEntityDocuments(
   type: string,
   normalized: string,
   filters?: { platform?: string; limit?: number; offset?: number },
+  enabled = true,
 ) {
   return useQuery({
     queryKey: queryKeys.entityDocuments(type, normalized, filters as Record<string, unknown>),
-    queryFn: async (): Promise<EntityDocumentsResponse> => {
+    queryFn: async ({ signal }): Promise<EntityDocumentsResponse> => {
       const params: Record<string, unknown> = {};
       if (filters?.platform) params.platform = filters.platform;
       if (filters?.limit != null) params.limit = filters.limit;
       if (filters?.offset != null) params.offset = filters.offset;
       const { data } = await api.get<EntityDocumentsResponse>(
         `/entities/${encodeURIComponent(type)}/${encodeURIComponent(normalized)}/documents`,
-        { params },
+        { params, signal },
       );
       return data;
     },
-    enabled: !!type && !!normalized,
+    enabled: enabled && !!type && !!normalized,
     staleTime: 15_000,
     retry: 1,
   });
 }
 
-export function useEntityCooccurrence(type: string, normalized: string) {
+export function useEntityCooccurrence(type: string, normalized: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.entityCooccurrence(type, normalized),
-    queryFn: async (): Promise<CooccurrenceResponse> => {
+    queryFn: async ({ signal }): Promise<CooccurrenceResponse> => {
       const { data } = await api.get<CooccurrenceResponse>(
         `/entities/${encodeURIComponent(type)}/${encodeURIComponent(normalized)}/cooccurrence`,
+        { signal },
       );
       return data;
     },
-    enabled: !!type && !!normalized,
+    enabled: enabled && !!type && !!normalized,
     staleTime: 30_000,
     retry: 1,
   });
 }
 
-export function useEntitySentiment(type: string, normalized: string) {
+export function useEntitySentiment(type: string, normalized: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.entitySentiment(type, normalized),
-    queryFn: async (): Promise<EntitySentimentResponse> => {
+    queryFn: async ({ signal }): Promise<EntitySentimentResponse> => {
       const { data } = await api.get<EntitySentimentResponse>(
         `/entities/${encodeURIComponent(type)}/${encodeURIComponent(normalized)}/sentiment`,
+        { signal },
       );
       return data;
     },
-    enabled: !!type && !!normalized,
+    enabled: enabled && !!type && !!normalized,
     staleTime: 30_000,
     retry: 1,
   });

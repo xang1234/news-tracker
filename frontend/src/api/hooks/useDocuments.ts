@@ -102,7 +102,7 @@ export interface DocumentStats {
 export function useDocuments(filters?: DocumentFilters) {
   return useQuery({
     queryKey: queryKeys.documents(filters as Record<string, unknown>),
-    queryFn: async (): Promise<DocumentListResponse> => {
+    queryFn: async ({ signal }): Promise<DocumentListResponse> => {
       const params: Record<string, unknown> = {};
       if (filters) {
         if (filters.platform) params.platform = filters.platform;
@@ -119,7 +119,7 @@ export function useDocuments(filters?: DocumentFilters) {
         if (filters.limit != null) params.limit = filters.limit;
         if (filters.offset != null) params.offset = filters.offset;
       }
-      const { data } = await api.get<DocumentListResponse>('/documents', { params });
+      const { data } = await api.get<DocumentListResponse>('/documents', { params, signal });
       return data;
     },
     staleTime: 30_000,
@@ -130,8 +130,8 @@ export function useDocuments(filters?: DocumentFilters) {
 export function useDocument(id: string | undefined) {
   return useQuery({
     queryKey: queryKeys.document(id ?? ''),
-    queryFn: async (): Promise<DocumentDetail> => {
-      const { data } = await api.get<DocumentDetail>(`/documents/${id}`);
+    queryFn: async ({ signal }): Promise<DocumentDetail> => {
+      const { data } = await api.get<DocumentDetail>(`/documents/${id}`, { signal });
       return data;
     },
     enabled: !!id,
@@ -142,8 +142,8 @@ export function useDocument(id: string | undefined) {
 export function useDocumentStats(opts?: { refetchInterval?: number }) {
   return useQuery({
     queryKey: queryKeys.stats(),
-    queryFn: async (): Promise<DocumentStats> => {
-      const { data } = await api.get<DocumentStats>('/documents/stats');
+    queryFn: async ({ signal }): Promise<DocumentStats> => {
+      const { data } = await api.get<DocumentStats>('/documents/stats', { signal });
       return data;
     },
     staleTime: 120_000,

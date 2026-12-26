@@ -49,9 +49,14 @@ export default function EntityDetail() {
   const [mergeOpen, setMergeOpen] = useState(false);
 
   const detail = useEntityDetail(type, normalized);
-  const docs = useEntityDocuments(type, normalized, { limit: 50, offset: docOffset });
-  const cooccurrence = useEntityCooccurrence(type, normalized);
-  const sentiment = useEntitySentiment(type, normalized);
+  const docs = useEntityDocuments(
+    type,
+    normalized,
+    { limit: 50, offset: docOffset },
+    tab === 'documents',
+  );
+  const cooccurrence = useEntityCooccurrence(type, normalized, tab === 'cooccurrence');
+  const sentiment = useEntitySentiment(type, normalized, tab === 'sentiment');
   const merge = useMergeEntity();
   const entityAssertions = useAssertions(tab === 'evidence' ? { concept_id: normalized, limit: 50 } : undefined);
 

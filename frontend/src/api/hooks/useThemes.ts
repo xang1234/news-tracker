@@ -280,14 +280,14 @@ export interface MarketCatalystsResponse {
 export function useThemes(filters?: ThemeFilters) {
   return useQuery({
     queryKey: queryKeys.themes(filters as Record<string, unknown>),
-    queryFn: async (): Promise<ThemeListResponse> => {
+    queryFn: async ({ signal }): Promise<ThemeListResponse> => {
       const params: Record<string, unknown> = {};
       if (filters) {
         if (filters.lifecycle_stage) params.lifecycle_stage = filters.lifecycle_stage;
         if (filters.limit != null) params.limit = filters.limit;
         if (filters.offset != null) params.offset = filters.offset;
       }
-      const { data } = await api.get<ThemeListResponse>('/themes', { params });
+      const { data } = await api.get<ThemeListResponse>('/themes', { params, signal });
       return data;
     },
     staleTime: 30_000,
@@ -295,15 +295,16 @@ export function useThemes(filters?: ThemeFilters) {
   });
 }
 
-export function useRankedThemes(strategy?: string, maxTier?: number, limit?: number) {
+export function useRankedThemes(strategy?: string, maxTier?: number, limit?: number, enabled = true) {
   return useQuery({
     queryKey: queryKeys.rankedThemes(strategy, maxTier),
-    queryFn: async (): Promise<RankedThemesResponse> => {
+    enabled,
+    queryFn: async ({ signal }): Promise<RankedThemesResponse> => {
       const params: Record<string, unknown> = {};
       if (strategy) params.strategy = strategy;
       if (maxTier != null) params.max_tier = maxTier;
       if (limit != null) params.limit = limit;
-      const { data } = await api.get<RankedThemesResponse>('/themes/ranked', { params });
+      const { data } = await api.get<RankedThemesResponse>('/themes/ranked', { params, signal });
       return data;
     },
     staleTime: 30_000,
@@ -314,8 +315,8 @@ export function useRankedThemes(strategy?: string, maxTier?: number, limit?: num
 export function useThemeDetail(id: string | undefined) {
   return useQuery({
     queryKey: queryKeys.themeDetail(id ?? ''),
-    queryFn: async (): Promise<ThemeDetailResponse> => {
-      const { data } = await api.get<ThemeDetailResponse>(`/themes/${id}`);
+    queryFn: async ({ signal }): Promise<ThemeDetailResponse> => {
+      const { data } = await api.get<ThemeDetailResponse>(`/themes/${id}`, { signal });
       return data;
     },
     enabled: !!id,
@@ -326,8 +327,8 @@ export function useThemeDetail(id: string | undefined) {
 export function useThemeMomentum() {
   return useQuery({
     queryKey: queryKeys.themeMomentum(),
-    queryFn: async (): Promise<NarrativeMomentumResponse> => {
-      const { data } = await api.get<NarrativeMomentumResponse>('/themes/momentum');
+    queryFn: async ({ signal }): Promise<NarrativeMomentumResponse> => {
+      const { data } = await api.get<NarrativeMomentumResponse>('/themes/momentum', { signal });
       return data;
     },
     staleTime: 15_000,
@@ -338,9 +339,10 @@ export function useThemeMomentum() {
 export function useThemeCatalysts(limit = 10, days = 7) {
   return useQuery({
     queryKey: queryKeys.themeCatalysts(limit, days),
-    queryFn: async (): Promise<MarketCatalystsResponse> => {
+    queryFn: async ({ signal }): Promise<MarketCatalystsResponse> => {
       const { data } = await api.get<MarketCatalystsResponse>('/themes/catalysts', {
         params: { limit, days },
+        signal,
       });
       return data;
     },
@@ -352,10 +354,13 @@ export function useThemeCatalysts(limit = 10, days = 7) {
 export function useThemeNarratives(id: string | undefined, runStatus?: string) {
   return useQuery({
     queryKey: queryKeys.themeNarratives(id ?? ''),
-    queryFn: async (): Promise<ThemeNarrativesResponse> => {
+    queryFn: async ({ signal }): Promise<ThemeNarrativesResponse> => {
       const params: Record<string, unknown> = {};
       if (runStatus) params.run_status = runStatus;
-      const { data } = await api.get<ThemeNarrativesResponse>(`/themes/${id}/narratives`, { params });
+      const { data } = await api.get<ThemeNarrativesResponse>(`/themes/${id}/narratives`, {
+        params,
+        signal,
+      });
       return data;
     },
     enabled: !!id,
@@ -367,8 +372,11 @@ export function useThemeNarratives(id: string | undefined, runStatus?: string) {
 export function useThemeNarrativeDetail(themeId: string | undefined, runId: string | undefined) {
   return useQuery({
     queryKey: queryKeys.themeNarrative(themeId ?? '', runId ?? ''),
-    queryFn: async (): Promise<NarrativeRunDetailResponse> => {
-      const { data } = await api.get<NarrativeRunDetailResponse>(`/themes/${themeId}/narratives/${runId}`);
+    queryFn: async ({ signal }): Promise<NarrativeRunDetailResponse> => {
+      const { data } = await api.get<NarrativeRunDetailResponse>(
+        `/themes/${themeId}/narratives/${runId}`,
+        { signal },
+      );
       return data;
     },
     enabled: !!themeId && !!runId,
@@ -380,10 +388,10 @@ export function useThemeNarrativeDetail(themeId: string | undefined, runId: stri
 export function useThemeNarrativeDocuments(themeId: string | undefined, runId: string | undefined, limit = 20) {
   return useQuery({
     queryKey: queryKeys.themeNarrativeDocuments(themeId ?? '', runId ?? ''),
-    queryFn: async (): Promise<NarrativeRunDocumentsResponse> => {
+    queryFn: async ({ signal }): Promise<NarrativeRunDocumentsResponse> => {
       const { data } = await api.get<NarrativeRunDocumentsResponse>(
         `/themes/${themeId}/narratives/${runId}/documents`,
-        { params: { limit } },
+        { params: { limit }, signal },
       );
       return data;
     },
@@ -396,8 +404,8 @@ export function useThemeNarrativeDocuments(themeId: string | undefined, runId: s
 export function useThemeMetrics(id: string | undefined) {
   return useQuery({
     queryKey: queryKeys.themeMetrics(id ?? ''),
-    queryFn: async (): Promise<ThemeMetricsResponse> => {
-      const { data } = await api.get<ThemeMetricsResponse>(`/themes/${id}/metrics`);
+    queryFn: async ({ signal }): Promise<ThemeMetricsResponse> => {
+      const { data } = await api.get<ThemeMetricsResponse>(`/themes/${id}/metrics`, { signal });
       return data;
     },
     enabled: !!id,
@@ -408,8 +416,8 @@ export function useThemeMetrics(id: string | undefined) {
 export function useThemeSentiment(id: string | undefined) {
   return useQuery({
     queryKey: queryKeys.themeSentiment(id ?? ''),
-    queryFn: async (): Promise<ThemeSentimentResponse> => {
-      const { data } = await api.get<ThemeSentimentResponse>(`/themes/${id}/sentiment`);
+    queryFn: async ({ signal }): Promise<ThemeSentimentResponse> => {
+      const { data } = await api.get<ThemeSentimentResponse>(`/themes/${id}/sentiment`, { signal });
       return data;
     },
     enabled: !!id,
@@ -420,14 +428,17 @@ export function useThemeSentiment(id: string | undefined) {
 export function useThemeDocuments(id: string | undefined, filters?: { platform?: string; limit?: number; offset?: number }) {
   return useQuery({
     queryKey: queryKeys.themeDocuments(id ?? '', filters as Record<string, unknown>),
-    queryFn: async (): Promise<ThemeDocumentsResponse> => {
+    queryFn: async ({ signal }): Promise<ThemeDocumentsResponse> => {
       const params: Record<string, unknown> = {};
       if (filters) {
         if (filters.platform) params.platform = filters.platform;
         if (filters.limit != null) params.limit = filters.limit;
         if (filters.offset != null) params.offset = filters.offset;
       }
-      const { data } = await api.get<ThemeDocumentsResponse>(`/themes/${id}/documents`, { params });
+      const { data } = await api.get<ThemeDocumentsResponse>(`/themes/${id}/documents`, {
+        params,
+        signal,
+      });
       return data;
     },
     enabled: !!id,
@@ -439,8 +450,8 @@ export function useThemeDocuments(id: string | undefined, filters?: { platform?:
 export function useThemeEvents(id: string | undefined) {
   return useQuery({
     queryKey: queryKeys.themeEvents(id ?? ''),
-    queryFn: async (): Promise<ThemeEventsResponse> => {
-      const { data } = await api.get<ThemeEventsResponse>(`/themes/${id}/events`);
+    queryFn: async ({ signal }): Promise<ThemeEventsResponse> => {
+      const { data } = await api.get<ThemeEventsResponse>(`/themes/${id}/events`, { signal });
       return data;
     },
     enabled: !!id,

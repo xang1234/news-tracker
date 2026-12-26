@@ -34,19 +34,37 @@ Usage:
     print(f"Bullish: {agg.bullish_ratio:.1%}, Velocity: {agg.sentiment_velocity}")
 """
 
-from src.sentiment.aggregation import (
-    AggregatedSentiment,
-    DocumentSentiment,
-    SentimentAggregator,
-)
-from src.sentiment.config import SentimentConfig
-from src.sentiment.emoji_lookup import (
-    EMOJI_SENTIMENT,
-    compute_emoji_modifier,
-    extract_emojis,
-    get_emoji_breakdown,
-)
-from src.sentiment.service import SentimentService
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from src.sentiment.aggregation import (
+        AggregatedSentiment,
+        DocumentSentiment,
+        SentimentAggregator,
+    )
+    from src.sentiment.config import SentimentConfig
+    from src.sentiment.emoji_lookup import (
+        EMOJI_SENTIMENT,
+        compute_emoji_modifier,
+        extract_emojis,
+        get_emoji_breakdown,
+    )
+    from src.sentiment.service import SentimentService
+
+_EXPORTS: dict[str, tuple[str, str]] = {
+    "SentimentConfig": ("src.sentiment.config", "SentimentConfig"),
+    "SentimentService": ("src.sentiment.service", "SentimentService"),
+    "AggregatedSentiment": ("src.sentiment.aggregation", "AggregatedSentiment"),
+    "DocumentSentiment": ("src.sentiment.aggregation", "DocumentSentiment"),
+    "SentimentAggregator": ("src.sentiment.aggregation", "SentimentAggregator"),
+    "EMOJI_SENTIMENT": ("src.sentiment.emoji_lookup", "EMOJI_SENTIMENT"),
+    "compute_emoji_modifier": ("src.sentiment.emoji_lookup", "compute_emoji_modifier"),
+    "extract_emojis": ("src.sentiment.emoji_lookup", "extract_emojis"),
+    "get_emoji_breakdown": ("src.sentiment.emoji_lookup", "get_emoji_breakdown"),
+}
 
 __all__ = [
     # Core service
@@ -62,3 +80,17 @@ __all__ = [
     "extract_emojis",
     "get_emoji_breakdown",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    target = _EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_path, attr_name = target
+    value = getattr(importlib.import_module(module_path), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
