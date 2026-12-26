@@ -11,3 +11,9 @@
 -- Built CONCURRENTLY so ingestion keeps writing during the build.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_documents_platform_author
     ON documents (platform, author_id);
+
+-- idx_documents_platform (platform), from 001, is a prefix of the index above,
+-- so every platform filter it served can use the new one. Dropped after the
+-- build so those filters always have an index, and so documents keeps the
+-- same number of indexes to maintain on each insert and non-HOT update.
+DROP INDEX CONCURRENTLY IF EXISTS idx_documents_platform;
