@@ -6,7 +6,7 @@ test runs the same assertions through both paths and compares:
 - in memory (always): the batched path makes the same skip, write, deactivate
   and refresh decisions as the per-edge loop, legacy guards and competes_with
   included;
-- on Postgres (integration, opt-in via ``GRAPH_SYNC_TEST_DATABASE_URL``): the
+- on Postgres (integration, opt-in via ``TEST_DATABASE_URL``): the
   batched SQL writes byte-identical node, support and edge rows, and several
   syncs running at once end where one sync ends. These tests only touch rows
   whose ids start with ``eqv_``.
@@ -15,7 +15,6 @@ test runs the same assertions through both paths and compares:
 from __future__ import annotations
 
 import asyncio
-import os
 import random
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -235,25 +234,6 @@ class TestBatchedDecisions:
 
 
 # -- Postgres: rows and concurrency (integration) ------------------------------
-
-DATABASE_URL = os.environ.get("GRAPH_SYNC_TEST_DATABASE_URL")
-
-
-@pytest.fixture
-async def pg():
-    if not DATABASE_URL:
-        pytest.skip("set GRAPH_SYNC_TEST_DATABASE_URL to a disposable database")
-    from src.storage.database import Database
-    from src.storage.migrations import apply_migrations
-
-    db = Database(database_url=DATABASE_URL)
-    await db.connect()
-    await apply_migrations(db)
-    try:
-        yield db
-    finally:
-        await db.execute("DELETE FROM causal_nodes WHERE node_id LIKE 'eqv\\_%'")
-        await db.close()
 
 
 async def _reset_and_seed(db, seed: int) -> GraphSyncService:

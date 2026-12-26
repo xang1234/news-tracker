@@ -402,3 +402,85 @@ class TestDriftReport:
         assert "theme_fragmentation" in VALID_DRIFT_TYPES
         assert "sentiment_calibration" in VALID_DRIFT_TYPES
         assert "cluster_stability" in VALID_DRIFT_TYPES
+
+
+# ── Skewed data on Postgres (integration) ────────────────────
+# Both checks lean on SQL (``ORDER BY RANDOM()``, ``= ANY(theme_ids)``), so these
+# run against a real database, in a scratch schema of their own.
+
+
+def _vec(values: np.ndarray) -> str:
+    return "[" + ",".join(f"{x:.6f}" for x in values) + "]"
+
+
+@pytest.fixture
+async def drift_db(pg_url):
+    """An asyncpg connection whose ``documents``/``themes`` are scratch tables."""
+    import asyncpg
+
+    conn = await asyncpg.connect(pg_url)
+    await conn.execute(
+        "CREATE EXTENSION IF NOT EXISTS vector; "
+        "DROP SCHEMA IF EXISTS eqv_drift CASCADE; CREATE SCHEMA eqv_drift; "
+        "SET search_path = eqv_drift, public; "
+        "CREATE TABLE documents (embedding vector(768), fetched_at timestamptz, theme_ids text[]); "
+        "CREATE TABLE themes (theme_id text, centroid vector(768), deleted_at timestamptz)"
+    )
+    try:
+        yield conn
+    finally:
+        await conn.execute("DROP SCHEMA eqv_drift CASCADE")
+        await conn.close()
+
+
+async def _insert_docs(conn, rows: list[tuple[str, float, list[str] | None]]) -> None:
+    await conn.executemany(
+        "INSERT INTO documents VALUES ($1::vector, now() - $2::float8 * interval '1 hour', $3)",
+        rows,
+    )
+
+
+@pytest.mark.integration
+class TestDriftOnSkewedPostgres:
+    async def test_baseline_sample_ignores_insertion_order(self, drift_db):
+        """Baseline norms rise 1 → 3 in insertion order; a fair sample still averages ~2."""
+        rng = np.random.default_rng(0)
+        rows = []
+        for i in range(1000):  # oldest first: 29 days ago → 2 days ago
+            e = rng.normal(size=768)
+            rows.append((_vec(e * (1 + 2 * i / 1000) / np.linalg.norm(e)), 696 - i * 0.648, None))
+        for _ in range(50):
+            e = rng.normal(size=768)
+            rows.append((_vec(e * 2 / np.linalg.norm(e)), 12.0, None))
+        await _insert_docs(drift_db, rows)
+
+        result = await DriftService(
+            drift_db, DriftConfig(embedding_sample_size=200)
+        ).check_embedding_drift()
+
+        assert result.metadata["baseline_count"] == 200
+        # A sample of the first 200 rows inserted would average ~1.2.
+        assert result.metadata["baseline_mean_norm"] == pytest.approx(2.0, abs=0.2)
+
+    async def test_theme_listed_twice_on_a_doc_counts_it_once(self, drift_db):
+        rng = np.random.default_rng(1)
+        centroid = rng.normal(size=768)
+        rows = []
+        for i in range(20):  # 10 docs near the centroid, 10 far from it
+            doc = _vec(centroid + rng.normal(size=768) * (0.05 if i < 10 else 0.6))
+            rows.append((doc, 24.0, ["t_once"]))
+            rows.append((doc, 24.0, ["t_twice", "t_twice"] if i < 10 else ["t_twice"]))
+        await _insert_docs(drift_db, rows)
+        await drift_db.executemany(
+            "INSERT INTO themes VALUES ($1, $2::vector, NULL)",
+            [("t_once", _vec(centroid)), ("t_twice", _vec(centroid))],
+        )
+
+        result = await DriftService(drift_db).check_cluster_stability()
+
+        assert result.metadata["themes_checked"] == 2
+        assert result.metadata["max_distance"] == pytest.approx(
+            result.metadata["min_distance"], abs=1e-6
+        )
+        # The far docs move the mean enough that double-counting the near ones would show.
+        assert result.value > 1e-3
