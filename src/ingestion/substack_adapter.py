@@ -15,6 +15,7 @@ import asyncio
 import html
 import logging
 import re
+from collections import deque
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -97,25 +98,35 @@ class SubstackAdapter(BaseAdapter):
         """
         async with httpx.AsyncClient(timeout=30.0) as client:
             # Feeds download concurrently (the rate limiter still spaces the
-            # requests); entries are yielded in configured publication order.
-            feeds = await asyncio.gather(
-                *(self._fetch_feed(client, name, slug) for slug, name, _ in self._publications)
+            # requests); each is yielded, in configured publication order, as
+            # soon as it and the ones before it have landed.
+            pending = deque(
+                (slug, name, asyncio.create_task(self._fetch_feed(client, name, slug)))
+                for slug, name, _ in self._publications
             )
-            for (slug, name, _description), feed in zip(self._publications, feeds, strict=True):
-                if feed is None:
-                    continue
+            try:
+                while pending:
+                    slug, name, fetching = pending.popleft()
+                    feed = await fetching
+                    if feed is None:
+                        continue
 
-                # Yield entries
-                entries = feed.get("entries", [])
-                for entry in entries[:10]:  # Limit per feed
-                    yield {
-                        "publication_slug": slug,
-                        "publication_name": name,
-                        "entry": entry,
-                        "client": client,
-                    }
+                    # Yield entries
+                    entries = feed.get("entries", [])
+                    for entry in entries[:10]:  # Limit per feed
+                        yield {
+                            "publication_slug": slug,
+                            "publication_name": name,
+                            "entry": entry,
+                            "client": client,
+                        }
 
-                logger.debug(f"Fetched {len(entries)} articles from {name}")
+                    logger.debug(f"Fetched {len(entries)} articles from {name}")
+            finally:
+                leftovers = [task for _, _, task in pending]
+                for task in leftovers:
+                    task.cancel()  # publications not reached before an early close
+                await asyncio.gather(*leftovers, return_exceptions=True)
 
     async def _fetch_feed(self, client: httpx.AsyncClient, name: str, slug: str) -> Any:
         """Download and parse one publication's RSS feed; ``None`` on failure."""
