@@ -283,40 +283,43 @@ async def get_entity_documents(
     start = time.perf_counter()
 
     try:
-        docs = await doc_repo.get_documents_by_entity(
+        docs = await doc_repo.list_documents_by_entity(
             entity_type=entity_type,
             entity_normalized=normalized,
             limit=limit,
+            offset=offset,
+            platform=platform,
         )
-
-        # Apply platform filter and offset in Python (containment query doesn't support these)
-        if platform:
-            docs = [d for d in docs if d.platform == platform]
-        page = docs[offset : offset + limit]
 
         items = [
             ThemeDocumentItem(
-                document_id=d.id,
-                platform=d.platform if d.platform else None,
-                title=d.title,
-                content_preview=d.content[:300] if d.content else None,
-                url=d.url,
-                author_name=d.author_name,
-                tickers=d.tickers_mentioned,
-                authority_score=d.authority_score,
-                sentiment_label=(d.sentiment.get("overall_label") if d.sentiment else None),
-                sentiment_confidence=(
-                    d.sentiment.get("overall_confidence") if d.sentiment else None
+                document_id=d["id"],
+                platform=d["platform"] if d.get("platform") else None,
+                title=d.get("title"),
+                content_preview=d.get("content_preview"),
+                url=d.get("url"),
+                author_name=d.get("author_name"),
+                tickers=d.get("tickers") or [],
+                authority_score=d.get("authority_score"),
+                sentiment_label=(
+                    d["sentiment"].get("overall_label")
+                    if isinstance(d.get("sentiment"), dict)
+                    else None
                 ),
-                timestamp=d.timestamp.isoformat() if d.timestamp else None,
+                sentiment_confidence=(
+                    d["sentiment"].get("overall_confidence")
+                    if isinstance(d.get("sentiment"), dict)
+                    else None
+                ),
+                timestamp=d["timestamp"].isoformat() if d.get("timestamp") else None,
             )
-            for d in page
+            for d in docs
         ]
 
         latency_ms = (time.perf_counter() - start) * 1000
         return ThemeDocumentsResponse(
             documents=items,
-            total=len(docs),
+            total=len(items),
             theme_id=f"{entity_type}:{normalized}",
             latency_ms=round(latency_ms, 2),
         )

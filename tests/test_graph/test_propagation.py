@@ -341,6 +341,86 @@ class TestGetDownstreamEdges:
         assert call_args[0][2] == 3
 
 
+# ── Batch propagation over a prefetched adjacency ───────
+
+
+def _cte_rows(edges: dict[str, list[tuple[str, str, float]]], source: str, max_depth: int):
+    """Rows main's ``get_downstream_edges`` CTE returns: every simple path, by depth."""
+    rows, paths = [], [[source]]
+    for depth in range(1, max_depth + 1):
+        next_paths = []
+        for path in paths:
+            for target, relation, confidence in edges.get(path[-1], ()):
+                if depth > 1 and target in path:
+                    continue
+                rows.append(
+                    {
+                        "source": path[-1],
+                        "target": target,
+                        "relation": relation,
+                        "confidence": confidence,
+                        "depth": depth,
+                    }
+                )
+                next_paths.append([*path, target])
+        paths = next_paths
+    return rows
+
+
+# Diamond (A→B, A→C→B), a cycle back to the source (C→A), and a node one
+# hop past the propagation depth (F→G, four hops out).
+_GRAPH = {
+    "A": [("B", "depends_on", 1.0), ("C", "drives", 0.9)],
+    "B": [("E", "depends_on", 0.7)],
+    "C": [("A", "blocks", 1.0), ("B", "supplies_to", 1.0), ("D", "competes_with", 0.8)],
+    "D": [("E", "drives", 1.0)],
+    "E": [("F", "depends_on", 1.0)],
+    "F": [("G", "depends_on", 1.0)],
+}
+
+
+class TestPropagateFromAdjacency:
+    @pytest.mark.asyncio
+    async def test_matches_propagate_on_same_graph(self, propagation, mock_database):
+        mock_database.fetch.return_value = _cte_rows(_GRAPH, "A", 3)
+        expected = await propagation.propagate("A", 0.5)
+
+        assert set(expected) == {"B", "C", "D", "E", "F"}
+        assert propagation.propagate_from_adjacency(_GRAPH, "A", 0.5) == expected
+
+    def test_shared_adjacency_does_not_extend_depth(self, propagation):
+        # X→D puts D's out-edges in an adjacency fetched for both A and X; A
+        # must still stop three hops out.
+        chain = {
+            "A": [("B", "depends_on", 1.0)],
+            "B": [("C", "depends_on", 1.0)],
+            "C": [("D", "depends_on", 1.0)],
+            "D": [("E", "depends_on", 1.0)],
+            "X": [("D", "depends_on", 1.0)],
+        }
+
+        impacts = propagation.propagate_from_adjacency(chain, "A", -0.5)
+
+        assert {node: impact.depth for node, impact in impacts.items()} == {
+            "B": 1,
+            "C": 2,
+            "D": 3,
+        }
+
+    @pytest.mark.asyncio
+    async def test_load_clamps_depth_to_traversal_limit(self, mock_database):
+        config = GraphConfig(propagation_max_depth=3, max_traversal_depth=2)
+        propagation = SentimentPropagation(CausalGraph(mock_database, config=config), config)
+        mock_database.fetch.return_value = [
+            {"source": "A", "target": "B", "relation": "drives", "confidence": 1.0},
+        ]
+
+        adjacency = await propagation.load_downstream_adjacency(["A"])
+
+        assert adjacency == {"A": [("B", "drives", 1.0)]}
+        assert mock_database.fetch.call_args[0][1:] == (["A"], 2)
+
+
 # ── Edge Weight Lookup ──────────────────────────────────
 
 

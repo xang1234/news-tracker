@@ -535,6 +535,59 @@ class GraphRepository:
             )
         return [_row_to_node(r) for r in rows]
 
+    async def filter_nodes_by_type(self, node_ids: list[str], node_type: str) -> set[str]:
+        """Return the subset of ``node_ids`` that exist with ``node_type``."""
+        if not node_ids:
+            return set()
+        rows = await self._db.fetch(
+            "SELECT node_id FROM causal_nodes WHERE node_id = ANY($1::text[]) AND node_type = $2",
+            node_ids,
+            node_type,
+        )
+        return {row["node_id"] for row in rows}
+
+    async def get_downstream_adjacency(
+        self, node_ids: list[str], max_depth: int
+    ) -> dict[str, list[tuple[str, str, float]]]:
+        """Outgoing edges of every node within ``max_depth - 1`` hops of ``node_ids``.
+
+        That is every edge a BFS of ``max_depth`` levels from any of
+        ``node_ids`` can walk, in one query. ``UNION`` dedups the frontier, so
+        diamonds and cycles add no rows. Edges come back in primary-key order,
+        which makes BFS first-arrival ties deterministic.
+
+        Returns:
+            Dict mapping source node_id to its (target, relation, confidence) edges.
+        """
+        if not node_ids or max_depth <= 0:
+            return {}
+        rows = await self._db.fetch(
+            """
+            WITH RECURSIVE frontier(node_id, depth) AS (
+                SELECT unnest($1::text[]), 0
+
+                UNION
+
+                SELECT e.target, f.depth + 1
+                FROM frontier f
+                JOIN causal_edges e ON e.source = f.node_id
+                WHERE f.depth < $2 - 1
+            )
+            SELECT e.source, e.target, e.relation, e.confidence
+            FROM causal_edges e
+            WHERE e.source IN (SELECT node_id FROM frontier)
+            ORDER BY e.source, e.target, e.relation
+            """,
+            node_ids,
+            max_depth,
+        )
+        adjacency: dict[str, list[tuple[str, str, float]]] = {}
+        for row in rows:
+            adjacency.setdefault(row["source"], []).append(
+                (row["target"], row["relation"], row["confidence"])
+            )
+        return adjacency
+
     async def get_subgraph(self, node_id: str, depth: int = 2) -> dict[str, Any]:
         """Extract a local subgraph around a node.
 

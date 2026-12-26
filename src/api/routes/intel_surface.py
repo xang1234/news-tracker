@@ -364,6 +364,42 @@ active_read_model AS (
 )
 """
 
+_ASSERTION_DEDUPE_ID = "COALESCE(NULLIF(payload->>'assertion_id', ''), object_id)"
+_CLAIM_DEDUPE_ID = "COALESCE(NULLIF(payload->>'claim_id', ''), object_id)"
+
+
+def _with_matching_version(dedupe_id: str, object_type: str, predicate: str) -> str:
+    """``AND`` clause keeping only dedupe IDs that have a published version matching ``predicate``.
+
+    List filters apply to each ID's *latest* version, which forced deduping every
+    published row first. Any ID whose latest version matches has *a* matching
+    version, so this pre-filter never drops a result, and it lets migration 048's
+    expression indexes drive the read instead of a full scan.
+    """
+    return (
+        f" AND {dedupe_id} IN ("
+        f"SELECT {dedupe_id} FROM intel_pub.read_model"
+        f" WHERE object_type = '{object_type}' AND publish_state = 'published'"
+        f" AND {predicate})"
+    )
+
+
+def _claim_references_assertion(assertion_param: str, embedded_param: str) -> str:
+    """Claim-payload test for links to an assertion, in forms migration 048 indexes.
+
+    ``links @>`` matches the per-element ``link->>'assertion_id'`` scan for the
+    string IDs assertions carry.
+    """
+    return f"""(
+        payload->>'assertion_id' = {assertion_param}
+        OR payload->>'linked_assertion_id' = {assertion_param}
+        OR payload->'assertion_ids' ? {assertion_param}
+        OR payload->'links' @> jsonb_build_array(
+            jsonb_build_object('assertion_id', {assertion_param}::text)
+        )
+        OR {_CLAIM_DEDUPE_ID} = ANY({embedded_param}::text[])
+    )"""
+
 
 def _row_to_assertion_response(row, payload: dict[str, Any]) -> AssertionResponse | None:
     """Map a published assertion object to API response shape."""
@@ -627,11 +663,13 @@ async def _list_assertions_impl(
 
     if concept_id is not None:
         param_idx = len(base_params) + len(latest_params) + 1
-        latest_conditions.append(
+        concept_match = (
             f"(payload->>'subject_concept_id' = ${param_idx} "
             f"OR payload->>'object_concept_id' = ${param_idx})"
         )
+        latest_conditions.append(concept_match)
         latest_params.append(concept_id)
+        base_where += _with_matching_version(_ASSERTION_DEDUPE_ID, "assertion", concept_match)
     if predicate is not None:
         param_idx = len(base_params) + len(latest_params) + 1
         latest_conditions.append(f"payload->>'predicate' = ${param_idx}")
@@ -651,8 +689,7 @@ async def _list_assertions_impl(
         f"""
         WITH {_ACTIVE_READ_MODEL_CTE},
         all_versions AS (
-            SELECT *,
-                   COALESCE(NULLIF(payload->>'assertion_id', ''), object_id) AS assertion_dedupe_id
+            SELECT *, {_ASSERTION_DEDUPE_ID} AS assertion_dedupe_id
             FROM active_read_model
             WHERE {base_where}
         ),
@@ -675,8 +712,7 @@ async def _list_assertions_impl(
         f"""
         WITH {_ACTIVE_READ_MODEL_CTE},
         all_versions AS (
-            SELECT *,
-                   COALESCE(NULLIF(payload->>'assertion_id', ''), object_id) AS assertion_dedupe_id
+            SELECT *, {_ASSERTION_DEDUPE_ID} AS assertion_dedupe_id
             FROM active_read_model
             WHERE {base_where}
         ),
@@ -820,7 +856,7 @@ async def get_assertion_detail(
     embedded_ids = set(_extract_assertion_claim_ids(payload))
 
     claim_rows = await db.fetch(
-        """
+        f"""
         WITH active_read_model AS (
             SELECT rm.*
             FROM intel_pub.read_model rm
@@ -834,17 +870,7 @@ async def get_assertion_detail(
             FROM active_read_model
             WHERE object_type = 'claim'
               AND publish_state = 'published'
-              AND (
-                    payload->>'assertion_id' = $1
-                    OR payload->>'linked_assertion_id' = $1
-                    OR COALESCE(payload->'assertion_ids', '[]'::jsonb) ? $1
-                    OR EXISTS (
-                        SELECT 1
-                        FROM jsonb_array_elements(COALESCE(payload->'links', '[]'::jsonb)) AS link
-                        WHERE link->>'assertion_id' = $1
-                    )
-                    OR COALESCE(NULLIF(payload->>'claim_id', ''), object_id) = ANY($2::text[])
-                  )
+              AND {_claim_references_assertion("$1", "$2")}
         ),
         latest AS (
             SELECT DISTINCT ON (claim_dedupe_id) *
@@ -946,8 +972,10 @@ async def _list_claims_impl(assertion_id, lane, source_id, claim_status, limit, 
         latest_params.append(lane)
     if source_id is not None:
         param_idx = len(base_params) + len(latest_params) + 1
-        latest_conditions.append(f"payload->>'source_id' = ${param_idx}")
+        source_match = f"payload->>'source_id' = ${param_idx}"
+        latest_conditions.append(source_match)
         latest_params.append(source_id)
+        base_where += _with_matching_version(_CLAIM_DEDUPE_ID, "claim", source_match)
     if claim_status is not None:
         param_idx = len(base_params) + len(latest_params) + 1
         latest_conditions.append(f"payload->>'status' = ${param_idx}")
@@ -980,21 +1008,9 @@ async def _list_claims_impl(assertion_id, lane, source_id, claim_status, limit, 
 
     if assertion_id is not None:
         assertion_idx = len(base_params) + len(latest_params) + 1
-        embedded_idx = assertion_idx + 1
-        latest_conditions.append(
-            f"""(
-                payload->>'assertion_id' = ${assertion_idx}
-                OR payload->>'linked_assertion_id' = ${assertion_idx}
-                OR COALESCE(payload->'assertion_ids', '[]'::jsonb) ? ${assertion_idx}
-                OR EXISTS (
-                    SELECT 1
-                    FROM jsonb_array_elements(COALESCE(payload->'links', '[]'::jsonb)) AS link
-                    WHERE link->>'assertion_id' = ${assertion_idx}
-                )
-                OR COALESCE(NULLIF(payload->>'claim_id', ''), object_id)
-                    = ANY(${embedded_idx}::text[])
-            )"""
-        )
+        assertion_match = _claim_references_assertion(f"${assertion_idx}", f"${assertion_idx + 1}")
+        latest_conditions.append(assertion_match)
+        base_where += _with_matching_version(_CLAIM_DEDUPE_ID, "claim", assertion_match)
         latest_params.append(assertion_id)
         latest_params.append(list(embedded_claim_ids))
 
@@ -1004,8 +1020,7 @@ async def _list_claims_impl(assertion_id, lane, source_id, claim_status, limit, 
         f"""
         WITH {_ACTIVE_READ_MODEL_CTE},
         all_versions AS (
-            SELECT *,
-                   COALESCE(NULLIF(payload->>'claim_id', ''), object_id) AS claim_dedupe_id
+            SELECT *, {_CLAIM_DEDUPE_ID} AS claim_dedupe_id
             FROM active_read_model
             WHERE {base_where}
         ),
@@ -1028,8 +1043,7 @@ async def _list_claims_impl(assertion_id, lane, source_id, claim_status, limit, 
         f"""
         WITH {_ACTIVE_READ_MODEL_CTE},
         all_versions AS (
-            SELECT *,
-                   COALESCE(NULLIF(payload->>'claim_id', ''), object_id) AS claim_dedupe_id
+            SELECT *, {_CLAIM_DEDUPE_ID} AS claim_dedupe_id
             FROM active_read_model
             WHERE {base_where}
         ),

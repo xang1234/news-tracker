@@ -14,6 +14,7 @@ from src.themes.repository import (
     _parse_centroid,
     _row_to_metrics,
     _row_to_theme,
+    _TTLCache,
 )
 from src.themes.schemas import Theme, ThemeMetrics
 
@@ -866,6 +867,165 @@ class TestRowToMetrics:
         assert metrics.sentiment_score is None
         assert metrics.velocity is None
         assert metrics.bullish_ratio is None
+
+
+# ── Slim Projections, Batching & Bounded Cache Tests ─────────
+
+
+class TestSlimProjectionsAndBatching:
+    """Tests for include_centroid=False, get_by_ids, and get_latest_metrics_batch."""
+
+    @pytest.mark.asyncio
+    async def test_get_all_without_centroid_omits_centroid_column(
+        self,
+        mock_database: AsyncMock,
+        sample_db_row: dict,
+    ) -> None:
+        slim_row = {k: v for k, v in sample_db_row.items() if k != "centroid"}
+        mock_database.fetch.return_value = [slim_row]
+        repo = ThemeRepository(mock_database)
+
+        themes = await repo.get_all(limit=50, include_centroid=False)
+
+        sql = mock_database.fetch.call_args[0][0]
+        assert "SELECT *" not in sql
+        assert "centroid" not in sql
+        assert len(themes) == 1
+        assert themes[0].theme_id == sample_db_row["theme_id"]
+        assert themes[0].centroid.size == 0
+
+    @pytest.mark.asyncio
+    async def test_get_by_id_without_centroid_omits_centroid_column(
+        self,
+        mock_database: AsyncMock,
+        sample_db_row: dict,
+    ) -> None:
+        slim_row = {k: v for k, v in sample_db_row.items() if k != "centroid"}
+        mock_database.fetchrow.return_value = slim_row
+        repo = ThemeRepository(mock_database)
+
+        theme = await repo.get_by_id("theme_a1b2c3d4e5f6", include_centroid=False)
+
+        sql = mock_database.fetchrow.call_args[0][0]
+        assert "SELECT *" not in sql
+        assert "centroid" not in sql
+        assert theme is not None
+        assert theme.centroid.size == 0
+
+    @pytest.mark.asyncio
+    async def test_get_by_ids_batches_without_centroid(
+        self,
+        mock_database: AsyncMock,
+        sample_db_row: dict,
+    ) -> None:
+        slim_row = {k: v for k, v in sample_db_row.items() if k != "centroid"}
+        mock_database.fetch.return_value = [slim_row]
+        repo = ThemeRepository(mock_database)
+
+        result = await repo.get_by_ids(
+            ["theme_a1b2c3d4e5f6", "theme_missing"], include_centroid=False
+        )
+
+        assert list(result.keys()) == ["theme_a1b2c3d4e5f6"]
+        sql = mock_database.fetch.call_args[0][0]
+        assert "theme_id = ANY($1::text[])" in sql
+        assert "centroid" not in sql
+
+    @pytest.mark.asyncio
+    async def test_get_by_ids_includes_centroid_by_default(
+        self,
+        mock_database: AsyncMock,
+        sample_db_row: dict,
+    ) -> None:
+        """Like get_by_id and get_all, the bulk getter returns full themes by default."""
+        mock_database.fetch.return_value = [sample_db_row]
+        repo = ThemeRepository(mock_database)
+
+        result = await repo.get_by_ids(["theme_a1b2c3d4e5f6"])
+
+        assert result["theme_a1b2c3d4e5f6"].centroid.shape == (768,)
+
+    @pytest.mark.asyncio
+    async def test_get_by_ids_empty_skips_db(self, mock_database: AsyncMock) -> None:
+        repo = ThemeRepository(mock_database)
+        assert await repo.get_by_ids([]) == {}
+        mock_database.fetch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_get_latest_metrics_batch_single_distinct_on_query(
+        self,
+        mock_database: AsyncMock,
+        sample_metrics_row: dict,
+    ) -> None:
+        row2 = {**sample_metrics_row, "theme_id": "theme_other", "volume_zscore": 3.1}
+        mock_database.fetch.return_value = [sample_metrics_row, row2]
+        repo = ThemeRepository(mock_database)
+
+        result = await repo.get_latest_metrics_batch(
+            ["theme_a1b2c3d4e5f6", "theme_other"],
+            start=date(2025, 6, 14),
+            end=date(2025, 6, 15),
+        )
+
+        assert set(result.keys()) == {"theme_a1b2c3d4e5f6", "theme_other"}
+        assert result["theme_other"].volume_zscore == pytest.approx(3.1)
+        sql = mock_database.fetch.call_args[0][0]
+        assert "DISTINCT ON (theme_id)" in sql
+        assert "theme_id = ANY($1::text[])" in sql
+        assert "ORDER BY theme_id, date DESC" in sql
+
+    @pytest.mark.asyncio
+    async def test_get_latest_metrics_batch_empty_skips_db(self, mock_database: AsyncMock) -> None:
+        repo = ThemeRepository(mock_database)
+        result = await repo.get_latest_metrics_batch([], date(2025, 6, 1), date(2025, 6, 2))
+        assert result == {}
+        mock_database.fetch.assert_not_called()
+
+
+class TestTTLCacheBounds:
+    """Tests for bounded LRU+TTL eviction on _TTLCache."""
+
+    def test_lru_eviction_caps_maxsize(self) -> None:
+        cache = _TTLCache(ttl=600.0, maxsize=3)
+        vec = np.ones(4, dtype=np.float32)
+
+        cache.put("a", vec)
+        cache.put("b", vec)
+        cache.put("c", vec)
+        # Access 'a' so 'b' becomes least-recently-used
+        assert cache.get("a") is not None
+
+        cache.put("d", vec)
+        assert len(cache) == 3
+        assert cache.get("b") is None
+        assert cache.get("a") is not None
+        assert cache.get("c") is not None
+        assert cache.get("d") is not None
+
+    def test_expired_entries_evicted_on_put_under_churn(self) -> None:
+        cache = _TTLCache(ttl=0.01, maxsize=500)
+        vec = np.ones(8, dtype=np.float32)
+
+        for i in range(100):
+            cache.put(f"old_{i}", vec)
+        assert len(cache) == 100
+
+        time.sleep(0.02)
+        cache.put("fresh", vec)
+        assert len(cache) == 1
+        assert cache.get("fresh") is not None
+
+    def test_high_churn_20k_keys_never_exceeds_maxsize(self) -> None:
+        cache = _TTLCache(ttl=600.0, maxsize=1_000)
+        vec = np.zeros(16, dtype=np.float32)
+
+        for i in range(20_000):
+            cache.put(f"theme_{i}", vec)
+            assert len(cache) <= 1_000
+
+        assert len(cache) == 1_000
+        assert cache.get("theme_0") is None
+        assert cache.get("theme_19999") is not None
 
 
 @pytest.mark.asyncio

@@ -22,6 +22,7 @@ def mock_doc_repo():
     repo.get_trending_entities = AsyncMock(return_value=[])
     repo.get_cooccurring_entities = AsyncMock(return_value=[])
     repo.get_documents_by_entity = AsyncMock(return_value=[])
+    repo.list_documents_by_entity = AsyncMock(return_value=[])
     repo.merge_entity = AsyncMock(return_value=0)
     # _db for direct queries in stats endpoint
     repo._db = AsyncMock()
@@ -455,3 +456,51 @@ class TestMergeEntity:
             json={"to_type": "TICKER", "to_normalized": "NVDA"},
         )
         assert resp.status_code == 500
+
+
+# ── GET /entities/{type}/{normalized}/documents ──
+
+
+class TestEntityDocuments:
+    """Tests for slim projection and SQL pagination on entity documents."""
+
+    @patch("src.api.routes.entities._get_settings")
+    def test_pagination_pushes_offset_and_platform_to_sql(
+        self, mock_settings, client, mock_doc_repo
+    ):
+        mock_settings.return_value = MagicMock(ner_enabled=True)
+        mock_doc_repo.list_documents_by_entity.return_value = [
+            {
+                "id": "doc_page2_1",
+                "platform": "twitter",
+                "title": "NVDA supply check",
+                "content_preview": "HBM3E allocation tightening.",
+                "url": "https://example.com/1",
+                "author_name": "Analyst",
+                "tickers": ["NVDA"],
+                "authority_score": 0.9,
+                "sentiment": {
+                    "overall_label": "positive",
+                    "overall_confidence": 0.88,
+                },
+                "timestamp": datetime(2026, 2, 5, 10, 0, 0, tzinfo=UTC),
+            }
+        ]
+
+        # Regression: previously offset >= limit always returned [] after LIMIT $2
+        resp = client.get("/entities/COMPANY/NVIDIA/documents?platform=twitter&limit=2&offset=10")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 1
+        assert data["theme_id"] == "COMPANY:NVIDIA"
+        assert data["documents"][0]["document_id"] == "doc_page2_1"
+        assert data["documents"][0]["sentiment_label"] == "positive"
+        assert data["documents"][0]["sentiment_confidence"] == 0.88
+        mock_doc_repo.list_documents_by_entity.assert_awaited_once_with(
+            entity_type="COMPANY",
+            entity_normalized="NVIDIA",
+            limit=2,
+            offset=10,
+            platform="twitter",
+        )
+        mock_doc_repo.get_documents_by_entity.assert_not_called()
