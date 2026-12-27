@@ -114,6 +114,15 @@ class ScoringConfig(BaseSettings):
         le=120.0,
         description="Timeout in seconds for LLM API calls",
     )
+    interactive_llm_deadline: float = Field(
+        default=15.0,
+        gt=0.0,
+        description=(
+            "Total seconds a user-facing LLM call (briefing, Q&A) may take, SDK retries "
+            "included. Keep it below request_timeout_seconds so a stuck provider yields "
+            "the templated fallback instead of a 504."
+        ),
+    )
 
     @property
     def cache_ttl_seconds(self) -> int:

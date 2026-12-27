@@ -48,7 +48,9 @@ class CitedQAService:
 
         self._retrieval = retrieval_service
         self._config = config or QAConfig()
-        self._llm = llm or JsonLLMClient(scoring_config, name="cited_qa")
+        self._llm = llm or JsonLLMClient(
+            scoring_config, name="cited_qa", deadline=scoring_config.interactive_llm_deadline
+        )
 
     async def answer(self, question: str) -> CitedAnswer:
         """Answer ``question`` with cited segments, or refuse if grounding is thin."""

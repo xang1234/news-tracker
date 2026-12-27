@@ -10,6 +10,7 @@ so each feature owns only its prompt and its parsing.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -33,12 +34,15 @@ class JsonLLMClient:
         *,
         name: str,
         breaker: GenericCircuitBreaker | None = None,
+        deadline: float | None = None,
     ) -> None:
         from src.scoring.circuit_breaker import GenericCircuitBreaker
 
         self._config = config
         self._name = name
         self._client: Any = None
+        # Total budget per call, retries included; None leaves only the SDK timeout.
+        self._deadline = deadline
         self._breaker = breaker or GenericCircuitBreaker(
             failure_threshold=config.circuit_failure_threshold,
             recovery_timeout=config.circuit_recovery_timeout,
@@ -78,16 +82,19 @@ class JsonLLMClient:
 
         async def _call() -> dict[str, Any] | None:
             client = self._get_client()
-            response = await client.chat.completions.create(
-                model=self._config.openai_model,
-                messages=[{"role": "user", "content": prompt}],
-                response_format={"type": "json_object"},
-            )
+            # Inside the breaker call, so a missed deadline counts as a failure
+            # and cancels the request instead of leaving it running.
+            async with asyncio.timeout(self._deadline):
+                response = await client.chat.completions.create(
+                    model=self._config.openai_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    response_format={"type": "json_object"},
+                )
             content = response.choices[0].message.content
             return json.loads(content) if content else None
 
         try:
             return await self._breaker.call(_call)
         except Exception as e:  # breaker open, API error, bad JSON — degrade
-            logger.warning("JSON LLM call failed", name=self._name, error=str(e))
+            logger.warning("JSON LLM call failed", name=self._name, error=str(e) or repr(e))
             return None

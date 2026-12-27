@@ -43,7 +43,8 @@ class GenericCircuitBreaker:
     - CLOSED: Calls pass through. Consecutive failures tracked.
     - OPEN: Calls rejected with CircuitOpenError. After recovery_timeout,
       moves to HALF_OPEN.
-    - HALF_OPEN: Single probe call allowed. Success → CLOSED, failure → OPEN.
+    - HALF_OPEN: Single probe call allowed; concurrent calls are rejected until
+      it settles. Success → CLOSED, failure → OPEN.
 
     Args:
         failure_threshold: Consecutive failures before opening circuit.
@@ -103,11 +104,20 @@ class GenericCircuitBreaker:
                 )
             else:
                 raise CircuitOpenError(f"Circuit breaker {self._name} is OPEN")
+        elif self._state == CircuitState.HALF_OPEN:
+            # One probe at a time: the call that moved us to HALF_OPEN is it.
+            raise CircuitOpenError(f"Circuit breaker {self._name} is HALF_OPEN (probe in flight)")
 
         try:
             result = await fn(*args, **kwargs)
         except Exception:
             self._record_failure()
+            raise
+        except BaseException:
+            # A cancelled probe proved nothing; reopen so the next call probes again
+            # instead of leaving the breaker stuck in HALF_OPEN.
+            if self._state == CircuitState.HALF_OPEN:
+                self._state = CircuitState.OPEN
             raise
 
         # Success path
