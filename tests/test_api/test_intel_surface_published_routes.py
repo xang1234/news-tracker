@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -408,31 +410,22 @@ class _FakeDB:
             ]
             return self._dedupe_latest(rows, self._claim_key)
 
-        if "assertion_dedupe_id" in query:
-            rows = self._filtered_assertions(query, params)
-            if "LIMIT $" in query:
-                limit, offset = int(params[-2]), int(params[-1])
-                rows = rows[offset : offset + limit]
-            return rows
-
-        if "claim_dedupe_id" in query:
-            rows = self._filtered_claims(query, params)
-            if "LIMIT $" in query:
-                limit, offset = int(params[-2]), int(params[-1])
-                rows = rows[offset : offset + limit]
-            return rows
+        # List routes: one query returns the total on every row of the page,
+        # or one row with no read-model columns when the page is empty.
+        if "total_count" in query:
+            if params[0] == "assertion":
+                rows = self._filtered_assertions(query, params)
+            else:
+                rows = self._filtered_claims(query, params)
+            limit, offset = int(params[-2]), int(params[-1])
+            page = [{**r, "total_count": len(rows)} for r in rows[offset : offset + limit]]
+            return page or [{"total_count": len(rows), "object_id": None}]
 
         return []
 
     async def fetchrow(self, query: str, *params):
         if "intel_pub.read_model" not in query:
             return None
-
-        if "SELECT count(*) AS cnt" in query and "assertion_dedupe_id" in query:
-            return {"cnt": len(self._filtered_assertions(query, params))}
-
-        if "SELECT count(*) AS cnt" in query and "claim_dedupe_id" in query:
-            return {"cnt": len(self._filtered_claims(query, params))}
 
         if "SELECT payload" in query and "object_type = 'assertion'" in query:
             assertion_id = params[0]
@@ -681,3 +674,76 @@ def test_row_to_claim_response_maps_numeric_fields() -> None:
     assert resp.unit == "USD"
     assert resp.period == "2026"
     assert resp.modality == "guided"
+
+
+@pytest.mark.integration
+async def test_fetch_latest_page_sql_filters_latest_versions_on_postgres(pg) -> None:
+    """The page query's SQL on Postgres: latest version per ID, filter on it, total past the end."""
+    from src.api.routes.intel_surface import _ASSERTION_DEDUPE_ID, _fetch_latest_page
+
+    lane, active, stale = "backtest", "m_latest_page_active", "m_latest_page_stale"
+    if await pg.fetchval("SELECT 1 FROM intel_pub.manifest_pointers WHERE lane = $1", lane):
+        pytest.skip("test database already has a backtest pointer")
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    rows = [  # (manifest, object_id, assertion_id, status, minutes after t0)
+        (active, "obj_a_old", "A", "disputed", 0),
+        (active, "obj_a_new", "A", "active", 2),
+        (active, "obj_b", "B", "disputed", 1),
+        (active, "obj_c", "", "disputed", 3),  # empty ID: dedupes on object_id
+        (stale, "obj_d", "D", "disputed", 4),  # manifest no pointer names
+    ]
+    await pg.execute(
+        "INSERT INTO intel_pub.manifests (manifest_id, lane, run_id, contract_version)"
+        " VALUES ($1, $3, 'r', '1'), ($2, $3, 'r', '1')",
+        active,
+        stale,
+        lane,
+    )
+    try:
+        await pg.execute(
+            "INSERT INTO intel_pub.manifest_pointers (lane, manifest_id) VALUES ($1, $2)",
+            lane,
+            active,
+        )
+        for manifest, object_id, assertion_id, status, minutes in rows:
+            await pg.execute(
+                "INSERT INTO intel_pub.read_model (record_id, manifest_id, object_id,"
+                " object_type, lane, contract_version, payload, created_at)"
+                " VALUES ($1, $2, $3, 'assertion', $4, '1', $5::jsonb, $6)",
+                f"rec_{object_id}",
+                manifest,
+                object_id,
+                lane,
+                json.dumps({"assertion_id": assertion_id, "status": status}),
+                t0 + timedelta(minutes=minutes),
+            )
+        base_where = f"object_type = $1 AND manifest_id IN ('{active}', '{stale}')"
+
+        async def page(latest_where, extra, limit, offset):
+            total, got = await _fetch_latest_page(
+                pg,
+                _ASSERTION_DEDUPE_ID,
+                base_where,
+                latest_where,
+                ["assertion", *extra],
+                limit,
+                offset,
+            )
+            return total, [r["object_id"] for r in got]
+
+        assert await page("TRUE", [], 10, 0) == (3, ["obj_c", "obj_a_new", "obj_b"])
+        assert await page("TRUE", [], 1, 1) == (3, ["obj_a_new"])
+        assert await page("TRUE", [], 10, 5) == (3, [])
+        # A's older version is disputed, but only its latest version counts.
+        assert await page("payload->>'status' = $2", ["disputed"], 10, 0) == (
+            2,
+            ["obj_c", "obj_b"],
+        )
+    finally:
+        await pg.execute(
+            "DELETE FROM intel_pub.read_model WHERE manifest_id IN ($1, $2)", active, stale
+        )
+        await pg.execute("DELETE FROM intel_pub.manifest_pointers WHERE manifest_id = $1", active)
+        await pg.execute(
+            "DELETE FROM intel_pub.manifests WHERE manifest_id IN ($1, $2)", active, stale
+        )
