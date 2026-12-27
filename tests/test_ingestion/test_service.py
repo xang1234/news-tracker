@@ -249,3 +249,71 @@ class TestIngestionServiceConfiguration:
         )
 
         assert await service.run_once() == {Platform.RSS: 0}
+
+
+def _doc(n: int) -> NormalizedDocument:
+    return NormalizedDocument(
+        id=f"news_{n}",
+        platform=Platform.NEWS,
+        timestamp="2026-12-28T00:00:00Z",
+        author_id="a",
+        author_name="a",
+        content=f"Article body number {n}",
+    )
+
+
+class ListAdapter:
+    def __init__(self, docs: list[NormalizedDocument], error: Exception | None = None) -> None:
+        self._docs = docs
+        self._error = error
+
+    async def fetch(self) -> AsyncIterator[NormalizedDocument]:
+        for doc in self._docs:
+            yield doc
+        if self._error is not None:
+            raise self._error
+
+    async def health_check(self) -> bool:
+        return True
+
+
+class StoredRepo:
+    def __init__(self, stored: list[NormalizedDocument], fail: bool = False) -> None:
+        from src.ingestion.deduplication import SharedDeduplicator
+
+        self._prints = {SharedDeduplicator.build_exact_fingerprint(d) for d in stored}
+        self._fail = fail
+
+    async def existing_exact_fingerprints(self, fingerprints: list[str]) -> set[str]:
+        if self._fail:
+            raise ConnectionError("db down")
+        return self._prints & set(fingerprints)
+
+
+class TestStoredRepeatSkip:
+    """Docs whose exact content is already stored are not re-published."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fail", "error", "published"),
+        [
+            (False, None, ["news_1", "news_3"]),
+            (True, None, ["news_0", "news_1", "news_2", "news_3"]),  # lookup down: publish all
+            (False, RuntimeError("provider died"), ["news_1", "news_3"]),  # partial cycle
+        ],
+    )
+    async def test_run_once_publishes_only_unstored_docs(
+        self, fail: bool, error: Exception | None, published: list[str]
+    ) -> None:
+        docs = [_doc(n) for n in range(4)]
+        queue = RecordingQueue()
+        service = IngestionService(
+            adapters={Platform.NEWS: cast(BaseAdapter, ListAdapter(docs, error))},
+            queue=cast(Any, queue),
+            repository=cast(Any, StoredRepo([docs[0], docs[2]], fail=fail)),
+        )
+
+        results = await service.run_once()
+
+        assert results == {Platform.NEWS: 4}
+        assert [d.id for d in queue.published] == published

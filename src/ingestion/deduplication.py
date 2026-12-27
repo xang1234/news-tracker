@@ -665,12 +665,13 @@ class SharedDeduplicator:
             return 0
         return int(await self._redis.eval(_COMPARE_AND_DELETE_LUA, 1, lock_key, token))
 
-    def build_exact_fingerprint(self, doc: NormalizedDocument) -> str:
+    @staticmethod
+    def build_exact_fingerprint(doc: NormalizedDocument) -> str:
         """Build a deterministic exact fingerprint across workers and restarts."""
         payload = {
             "content_type": doc.content_type,
-            "title": self._normalize_for_exact(doc.title or ""),
-            "content": self._normalize_for_exact(doc.content),
+            "title": SharedDeduplicator._normalize_for_exact(doc.title or ""),
+            "content": SharedDeduplicator._normalize_for_exact(doc.content),
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
