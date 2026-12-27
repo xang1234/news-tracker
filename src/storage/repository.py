@@ -1583,7 +1583,17 @@ class DocumentRepository:
             active_sources_only=active_sources_only,
         )
         sql = f"SELECT COUNT(*) FROM documents WHERE {where_clause}"
-        return await self._db.fetchval(sql, *params)
+        if q is None:
+            return await self._db.fetchval(sql, *params)
+        async with self._db.transaction() as conn:
+            # A common search term matches most heap pages. At the default 4MB
+            # work_mem the bitmap of matches goes lossy, and every row on a lossy
+            # page re-runs to_tsvector(content): 28-72 s for a term in 25-50% of
+            # 500k docs. An exact bitmap budgets 64 B per heap page and allocates
+            # only what it uses (~7MB at 500k docs); 32MB keeps it exact up to
+            # ~520k heap pages. SET LOCAL ends with this transaction.
+            await conn.execute("SET LOCAL work_mem = '32MB'")
+            return await conn.fetchval(sql, *params)
 
     async def get_document_stats(self) -> dict[str, Any]:
         """
