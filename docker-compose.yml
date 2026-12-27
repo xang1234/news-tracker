@@ -34,6 +34,11 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    # pgvector's HNSW scans prefetch the neighbour pages they will read next, up to
+    # effective_io_concurrency at a time; the default of 1 leaves that off. Once the
+    # HNSW index outgrows this container's 1 GB (it is 1.5 GB at 500k docs), vector
+    # search, claim retrieval and embedding writes wait on those reads.
+    command: ["postgres", "-c", "effective_io_concurrency=200"]
 
   # Redis for message queue
   redis:
