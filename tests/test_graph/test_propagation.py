@@ -4,6 +4,7 @@ Tests the core BFS algorithm, edge-type weighting, decay, confidence
 attenuation, cycle detection, and min_impact filtering.
 """
 
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
@@ -70,6 +71,19 @@ class TestSentimentPropagation:
         # C: -0.28 * 0.8 * 1.0 * 0.7 = -0.1568
         assert impacts["C"].impact == pytest.approx(-0.1568, abs=1e-4)
         assert impacts["C"].depth == 2
+
+    @pytest.mark.asyncio
+    async def test_info_logging_enabled(self, propagation, mock_database, caplog):
+        """`serve` logs at INFO; the summary line must not crash propagate()."""
+        caplog.set_level(logging.INFO, logger="src.graph.propagation")
+        mock_database.fetch.return_value = [
+            {"source": "A", "target": "B", "relation": "depends_on", "confidence": 1.0, "depth": 1},
+        ]
+
+        impacts = await propagation.propagate("A", -0.5)
+
+        assert "B" in impacts
+        assert "Sentiment propagation complete" in caplog.text
 
     @pytest.mark.asyncio
     async def test_branching_both_receive_impact(self, propagation, mock_database):

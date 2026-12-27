@@ -233,11 +233,12 @@ class SentimentPropagation:
                 )
 
         logger.info(
-            "Sentiment propagation complete",
-            source_node=source_node,
-            sentiment_delta=sentiment_delta,
-            affected_nodes=len(impacts),
-            max_depth=depth,
+            "Sentiment propagation complete source_node=%s sentiment_delta=%s "
+            "affected_nodes=%d max_depth=%d",
+            source_node,
+            sentiment_delta,
+            len(impacts),
+            depth,
         )
 
         return impacts
