@@ -4,6 +4,7 @@ Mocks Database with AsyncMock to avoid real DB connections.
 Tests are grouped by check type following the project convention.
 """
 
+import struct
 from datetime import date
 from unittest.mock import AsyncMock
 
@@ -304,13 +305,13 @@ class TestClusterStability:
         rng = np.random.default_rng(42)
         centroid = rng.normal(0, 1, size=768).astype(np.float32)
         # Docs clustered very close to centroid
-        doc_embs = [
-            (centroid + rng.normal(0, 0.01, size=768).astype(np.float32)).tolist()
-            for _ in range(10)
-        ]
+        doc_embs = [centroid + rng.normal(0, 0.01, size=768).astype(np.float32) for _ in range(10)]
 
         theme_rows = [{"theme_id": "t1", "centroid": centroid.tolist()}]
-        doc_rows = [{"embedding": e} for e in doc_embs]
+        # vector_send() wire format: uint16 dim, uint16 unused, big-endian float4s.
+        doc_rows = [
+            {"embedding": struct.pack(">HH", 768, 0) + e.astype(">f4").tobytes()} for e in doc_embs
+        ]
 
         mock_db.fetch = AsyncMock(side_effect=[theme_rows, doc_rows])
 
@@ -405,7 +406,7 @@ class TestDriftReport:
 
 
 # ── Skewed data on Postgres (integration) ────────────────────
-# Both checks lean on SQL (``ORDER BY RANDOM()``, ``= ANY(theme_ids)``), so these
+# Both checks lean on SQL (``ORDER BY RANDOM()``, ``theme_ids @>``), so these
 # run against a real database, in a scratch schema of their own.
 
 
