@@ -330,9 +330,9 @@ class TestBaseRedisQueueReclaim:
         async for job in queue._reclaim_pending(count=10):
             reclaimed.append(job)
 
-        # Verify: message reclaimed with default retry count
+        # Verify: still marked as a redelivery, since it was pending
         assert len(reclaimed) == 1
-        assert reclaimed[0].retry_count == 0  # delivery_count(1) - 1 = 0
+        assert reclaimed[0].retry_count == 1
 
 
 class TestBaseRedisQueueLifecycle:

@@ -562,8 +562,10 @@ class BaseRedisQueue(ABC, Generic[T]):
 
                 try:
                     job = self._parse_job(msg_id, fields)
-                    # Set retry_count = delivery_count - 1 (current delivery doesn't count)
-                    self._set_job_retry_count(job, delivery_count - 1)
+                    # retry_count = delivery_count - 1 (current delivery doesn't count),
+                    # and at least 1: a reclaimed message was delivered before, even
+                    # when XPENDING missed it. Processing reads 0 as a first delivery.
+                    self._set_job_retry_count(job, max(delivery_count - 1, 1))
 
                     # Record reclaim metric
                     metrics.pending_reclaimed.labels(queue=self.stream_config.stream_name).inc()
