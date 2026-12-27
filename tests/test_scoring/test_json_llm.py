@@ -8,10 +8,12 @@ open breaker. The OpenAI client is faked by setting ``_client`` directly.
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 
+from src.scoring import json_llm
 from src.scoring.json_llm import JsonLLMClient
 
 
@@ -102,3 +104,90 @@ async def test_open_breaker_returns_none_without_calling_api() -> None:
     calls_before = completions.calls
     assert await llm.complete_json("p") is None
     assert completions.calls == calls_before  # open breaker rejected before the API call
+
+
+@pytest.mark.asyncio
+async def test_identical_prompt_is_served_from_cache() -> None:
+    completions = _FakeCompletions('{"clauses": [{"text": "x"}]}')
+    llm = JsonLLMClient(_Config(), name="test")
+    llm._client = _fake_client(completions)
+    first = await llm.complete_json("p")
+    first["clauses"].clear()  # a caller mutating its result must not poison the cache
+    assert await llm.complete_json("p") == {"clauses": [{"text": "x"}]}
+    assert completions.calls == 1
+    await llm.complete_json("other prompt")
+    assert completions.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_failures_are_not_cached() -> None:
+    completions = _FakeCompletions(error=RuntimeError("boom"))
+    llm = JsonLLMClient(_Config(), name="test")
+    llm._client = _fake_client(completions)
+    assert await llm.complete_json("p") is None
+    completions._error = None
+    completions._content = '{"ok": true}'
+    assert await llm.complete_json("p") == {"ok": True}
+    assert completions.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_expired_entry_is_refetched(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(json_llm, "_CACHE_TTL_SECONDS", 0.05, raising=False)
+    completions = _FakeCompletions('{"ok": true}')
+    llm = JsonLLMClient(_Config(), name="test")
+    llm._client = _fake_client(completions)
+    await llm.complete_json("p")
+    await llm.complete_json("p")
+    assert completions.calls == 1  # fresh entry is served from cache
+    await asyncio.sleep(0.1)
+    await llm.complete_json("p")
+    assert completions.calls == 2  # expired entry is fetched again
+
+
+@pytest.mark.asyncio
+async def test_lru_evicts_least_recently_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(json_llm, "_CACHE_MAX_ENTRIES", 2, raising=False)
+    completions = _FakeCompletions('{"ok": true}')
+    llm = JsonLLMClient(_Config(), name="test")
+    llm._client = _fake_client(completions)
+    for prompt in ("a", "b", "a", "c"):  # "a" was used after "b", so "c" evicts "b"
+        await llm.complete_json(prompt)
+    assert completions.calls == 3
+    await llm.complete_json("a")
+    assert completions.calls == 3  # still cached
+    await llm.complete_json("b")
+    assert completions.calls == 4  # evicted, fetched again
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["{}", "[]", '"x"', "0"])
+async def test_empty_or_non_object_reply_is_not_cached(first: str) -> None:
+    completions = _FakeCompletions(first)
+    llm = JsonLLMClient(_Config(), name="test")
+    llm._client = _fake_client(completions)
+    await llm.complete_json("p")
+    completions._content = '{"ok": true}'
+    assert await llm.complete_json("p") == {"ok": True}
+    assert completions.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_forget_drops_cached_reply() -> None:
+    completions = _FakeCompletions('{"ok": true}')
+    llm = JsonLLMClient(_Config(), name="test")
+    llm._client = _fake_client(completions)
+    await llm.complete_json("p")
+    llm.forget("p")
+    await llm.complete_json("p")
+    assert completions.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_cache_disabled_always_calls_api() -> None:
+    completions = _FakeCompletions('{"ok": true}')
+    llm = JsonLLMClient(_Config(), name="test", cache=False)
+    llm._client = _fake_client(completions)
+    await llm.complete_json("p")
+    await llm.complete_json("p")
+    assert completions.calls == 2

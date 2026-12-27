@@ -7,6 +7,7 @@ model unavailable) to an empty result.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -34,6 +35,9 @@ class _FakeLLM:
     @property
     def has_api_key(self) -> bool:
         return self._api_key
+
+    def forget(self, prompt: str) -> None:
+        pass
 
     async def complete_json(self, prompt: str) -> Any:
         self.calls += 1
@@ -119,3 +123,27 @@ async def test_min_confidence_from_config_filters() -> None:
     ext = _extractor(responder, config=LLMExtractionConfig(min_confidence=0.5))
     claims = await ext.extract("d1", "content")
     assert [c.object_text for c in claims] == ["B"]
+
+
+class _SeqCompletions:
+    """Replies with each content in turn (the last repeats) and counts calls."""
+
+    def __init__(self, *contents: str) -> None:
+        self.contents = contents
+        self.calls = 0
+
+    async def create(self, **kwargs):
+        content = self.contents[min(self.calls, len(self.contents) - 1)]
+        self.calls += 1
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+
+async def test_extraction_client_does_not_cache_documents() -> None:
+    # Whole-document prompts rarely repeat; caching them would only hold memory.
+    ext = LLMClaimExtractor(scoring_config=_FakeScoringConfig())
+    completions = _SeqCompletions('{"claims": []}')
+    ext._llm._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    await ext.extract("d1", "TSMC supplies NVIDIA.")
+    await ext.extract("d1", "TSMC supplies NVIDIA.")
+    assert completions.calls == 2
+    assert not ext._llm._cache

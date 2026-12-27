@@ -8,6 +8,8 @@ open, no API key, LLM returns nothing groundable). No model, no DB.
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
 from typing import Any
 
 from src.briefing.config import BriefingConfig
@@ -77,6 +79,9 @@ class _FakeLLM:
     @property
     def has_api_key(self) -> bool:
         return self._api_key
+
+    def forget(self, prompt: str) -> None:
+        pass
 
     async def complete_json(self, prompt: str) -> Any:
         return self._responder(prompt)
@@ -212,3 +217,35 @@ class TestGenerate:
         brief = await svc.generate("t1")
 
         assert all(c.claim_ids for c in brief.clauses)
+
+
+class _SeqCompletions:
+    """Replies with each content in turn (the last repeats) and counts calls."""
+
+    def __init__(self, *contents: str) -> None:
+        self.contents = contents
+        self.calls = 0
+
+    async def create(self, **kwargs):
+        content = self.contents[min(self.calls, len(self.contents) - 1)]
+        self.calls += 1
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+
+class TestRejectedReplyIsNotReused:
+    async def test_bad_reply_then_good_reply_recovers_on_next_request(self) -> None:
+        # Real JsonLLMClient: its cache must not keep a reply the citation gate rejected.
+        svc = ThemeBriefingService(
+            theme_repository=_FakeThemeRepo({"t1": _FakeTheme("t1")}),
+            retrieval_service=_FakeRetrieval([_claim("claim_a")]),
+            scoring_config=_FakeScoringConfig(),
+        )
+        completions = _SeqCompletions(
+            json.dumps({"clauses": [{"text": "Made up.", "claim_ids": ["ghost"]}]}),
+            json.dumps({"clauses": [{"text": "TSMC supplies NVIDIA.", "claim_ids": ["claim_a"]}]}),
+        )
+        svc._llm._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+        assert (await svc.generate("t1")).generated_by == "template"
+        assert (await svc.generate("t1")).generated_by == "llm"
+        assert (await svc.generate("t1")).generated_by == "llm"
+        assert completions.calls == 2  # the accepted reply is cached
