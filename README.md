@@ -19,6 +19,45 @@ docker compose up -d
 uv run news-tracker init-db
 ```
 
+#### Optional: native ML workers on Apple Silicon
+
+Docker on a Mac runs a Linux VM, and Linux there can't reach the Mac's GPU (MPS) or Accelerate's matrix unit. Inside it, torch gets about 40 GFLOPS per CPU-second, against about 450 natively. The embedding and sentiment workers can instead run on the host, against the compose Postgres and Redis:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.native-ml.yml up -d   # Docker ML workers scaled to 0
+scripts/native-ml-workers.sh                                                 # Ctrl-C stops both
+```
+
+- **Ports.** The override also publishes Postgres on `127.0.0.1:15432` and Redis on `127.0.0.1:16379`, and the script defaults to those.
+  - A Homebrew Redis or Postgres on `localhost:6379`/`5432` would otherwise answer instead of the containers, and the workers would wait on an empty queue.
+  - Before starting, the script checks that both servers report Linux, and it exits with an error if either doesn't.
+  - Adding the ports recreates the two containers once. Their data lives on volumes.
+- **Environment.** The script's exported `DATABASE_URL`, `REDIS_URL` and `WORKER_MAX_CONSECUTIVE_FAILURES` override `.env`. Set them in the shell to change them.
+- **Device.** `device=auto` picks CUDA when present, MPS on Apple Silicon, and CPU otherwise, so nothing needs configuring.
+- **No supervisor.** Unlike compose's `restart: unless-stopped`, nothing restarts these workers.
+  - Each worker retries an outage for about 3 hours (`WORKER_MAX_CONSECUTIVE_FAILURES=100`).
+  - If either worker exits, the script stops the other and exits non-zero. Wrap it in your own supervisor if you need restarts.
+  - During an outage, Ctrl-C waits for the workers' current retry delay, which can be up to 2 minutes.
+- **No memory cap.** The compose `mem_limit` doesn't apply natively. The MPS driver cache reached 2.0 GiB after 96 articles through both models.
+- **Metrics.** The sentiment worker serves metrics on 8004, because the API already publishes 8001.
+- **Going back.** The default `docker compose up -d` is unchanged and brings the Docker workers back.
+
+Measured on an M2, torch 2.2.2, fp32. The sample was real financial tweets and news articles, run back to back against the compose workers at their limits (`cpus: 2`, `OMP_NUM_THREADS=2`):
+
+| Model | Docker docs/s | Native CPU | Native MPS | CPU-s/doc, Docker → MPS |
+|---|---|---|---|---|
+| FinBERT 768 embedding | 0.66 | 3.3x | **9.5x** | 3.01 → 0.038 |
+| ProsusAI/finbert sentiment | 2.12 | 3.5x | **11.3x** | 0.94 → 0.011 |
+| MiniLM 384 embedding (tweets)¹ | 57.6 | 4.5x | 3.8x | 0.036 → 0.0045 |
+
+¹ From a noisier run (host load 11–23, against 4–8 for the rows above).
+
+Outputs match the Docker workers. Over 1,024 docs per model:
+- FinBERT and MiniLM: cosine ≥ 0.999999999998, with identical top-10 neighbours.
+- Sentiment: 100% label agreement, score MAE ≤ 3.3e-7.
+
+NER/coref stays in the `worker` container. Natively it is only 2.8x faster, because fastcoref is about 95% of that stage.
+
 ### 2) Create Reproducible Mock State
 
 ```bash
