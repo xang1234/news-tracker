@@ -10,7 +10,10 @@ so each feature owns only its prompt and its parsing.
 
 from __future__ import annotations
 
+import copy
 import json
+import time
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -22,6 +25,13 @@ if TYPE_CHECKING:
     from src.scoring.config import ScoringConfig
 
 logger = structlog.get_logger(__name__)
+
+# Successful responses are reused for an identical prompt. Briefing and Q&A
+# prompts embed the retrieved claim ids and texts, so new evidence means a new
+# key. The TTL only bounds how long the same evidence gets the same prose.
+# ponytail: per-process LRU; move to Redis if multi-worker hit rate matters.
+_CACHE_TTL_SECONDS = 900.0
+_CACHE_MAX_ENTRIES = 256
 
 
 class JsonLLMClient:
@@ -39,6 +49,7 @@ class JsonLLMClient:
         self._config = config
         self._name = name
         self._client: Any = None
+        self._cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
         self._breaker = breaker or GenericCircuitBreaker(
             failure_threshold=config.circuit_failure_threshold,
             recovery_timeout=config.circuit_recovery_timeout,
@@ -72,9 +83,16 @@ class JsonLLMClient:
         Short-circuits to None when no API key is configured *without* touching
         the breaker or creating a client — so a feature that is enabled but
         misconfigured no-ops cleanly instead of tripping the breaker every call.
+        A successful response is served again, without an API call, for the
+        same prompt within ``_CACHE_TTL_SECONDS``. Failures are never cached.
         """
         if not self.has_api_key:
             return None
+
+        cached = self._cache.get(prompt)
+        if cached is not None and cached[0] > time.monotonic():
+            self._cache.move_to_end(prompt)
+            return copy.deepcopy(cached[1])
 
         async def _call() -> dict[str, Any] | None:
             client = self._get_client()
@@ -87,7 +105,13 @@ class JsonLLMClient:
             return json.loads(content) if content else None
 
         try:
-            return await self._breaker.call(_call)
+            result = await self._breaker.call(_call)
         except Exception as e:  # breaker open, API error, bad JSON — degrade
             logger.warning("JSON LLM call failed", name=self._name, error=str(e))
             return None
+        if result is not None:
+            self._cache[prompt] = (time.monotonic() + _CACHE_TTL_SECONDS, copy.deepcopy(result))
+            self._cache.move_to_end(prompt)
+            while len(self._cache) > _CACHE_MAX_ENTRIES:
+                self._cache.popitem(last=False)
+        return result
