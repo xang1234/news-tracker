@@ -1,6 +1,9 @@
 """Tests for HTTP client infrastructure layer."""
 
 import asyncio
+import time
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 
 import httpx
 import pytest
@@ -12,6 +15,7 @@ from src.ingestion.http_client import (
     HTTPClientError,
     RateLimitError,
     RetryConfig,
+    parse_retry_after,
 )
 
 
@@ -440,26 +444,59 @@ class TestHTTPClient:
         assert call_count == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout])
     @respx.mock
-    async def test_retry_on_connect_error(self):
-        """Should retry on connection error."""
-        call_count = 0
+    async def test_unreachable_host_is_tried_once_per_client(self, error):
+        """A host that never accepts a connection is not retried until the next client."""
+        down = respx.get("https://down.example.com/data").mock(side_effect=error("no connection"))
+        respx.get("https://up.example.com/data").mock(return_value=httpx.Response(200))
+
+        config = RetryConfig(max_retries=3, base_delay=0.01, jitter_factor=0.0)
+        async with HTTPClient(retry_config=config) as client:
+            for _ in range(2):
+                with pytest.raises(HTTPClientError):
+                    await client.get("https://down.example.com/data")
+            up = await client.get("https://up.example.com/data")
+        assert down.call_count == 1
+        assert up.status_code == 200
+
+        async with HTTPClient(retry_config=config) as client:  # next cycle
+            with pytest.raises(HTTPClientError):
+                await client.get("https://down.example.com/data")
+        assert down.call_count == 2
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_waits_at_least_retry_after(self):
+        call_times = []
 
         def side_effect(request):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise httpx.ConnectError("Connection refused")
-            return httpx.Response(200, json={"success": True})
+            call_times.append(time.monotonic())
+            if len(call_times) == 1:
+                return httpx.Response(429, headers={"Retry-After": "1"})
+            return httpx.Response(200)
 
         respx.get("https://api.example.com/data").mock(side_effect=side_effect)
 
         config = RetryConfig(max_retries=3, base_delay=0.01, jitter_factor=0.0)
         async with HTTPClient(retry_config=config) as client:
-            response = await client.get("https://api.example.com/data")
+            await client.get("https://api.example.com/data")
 
-        assert response.status_code == 200
-        assert call_count == 2
+        assert call_times[1] - call_times[0] >= 1.0
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_no_retry_when_retry_after_exceeds_cap(self):
+        route = respx.get("https://api.example.com/data").mock(
+            return_value=httpx.Response(429, headers={"Retry-After": "120"})
+        )
+
+        config = RetryConfig(max_retries=3, base_delay=0.01, max_backoff_seconds=60.0)
+        async with HTTPClient(retry_config=config) as client:
+            with pytest.raises(RateLimitError):
+                await client.get("https://api.example.com/data")
+
+        assert route.call_count == 1
 
     @pytest.mark.asyncio
     @respx.mock
@@ -570,3 +607,10 @@ class TestHTTPClient:
         assert 0.08 <= delay1 <= 0.15
         # Second delay should be ~0.2s (2^1 * 0.1)
         assert 0.15 <= delay2 <= 0.30
+
+
+def test_parse_retry_after_accepts_both_forms():
+    when = datetime.now(UTC) + timedelta(seconds=30)
+    assert 28 <= parse_retry_after(format_datetime(when, usegmt=True)) <= 30
+    assert parse_retry_after("7") == 7.0
+    assert parse_retry_after("soon") is None

@@ -14,11 +14,31 @@ import asyncio
 import logging
 import random
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Seconds a Retry-After header asks for (delta-seconds or HTTP-date), or None."""
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
 @dataclass
@@ -201,8 +221,11 @@ class HTTPClient:
 
     Features:
     - Exponential backoff with jitter on retryable errors
-    - Automatic retry on 429, 5xx status codes
-    - Automatic retry on timeout/connection errors
+    - Automatic retry on 429, 5xx status codes, waiting at least Retry-After
+      (no retry when it exceeds max_backoff_seconds)
+    - Automatic retry on other timeouts and read errors
+    - No retry when a host refuses or never completes a connection; later
+      requests to that host fail at once for the life of the client
     - Optional API key rotation for each request
     - Context manager for proper resource cleanup
 
@@ -233,6 +256,9 @@ class HTTPClient:
         self.retry_config = retry_config or RetryConfig()
         self.timeout = timeout
         self._client: httpx.AsyncClient | None = None
+        # Hosts that refused or never completed a connection. Callers open one
+        # client per cycle or run, so the next one tries them again.
+        self._unreachable_hosts: set[str] = set()
 
     async def __aenter__(self) -> "HTTPClient":
         """Enter async context manager, create client."""
@@ -352,6 +378,10 @@ class HTTPClient:
         last_status_code: int | None = None
         last_response_body: str | None = None
 
+        host = urlsplit(url).netloc.lower()
+        if host in self._unreachable_hosts:
+            raise HTTPClientError(f"Skipped {url}: {host} was unreachable earlier in this run")
+
         for attempt in range(self.retry_config.max_retries + 1):
             try:
                 # Prepare headers
@@ -389,8 +419,14 @@ class HTTPClient:
                     last_status_code = response.status_code
                     last_response_body = response.text
 
-                    if attempt < self.retry_config.max_retries:
-                        backoff = self.retry_config.calculate_backoff(attempt)
+                    retry_after = parse_retry_after(response.headers.get("Retry-After")) or 0.0
+                    # Retrying before Retry-After would break the server's terms, so a
+                    # request for longer than our cap ends the retries for this run.
+                    if (
+                        attempt < self.retry_config.max_retries
+                        and retry_after <= self.retry_config.max_backoff_seconds
+                    ):
+                        backoff = max(self.retry_config.calculate_backoff(attempt), retry_after)
                         logger.warning(
                             f"Retryable status {response.status_code} from {url}, "
                             f"attempt {attempt + 1}/{self.retry_config.max_retries + 1}, "
@@ -399,7 +435,7 @@ class HTTPClient:
                         await asyncio.sleep(backoff)
                         continue
 
-                    # Retries exhausted
+                    # Retries exhausted, or Retry-After is past the cap
                     if response.status_code == 429:
                         raise RateLimitError(
                             f"Rate limit exceeded for {url} after {attempt + 1} attempts",
@@ -426,7 +462,15 @@ class HTTPClient:
                 # Success
                 return response
 
-            except (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError) as e:
+            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                # No connection at all: retries would each wait out the same timeout.
+                self._unreachable_hosts.add(host)
+                raise HTTPClientError(
+                    f"Could not connect to {host} ({type(e).__name__}); skipping it for this run",
+                    status_code=last_status_code,
+                ) from e
+
+            except (httpx.TimeoutException, httpx.ReadError) as e:
                 if attempt < self.retry_config.max_retries:
                     backoff = self.retry_config.calculate_backoff(attempt)
                     logger.warning(

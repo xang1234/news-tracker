@@ -170,6 +170,10 @@ class RedditAdapter(BaseAdapter):
                     response.raise_for_status()
                     data = response.json()
 
+                except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                    # Every subreddit is on this host; retry next cycle.
+                    logger.error(f"Reddit unreachable ({type(e).__name__}); skipping it this cycle")
+                    break
                 except httpx.HTTPStatusError as e:
                     logger.error(f"Reddit API error for r/{subreddit}: {e.response.status_code}")
                     continue

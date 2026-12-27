@@ -121,3 +121,16 @@ async def test_finnhub_yields_each_ticker_before_its_later_tickers_answer() -> N
 
     assert first["article"]["url"] == "u-AAA"
     assert rest == ["u-BBB", "u-CCC"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_unreachable_finnhub_is_tried_once_per_cycle() -> None:
+    finnhub = respx.get(FINNHUB_NEWS_URL).mock(side_effect=httpx.ConnectTimeout("no route"))
+    respx.get(NEWSAPI_EVERYTHING_URL).mock(
+        return_value=httpx.Response(200, json={"articles": _articles("https://n/1")})
+    )
+    adapter = _adapter(finnhub_key="k", newsapi_key="k")
+
+    assert await _raw(adapter) == [("newsapi", "https://n/1")]
+    assert finnhub.call_count == 1
