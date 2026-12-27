@@ -563,30 +563,32 @@ class SharedDeduplicator:
                 if await redis_client.exists(self._warm_key):
                     return
                 await asyncio.sleep(0.1)
-            rows = await repository.list_dedup_signatures()
-            self._indexed_documents = len(rows)
-            await self._index_rows(rows)
+            await self._index_persisted(repository)
             return
 
         try:
-            rows = await repository.list_dedup_signatures()
-            self._indexed_documents = len(rows)
-            await self._index_rows(rows)
+            await self._index_persisted(repository)
             await redis_client.set(self._warm_key, "1", ex=86_400)
         finally:
             await self._release_lock(self._warm_lock_key, warm_token)
 
-    async def _index_rows(self, rows: list[dict[str, object]], chunk_size: int = 500) -> None:
-        """Add persisted signatures to their bucket sets, one pipeline per chunk."""
-        pipe = self._redis_client.pipeline(transaction=False)
-        for count, row in enumerate(rows, start=1):
-            document_id = str(row["document_id"])
-            signature = self.deserialize_signature(row["minhash_signature"])
-            for bucket_key in self._bucket_keys(signature):
-                pipe.sadd(bucket_key, document_id)
-            if count % chunk_size == 0:
+    async def _index_persisted(self, repository: DocumentRepository, page_size: int = 500) -> None:
+        """Add every persisted signature to its bucket sets, one page and pipeline at a time.
+
+        Streaming keeps the re-warm's memory flat. Fetching the whole table at
+        once held ~2.6 KB per document (1.3 GB at 500k) in one statement.
+        """
+        indexed = 0
+        async with self._database.transaction() as conn:
+            async for rows in repository.iter_dedup_signatures(conn, page_size=page_size):
+                pipe = self._redis_client.pipeline(transaction=False)
+                for row in rows:
+                    signature = self.deserialize_signature(row["minhash_signature"])
+                    for bucket_key in self._bucket_keys(signature):
+                        pipe.sadd(bucket_key, str(row["document_id"]))
                 await pipe.execute()
-        await pipe.execute()
+                indexed += len(rows)
+        self._indexed_documents = indexed
 
     async def _candidate_document_ids(self, signature: list[int]) -> set[str]:
         pipe = self._redis_client.pipeline(transaction=False)

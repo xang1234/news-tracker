@@ -8,6 +8,7 @@ for future embedding storage.
 
 import json
 import logging
+from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
 
@@ -185,20 +186,24 @@ class DocumentRepository:
         rows = await executor.fetch(query, document_ids)
         return [dict(row) for row in rows]
 
-    async def list_dedup_signatures(
+    async def iter_dedup_signatures(
         self,
+        conn: asyncpg.Connection,
         *,
-        conn: asyncpg.Connection | None = None,
-    ) -> list[dict[str, Any]]:
-        """List all persisted dedupe signatures."""
-        query = """
-        SELECT document_id, canonical_document_id, exact_fingerprint, minhash_signature
-        FROM document_dedup_signatures
-        ORDER BY created_at ASC
+        page_size: int = 500,
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        """Stream every persisted dedupe signature, ``page_size`` rows at a time.
+
+        A server-side cursor reads one sequential scan, so the caller's memory
+        stays flat however large the table grows, and each page is its own
+        short FETCH under the pool's command timeout. ``conn`` must be inside
+        a transaction, which cursors require.
         """
-        executor = conn or self._db
-        rows = await executor.fetch(query)
-        return [dict(row) for row in rows]
+        cursor = await conn.cursor(
+            "SELECT document_id, minhash_signature FROM document_dedup_signatures"
+        )
+        while rows := await cursor.fetch(page_size):
+            yield [dict(row) for row in rows]
 
     async def upsert_dedup_signature(
         self,
