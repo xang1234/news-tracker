@@ -8,6 +8,7 @@ open breaker. The OpenAI client is faked by setting ``_client`` directly.
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -132,9 +133,60 @@ async def test_failures_are_not_cached() -> None:
 
 @pytest.mark.asyncio
 async def test_expired_entry_is_refetched(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(json_llm, "_CACHE_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(json_llm, "_CACHE_TTL_SECONDS", 0.05, raising=False)
     completions = _FakeCompletions('{"ok": true}')
     llm = JsonLLMClient(_Config(), name="test")
+    llm._client = _fake_client(completions)
+    await llm.complete_json("p")
+    await llm.complete_json("p")
+    assert completions.calls == 1  # fresh entry is served from cache
+    await asyncio.sleep(0.1)
+    await llm.complete_json("p")
+    assert completions.calls == 2  # expired entry is fetched again
+
+
+@pytest.mark.asyncio
+async def test_lru_evicts_least_recently_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(json_llm, "_CACHE_MAX_ENTRIES", 2, raising=False)
+    completions = _FakeCompletions('{"ok": true}')
+    llm = JsonLLMClient(_Config(), name="test")
+    llm._client = _fake_client(completions)
+    for prompt in ("a", "b", "a", "c"):  # "a" was used after "b", so "c" evicts "b"
+        await llm.complete_json(prompt)
+    assert completions.calls == 3
+    await llm.complete_json("a")
+    assert completions.calls == 3  # still cached
+    await llm.complete_json("b")
+    assert completions.calls == 4  # evicted, fetched again
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["{}", "[]", '"x"', "0"])
+async def test_empty_or_non_object_reply_is_not_cached(first: str) -> None:
+    completions = _FakeCompletions(first)
+    llm = JsonLLMClient(_Config(), name="test")
+    llm._client = _fake_client(completions)
+    await llm.complete_json("p")
+    completions._content = '{"ok": true}'
+    assert await llm.complete_json("p") == {"ok": True}
+    assert completions.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_forget_drops_cached_reply() -> None:
+    completions = _FakeCompletions('{"ok": true}')
+    llm = JsonLLMClient(_Config(), name="test")
+    llm._client = _fake_client(completions)
+    await llm.complete_json("p")
+    llm.forget("p")
+    await llm.complete_json("p")
+    assert completions.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_cache_disabled_always_calls_api() -> None:
+    completions = _FakeCompletions('{"ok": true}')
+    llm = JsonLLMClient(_Config(), name="test", cache=False)
     llm._client = _fake_client(completions)
     await llm.complete_json("p")
     await llm.complete_json("p")

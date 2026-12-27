@@ -102,5 +102,9 @@ class SemanticContradictionJudge:
 
     async def judge(self, text_a: str, text_b: str) -> ContradictionVerdict | None:
         """Judge two claim texts; returns a verdict or None on failure/open circuit."""
+        prompt = build_judge_prompt(text_a, text_b)
         # parse_verdict is None-safe (a None payload parses to None), so no guard.
-        return parse_verdict(await self._llm.complete_json(build_judge_prompt(text_a, text_b)))
+        verdict = parse_verdict(await self._llm.complete_json(prompt))
+        if verdict is None:
+            self._llm.forget(prompt)  # a malformed verdict must not be reused
+        return verdict
