@@ -86,6 +86,7 @@ class RedditAdapter(BaseAdapter):
 
         self._access_token: str | None = None
         self._token_expires_at = 0.0  # time.monotonic() deadline
+        self._auth_rejected = False  # Reddit refused a freshly issued token
 
         if not self._client_id or not self._client_secret:
             logger.warning(
@@ -123,14 +124,39 @@ class RedditAdapter(BaseAdapter):
             response.raise_for_status()
 
             data = response.json()
+            life = float(data.get("expires_in", 3600))
+            # Renew early (a minute, or half a short lifetime) so no request rides a lapsing
+            # token. Parsed before the token is stored, so a bad value caches nothing.
+            self._token_expires_at = time.monotonic() + life - min(60.0, life / 2)
             self._access_token = data.get("access_token")
-            # Renew a minute early so no request goes out on a lapsing token.
-            self._token_expires_at = time.monotonic() + float(data.get("expires_in") or 3600) - 60
             return self._access_token
 
         except Exception as e:
             logger.error(f"Failed to get Reddit access token: {e}")
             return None
+
+    async def _get_listing(
+        self, client: httpx.AsyncClient, subreddit: str
+    ) -> httpx.Response | None:
+        """GET a subreddit's hot posts; on a 401, renew the token and retry once.
+
+        A token can die before its deadline (revoked, secret rotated, host clock
+        suspended). Returns None when no token can be had.
+        """
+        for _ in range(2):
+            token = await self._get_access_token(client)
+            if not token:
+                return None
+            await self._rate_limiter.acquire()  # Rate limit before each API call
+            response = await client.get(
+                f"{REDDIT_API_BASE}/r/{subreddit}/hot",
+                headers={"Authorization": f"Bearer {token}", "User-Agent": self._user_agent},
+                params={"limit": self._posts_per_subreddit},
+            )
+            if response.status_code != 401:
+                return response
+            self._access_token = None
+        return response
 
     async def _fetch_raw(self) -> AsyncIterator[dict[str, Any]]:
         """
@@ -144,35 +170,21 @@ class RedditAdapter(BaseAdapter):
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             for subreddit in self._subreddits:
-                # Cached until it expires, which can happen mid-cycle.
-                token = await self._get_access_token(client)
-                if not token:
-                    return
-
-                headers = {
-                    "Authorization": f"Bearer {token}",
-                    "User-Agent": self._user_agent,
-                }
-
                 try:
-                    # Rate limit before each subreddit API call
-                    await self._rate_limiter.acquire()
+                    response = await self._get_listing(client, subreddit)
+                    if response is None:
+                        return
 
-                    # Fetch hot posts from subreddit
-                    response = await client.get(
-                        f"{REDDIT_API_BASE}/r/{subreddit}/hot",
-                        headers=headers,
-                        params={
-                            "limit": self._posts_per_subreddit,
-                        },
-                    )
+                    if response.status_code == 401:
+                        # A freshly issued token was refused too, so every other
+                        # subreddit would fail the same way.
+                        self._auth_rejected = True
+                        logger.error("Reddit rejected a new OAuth token; ending this cycle")
+                        return
 
                     if response.status_code == 429:
                         logger.warning("Reddit rate limit hit")
                         continue
-
-                    if response.status_code == 401:
-                        self._access_token = None  # revoked: re-authenticate next request
 
                     response.raise_for_status()
                     data = response.json()
@@ -184,7 +196,7 @@ class RedditAdapter(BaseAdapter):
                     logger.error(f"Reddit request failed for r/{subreddit}: {e}")
                     continue
 
-                # Yield posts
+                self._auth_rejected = False
                 posts = data.get("data", {}).get("children", [])
                 for post in posts:
                     yield {
@@ -305,7 +317,12 @@ class RedditAdapter(BaseAdapter):
 
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                token = await self._get_access_token(client)
-                return token is not None
+                if not self._auth_rejected:
+                    return await self._get_access_token(client) is not None
+                # Getting a token proves nothing here: Reddit refused one last cycle.
+                # Probe a listing, since the poll loop skips fetch() while unhealthy.
+                response = await self._get_listing(client, self._subreddits[0])
+                self._auth_rejected = response is None or response.status_code == 401
+                return not self._auth_rejected
         except Exception:
             return False
