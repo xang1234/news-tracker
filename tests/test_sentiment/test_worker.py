@@ -39,6 +39,41 @@ def _make_document(
     )
 
 
+_TSMC_CONTENT = "Shares rose after TSMC raised its capex guidance."
+_TSMC_START = _TSMC_CONTENT.index("TSMC")
+_RESULT = {"label": "positive", "confidence": 0.9}
+
+
+def _titled_tsmc_doc() -> NormalizedDocument:
+    """A titled doc whose entity offsets index its content, as NER stores them."""
+    return _make_document(
+        "doc_entity",
+        title="Chip stocks rally",
+        content=_TSMC_CONTENT,
+        entities_mentioned=[
+            {"text": "TSMC", "type": "COMPANY", "start": _TSMC_START, "end": _TSMC_START + 4}
+        ],
+    )
+
+
+def _entity_spans(text: str, entities: list[dict]) -> list[str]:
+    return [text[e["start"] : e["end"]] for e in entities]
+
+
+def _entity_worker(queue, database, service, doc: NormalizedDocument) -> SentimentWorker:
+    worker = SentimentWorker(
+        queue=queue,
+        database=database,
+        sentiment_service=service,
+        config=SentimentConfig(enable_entity_sentiment=True),
+    )
+    repo = AsyncMock(spec=DocumentRepository)
+    repo.get_by_ids = AsyncMock(return_value=[doc])
+    repo.update_sentiment_batch = AsyncMock(return_value={doc.id})
+    worker._repository = repo
+    return worker
+
+
 @pytest.fixture
 def mock_queue() -> AsyncMock:
     """Create a mock sentiment queue."""
@@ -166,36 +201,52 @@ class TestSentimentWorker:
         mock_sentiment_service,
     ):
         """NER offsets index doc.content, but the scored text starts with the title."""
-        content = "Shares rose after TSMC raised its capex guidance."
-        start = content.index("TSMC")
-        doc = _make_document(
-            "doc_entity",
-            title="Chip stocks rally",
-            content=content,
-            entities_mentioned=[
-                {"text": "TSMC", "type": "COMPANY", "start": start, "end": start + 4}
-            ],
-        )
-        worker = SentimentWorker(
-            queue=mock_queue,
-            database=mock_database,
-            sentiment_service=mock_sentiment_service,
-            config=SentimentConfig(enable_entity_sentiment=True),
-        )
-        mock_sentiment_service.analyze_with_entities_batch.return_value = [
-            {"label": "positive", "confidence": 0.9}
-        ]
-        mock_repo = AsyncMock(spec=DocumentRepository)
-        mock_repo.get_by_ids = AsyncMock(return_value=[doc])
-        mock_repo.update_sentiment_batch = AsyncMock(return_value={"doc_entity"})
-        worker._repository = mock_repo
+        doc = _titled_tsmc_doc()
+        worker = _entity_worker(mock_queue, mock_database, mock_sentiment_service, doc)
+        mock_sentiment_service.analyze_with_entities_batch.return_value = [_RESULT]
 
         with patch("src.sentiment.worker.get_metrics", return_value=MagicMock()):
             await worker._process_batch([SentimentJob(message_id="m", document_id="doc_entity")])
 
         [(text, entities)] = mock_sentiment_service.analyze_with_entities_batch.await_args.args[0]
-        assert [text[e["start"] : e["end"]] for e in entities] == ["TSMC"]
-        assert doc.entities_mentioned[0]["start"] == start  # stored offsets untouched
+        assert _entity_spans(text, entities) == ["TSMC"]
+        assert doc.entities_mentioned[0]["start"] == _TSMC_START  # stored offsets untouched
+
+    @pytest.mark.asyncio
+    async def test_per_document_retry_keeps_offsets_shifted(
+        self,
+        mock_queue,
+        mock_database,
+        mock_sentiment_service,
+    ):
+        """The fallback after a failed entity batch scores the same shifted input."""
+        doc = _titled_tsmc_doc()
+        worker = _entity_worker(mock_queue, mock_database, mock_sentiment_service, doc)
+        mock_sentiment_service.analyze_with_entities_batch.side_effect = RuntimeError("batch")
+        mock_sentiment_service.analyze_with_entities.return_value = _RESULT
+
+        with patch("src.sentiment.worker.get_metrics", return_value=MagicMock()):
+            await worker._process_batch([SentimentJob(message_id="m", document_id="doc_entity")])
+
+        text, entities = mock_sentiment_service.analyze_with_entities.await_args.args
+        assert _entity_spans(text, entities) == ["TSMC"]
+
+    @pytest.mark.asyncio
+    async def test_run_once_keeps_offsets_shifted(self, mock_database, mock_sentiment_service):
+        """The queue-less backfill path scores the same shifted input."""
+        doc = _titled_tsmc_doc()
+        worker = _entity_worker(None, mock_database, mock_sentiment_service, doc)
+        mock_sentiment_service.analyze_with_entities.return_value = _RESULT
+
+        with (
+            patch("src.sentiment.worker.DocumentRepository", return_value=worker._repository),
+            patch("src.sentiment.worker.redis.from_url", return_value=AsyncMock()),
+        ):
+            stats = await worker.run_once(["doc_entity"])
+
+        assert stats["processed"] == 1
+        text, entities = mock_sentiment_service.analyze_with_entities.await_args.args
+        assert _entity_spans(text, entities) == ["TSMC"]
 
     @pytest.mark.asyncio
     async def test_process_batch_nacks_plain_jobs_on_batch_result_mismatch(
