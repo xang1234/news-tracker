@@ -212,6 +212,49 @@ class TestDailyClusteringAssignment:
         doc_repo.update_themes.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_already_assigned_document_is_not_rewritten(self, config, mock_database):
+        """A doc that already carries its theme (the real-time worker wrote, counted
+        and folded it) is not re-written, re-counted or re-folded into the centroid,
+        but still counts toward the day's metrics."""
+        rng = np.random.default_rng(0)
+        centroid = np.ones(768, dtype=np.float32)
+        centroid /= np.linalg.norm(centroid)
+        old_emb = (centroid + rng.normal(0, 0.001, 768)).astype(np.float32)
+        new_emb = (centroid + rng.normal(0, 0.001, 768)).astype(np.float32)
+        theme = _make_theme(centroid=centroid)
+        assigned = _make_doc(doc_id="doc_old", embedding=old_emb.tolist(), theme_ids=["theme_abc"])
+        fresh = _make_doc(doc_id="doc_new", embedding=new_emb.tolist(), theme_ids=["theme_other"])
+
+        with (
+            patch("src.clustering.daily_job.DocumentRepository") as MockDocRepo,
+            patch("src.clustering.daily_job.ThemeRepository") as MockThemeRepo,
+        ):
+            doc_repo = MockDocRepo.return_value
+            theme_repo = MockThemeRepo.return_value
+            doc_repo.get_with_embeddings_since = AsyncMock(return_value=[assigned, fresh])
+            doc_repo.update_themes = AsyncMock(return_value=True)
+            doc_repo.get_sentiments_for_theme = AsyncMock(return_value=[])
+            theme_repo.get_all = AsyncMock(return_value=[theme])
+            theme_repo.update_centroid = AsyncMock()
+            theme_repo.add_metrics = AsyncMock()
+
+            result = await run_daily_clustering(mock_database, config=config)
+
+        assert result.documents_assigned == 2
+        doc_repo.update_themes.assert_awaited_once_with("doc_new", ["theme_abc"])
+        mock_database.execute.assert_awaited_once_with(
+            "UPDATE themes SET document_count = document_count + $2 WHERE theme_id = $1",
+            "theme_abc",
+            1,
+        )
+        lr = config.centroid_learning_rate
+        theme_id, folded = theme_repo.update_centroid.await_args.args
+        assert theme_id == "theme_abc"
+        expected = ((1 - lr) * centroid + lr * new_emb).astype(np.float32)
+        np.testing.assert_array_equal(folded, expected)
+        assert theme_repo.add_metrics.await_args.args[0].document_count == 2
+
+    @pytest.mark.asyncio
     async def test_weak_assignment_between_thresholds(self, config, mock_database):
         """Documents between new_threshold and assign_threshold get weak assignment."""
         # Create embeddings with moderate similarity (~0.5)
