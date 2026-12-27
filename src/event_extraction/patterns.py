@@ -176,6 +176,10 @@ def _build_patterns() -> dict[str, list[re.Pattern[str]]]:
     return compiled
 
 
+_Patterns = dict[str, list[re.Pattern[str]]]
+_Gates = dict[re.Pattern[str], re.Pattern[str]]
+
+
 def _action_gate(pattern: re.Pattern[str]) -> re.Pattern[str]:
     """Compile a pattern's ``action`` group on its own.
 
@@ -215,17 +219,25 @@ class PatternExtractor:
     ):
         self._config = config or EventExtractionConfig()
         self._normalizer = normalizer or TimeNormalizer()
-        self._patterns: dict[str, list[re.Pattern[str]]] | None = None
-        self._gates: dict[re.Pattern[str], re.Pattern[str]] = {}
+        self._compiled: tuple[_Patterns, _Gates] | None = None
         self._ticker_extractor = None
 
+    def _compile(self) -> tuple[_Patterns, _Gates]:
+        """Patterns and their action gates, built together and published in one assignment.
+
+        A thread never sees patterns without their gates, and a build that raises
+        publishes nothing, so the next call builds again.
+        """
+        if self._compiled is None:
+            patterns = _build_patterns()
+            gates = {p: _action_gate(p) for ps in patterns.values() for p in ps}
+            self._compiled = (patterns, gates)
+        return self._compiled
+
     @property
-    def patterns(self) -> dict[str, list[re.Pattern[str]]]:
+    def patterns(self) -> _Patterns:
         """Lazy-compile patterns on first access."""
-        if self._patterns is None:
-            self._patterns = _build_patterns()
-            self._gates = {p: _action_gate(p) for ps in self._patterns.values() for p in ps}
-        return self._patterns
+        return self._compile()[0]
 
     def _get_ticker_extractor(self):
         """Get TickerExtractor via singleton (avoids circular import)."""
@@ -252,9 +264,10 @@ class PatternExtractor:
         events: list[EventRecord] = []
         seen_spans: set[tuple[int, int]] = set()
 
-        for event_type, compiled_patterns in self.patterns.items():
+        patterns, gates = self._compile()
+        for event_type, compiled_patterns in patterns.items():
             for pattern in compiled_patterns:
-                if not self._gates[pattern].search(text):
+                if not gates[pattern].search(text):
                     continue
                 for match in pattern.finditer(text):
                     span = (match.start(), match.end())
