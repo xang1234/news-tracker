@@ -16,8 +16,10 @@ from src.services.processing_service import ProcessingService
 
 
 @pytest.mark.asyncio
-async def test_cancel_mid_batch_keeps_stages_4_to_6_of_stored_docs() -> None:
+@pytest.mark.parametrize("store_concurrency", [1, 32])
+async def test_cancel_mid_batch_keeps_stages_4_to_6_of_stored_docs(store_concurrency: int) -> None:
     svc = ProcessingService.__new__(ProcessingService)
+    svc._store_concurrency = store_concurrency
     svc._preprocessor = SimpleNamespace(process=lambda doc: doc)
     svc._queue = AsyncMock()
     svc._metrics = MagicMock()
@@ -50,11 +52,13 @@ async def test_cancel_mid_batch_keeps_stages_4_to_6_of_stored_docs() -> None:
 
 
 @pytest.mark.asyncio
-async def test_redis_error_in_dedup_leaves_the_message_pending() -> None:
+@pytest.mark.parametrize("store_concurrency", [1, 32])
+async def test_redis_error_in_dedup_leaves_the_message_pending(store_concurrency: int) -> None:
     """A Redis timeout must not dead-letter the doc: XAUTOCLAIM redelivers it."""
     import redis.asyncio as aioredis
 
     svc = ProcessingService.__new__(ProcessingService)
+    svc._store_concurrency = store_concurrency
     svc._preprocessor = SimpleNamespace(process=lambda doc: doc)
     svc._queue = AsyncMock()
     svc._metrics = MagicMock()
@@ -85,11 +89,13 @@ async def test_redis_error_in_dedup_leaves_the_message_pending() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dropped_db_connection_leaves_the_message_pending() -> None:
+@pytest.mark.parametrize("store_concurrency", [1, 32])
+async def test_dropped_db_connection_leaves_the_message_pending(store_concurrency: int) -> None:
     """A Postgres connection lost mid-store must not dead-letter the docs in flight."""
     import asyncpg
 
     svc = ProcessingService.__new__(ProcessingService)
+    svc._store_concurrency = store_concurrency
     svc._preprocessor = SimpleNamespace(process=lambda doc: doc)
     svc._queue = AsyncMock()
     svc._metrics = MagicMock()

@@ -68,6 +68,7 @@ class ProcessingService:
         embedding_queue: EmbeddingQueue | None = None,
         sentiment_queue: SentimentQueue | None = None,
         batch_size: int = 32,
+        store_concurrency: int | None = None,
         enable_embedding_queue: bool = True,
         enable_sentiment_queue: bool = True,
     ):
@@ -82,6 +83,8 @@ class ProcessingService:
             embedding_queue: Embedding job queue (or create from config)
             sentiment_queue: Sentiment job queue (or create from config)
             batch_size: Documents to process per batch
+            store_concurrency: Docs of a batch in stages 2-6 at once
+                (default: settings.processing_store_concurrency); 1 is serial
             enable_embedding_queue: Whether to publish to embedding queue
             enable_sentiment_queue: Whether to publish to sentiment queue
         """
@@ -94,6 +97,7 @@ class ProcessingService:
         self._enable_embedding_queue = enable_embedding_queue
         self._enable_sentiment_queue = enable_sentiment_queue
         self._batch_size = batch_size
+        self._store_concurrency = store_concurrency or get_settings().processing_store_concurrency
 
         self._repository: DocumentRepository | None = None
         self._running = False
@@ -439,10 +443,11 @@ class ProcessingService:
 
         Stage 1 runs doc by doc: it is CPU-bound and holds one thread. Each kept
         doc's stages 2-6 then run as a task, so their DB and Redis round trips
-        overlap the next doc's preprocessing and each other. A task first waits
-        for the earlier docs it could be a duplicate of, and stage 6 runs in
-        batch order, so every dedup decision and write matches a one-doc-at-a-time
-        pass over the batch.
+        overlap the next doc's preprocessing and each other, up to
+        ``store_concurrency`` tasks at once. A task first waits for the earlier
+        docs it could be a duplicate of, and stage 6 runs in batch order, so every
+        dedup decision and write matches a one-doc-at-a-time pass over the batch.
+        With ``store_concurrency=1`` it is that pass.
 
         Args:
             batch: List of (message_id, document) tuples
@@ -457,9 +462,17 @@ class ProcessingService:
         ack_ids: list[str] = []
         last_writer: dict[str, asyncio.Task[str]] = {}
         tasks: list[tuple[str, asyncio.Task[str]]] = []
+        in_flight: set[asyncio.Task[str]] = set()
 
         try:
             for msg_id, doc in batch:
+                # Bound the stores in flight: each holds a pool connection, and
+                # its dedup locks while it waits for one. The oldest task in
+                # flight waits only on finished ones, so this cannot deadlock.
+                while len(in_flight) >= self._store_concurrency:
+                    _, in_flight = await asyncio.wait(
+                        in_flight, return_when=asyncio.FIRST_COMPLETED
+                    )
                 try:
                     # Stage 1: Preprocessing. NER + coref hold the CPU for up to seconds
                     # per doc, so it runs in a thread and the event loop (shared with
@@ -507,6 +520,7 @@ class ProcessingService:
                 for key in keys:
                     last_writer[key] = task
                 tasks.append((msg_id, task))
+                in_flight.add(task)
 
             outcomes = await asyncio.gather(*(task for _, task in tasks))
         except BaseException:
