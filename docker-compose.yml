@@ -20,6 +20,10 @@ services:
     restart: unless-stopped
     mem_limit: 1g
     cpus: '1.0'
+    # A cpus quota alone lets each backend run on a different core and then throttles
+    # them all; meanwhile they contend on the same shared buffers, so at 10 concurrent
+    # queries each costs ~3.5x the CPU. Pinned to one core, the cost stays flat.
+    cpuset: '0'
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
