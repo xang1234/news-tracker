@@ -384,6 +384,62 @@ def _with_matching_version(dedupe_id: str, object_type: str, predicate: str) -> 
     )
 
 
+async def _fetch_latest_page(
+    db: Database,
+    dedupe_id: str,
+    base_where: str,
+    latest_where: str,
+    params: list[Any],
+    limit: int,
+    offset: int,
+) -> tuple[int, list[Any]]:
+    """Count the IDs whose latest active version matches ``latest_where``, and fetch one page.
+
+    The latest version of each ID is picked from narrow (ID, created_at, record_id)
+    tuples, with ``latest_where`` evaluated on every version as a flag, and only the
+    page's rows are read back whole. Deduping whole rows sorted every payload, which
+    spilled ~400 MB to disk at 300k claims, and a separate count query scanned the
+    table a second time. ``COLLATE "C"`` only makes the grouping sort cheaper: it
+    doesn't change which IDs are equal.
+    """
+    limit_idx = len(params) + 1
+    rows = await db.fetch(
+        f"""
+        WITH {_ACTIVE_READ_MODEL_CTE},
+        versions AS (
+            SELECT {dedupe_id} COLLATE "C" AS dedupe_id, record_id, created_at,
+                   ({latest_where}) AS matches
+            FROM active_read_model
+            WHERE {base_where}
+        ),
+        latest AS (
+            SELECT DISTINCT ON (dedupe_id) record_id, created_at, matches
+            FROM versions
+            ORDER BY dedupe_id, created_at DESC
+        ),
+        matched AS (
+            SELECT record_id, created_at FROM latest WHERE matches
+        ),
+        page AS (
+            SELECT record_id, created_at
+            FROM matched
+            ORDER BY created_at DESC
+            LIMIT ${limit_idx} OFFSET ${limit_idx + 1}
+        )
+        SELECT total.cnt AS total_count, rm.*
+        FROM (SELECT count(*) AS cnt FROM matched) total
+        LEFT JOIN (page JOIN intel_pub.read_model rm USING (record_id)) ON TRUE
+        ORDER BY page.created_at DESC
+        """,
+        *params,
+        limit,
+        offset,
+    )
+    total = int(rows[0]["total_count"]) if rows else 0
+    # A page past the end still returns the count: one row with no read-model columns.
+    return total, [row for row in rows if row["object_id"] is not None]
+
+
 def _claim_references_assertion(assertion_param: str, embedded_param: str) -> str:
     """Claim-payload test for links to an assertion, in forms migration 048 indexes.
 
@@ -685,49 +741,8 @@ async def _list_assertions_impl(
 
     latest_where = " AND ".join(latest_conditions) if latest_conditions else "TRUE"
     params = [*base_params, *latest_params]
-    count_row = await db.fetchrow(
-        f"""
-        WITH {_ACTIVE_READ_MODEL_CTE},
-        all_versions AS (
-            SELECT *, {_ASSERTION_DEDUPE_ID} AS assertion_dedupe_id
-            FROM active_read_model
-            WHERE {base_where}
-        ),
-        latest AS (
-            SELECT DISTINCT ON (assertion_dedupe_id) *
-            FROM all_versions
-            ORDER BY assertion_dedupe_id, created_at DESC
-        )
-        SELECT count(*) AS cnt
-        FROM latest
-        WHERE {latest_where}
-        """,
-        *params,
-    )
-    total = int(count_row["cnt"]) if count_row is not None else 0
-
-    limit_idx = len(params) + 1
-    page_params = [*params, limit, offset]
-    rows = await db.fetch(
-        f"""
-        WITH {_ACTIVE_READ_MODEL_CTE},
-        all_versions AS (
-            SELECT *, {_ASSERTION_DEDUPE_ID} AS assertion_dedupe_id
-            FROM active_read_model
-            WHERE {base_where}
-        ),
-        latest AS (
-            SELECT DISTINCT ON (assertion_dedupe_id) *
-            FROM all_versions
-            ORDER BY assertion_dedupe_id, created_at DESC
-        )
-        SELECT *
-        FROM latest
-        WHERE {latest_where}
-        ORDER BY created_at DESC
-        LIMIT ${limit_idx} OFFSET ${limit_idx + 1}
-        """,
-        *page_params,
+    total, rows = await _fetch_latest_page(
+        db, _ASSERTION_DEDUPE_ID, base_where, latest_where, params, limit, offset
     )
 
     assertions: list[AssertionResponse] = []
@@ -1016,49 +1031,8 @@ async def _list_claims_impl(assertion_id, lane, source_id, claim_status, limit, 
 
     latest_where = " AND ".join(latest_conditions) if latest_conditions else "TRUE"
     params = [*base_params, *latest_params]
-    count_row = await db.fetchrow(
-        f"""
-        WITH {_ACTIVE_READ_MODEL_CTE},
-        all_versions AS (
-            SELECT *, {_CLAIM_DEDUPE_ID} AS claim_dedupe_id
-            FROM active_read_model
-            WHERE {base_where}
-        ),
-        latest AS (
-            SELECT DISTINCT ON (claim_dedupe_id) *
-            FROM all_versions
-            ORDER BY claim_dedupe_id, created_at DESC
-        )
-        SELECT count(*) AS cnt
-        FROM latest
-        WHERE {latest_where}
-        """,
-        *params,
-    )
-    total = int(count_row["cnt"]) if count_row is not None else 0
-
-    limit_idx = len(params) + 1
-    page_params = [*params, limit, offset]
-    rows = await db.fetch(
-        f"""
-        WITH {_ACTIVE_READ_MODEL_CTE},
-        all_versions AS (
-            SELECT *, {_CLAIM_DEDUPE_ID} AS claim_dedupe_id
-            FROM active_read_model
-            WHERE {base_where}
-        ),
-        latest AS (
-            SELECT DISTINCT ON (claim_dedupe_id) *
-            FROM all_versions
-            ORDER BY claim_dedupe_id, created_at DESC
-        )
-        SELECT *
-        FROM latest
-        WHERE {latest_where}
-        ORDER BY created_at DESC
-        LIMIT ${limit_idx} OFFSET ${limit_idx + 1}
-        """,
-        *page_params,
+    total, rows = await _fetch_latest_page(
+        db, _CLAIM_DEDUPE_ID, base_where, latest_where, params, limit, offset
     )
 
     claims: list[ClaimResponse] = []
