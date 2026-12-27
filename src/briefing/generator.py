@@ -50,7 +50,9 @@ class ThemeBriefingService:
         self._themes = theme_repository
         self._retrieval = retrieval_service
         self._config = config or BriefingConfig()
-        self._llm = llm or JsonLLMClient(scoring_config, name="theme_briefing")
+        self._llm = llm or JsonLLMClient(
+            scoring_config, name="theme_briefing", deadline=scoring_config.interactive_llm_deadline
+        )
 
     async def generate(self, theme_id: str) -> ThemeBriefing | None:
         """Generate a briefing for ``theme_id``; None if the theme doesn't exist."""

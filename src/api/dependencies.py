@@ -464,7 +464,6 @@ class AppServices:
         if self.briefing_service is None:
             # Lazy: keep the scoring/LLM packages off the base API import path.
             from src.briefing.generator import ThemeBriefingService
-            from src.scoring.config import ScoringConfig
 
             theme_repository = await self.get_theme_repository()
             retrieval_service = await self.get_claim_retrieval_service()
@@ -473,23 +472,46 @@ class AppServices:
                     self.briefing_service = ThemeBriefingService(
                         theme_repository=theme_repository,
                         retrieval_service=retrieval_service,
-                        scoring_config=ScoringConfig(),
+                        scoring_config=self._interactive_scoring_config(),
                     )
         return self.briefing_service
 
     async def get_qa_service(self) -> Any:
         if self.qa_service is None:
             from src.qa.service import CitedQAService
-            from src.scoring.config import ScoringConfig
 
             retrieval_service = await self.get_claim_retrieval_service()
             async with self._lock_for("qa_service"):
                 if self.qa_service is None:
                     self.qa_service = CitedQAService(
                         retrieval_service=retrieval_service,
-                        scoring_config=ScoringConfig(),
+                        scoring_config=self._interactive_scoring_config(),
                     )
         return self.qa_service
+
+    def _interactive_scoring_config(self) -> Any:
+        """ScoringConfig whose interactive LLM deadline ends before the request timeout.
+
+        A deadline at or past ``request_timeout_seconds`` brings back the 504s it exists
+        to prevent, so it is capped, leaving headroom for retrieval and the response.
+        """
+        from src.scoring.config import ScoringConfig
+
+        scoring = ScoringConfig()
+        timeout = self._settings.request_timeout_seconds
+        if timeout <= 0:
+            return scoring
+        cap = timeout - min(5.0, timeout / 2)
+        if scoring.interactive_llm_deadline <= cap:
+            return scoring
+        logger.warning(
+            "SCORING_INTERACTIVE_LLM_DEADLINE=%.1fs does not fit request_timeout_seconds=%.1fs; "
+            "capping it at %.1fs",
+            scoring.interactive_llm_deadline,
+            timeout,
+            cap,
+        )
+        return scoring.model_copy(update={"interactive_llm_deadline": cap})
 
     async def close(self) -> None:
         async def _close_async_resource(

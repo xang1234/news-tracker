@@ -10,6 +10,7 @@ so each feature owns only its prompt and its parsing.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import time
@@ -45,6 +46,7 @@ class JsonLLMClient:
         name: str,
         breaker: GenericCircuitBreaker | None = None,
         cache: bool = True,
+        deadline: float | None = None,
     ) -> None:
         from src.scoring.circuit_breaker import GenericCircuitBreaker
 
@@ -54,6 +56,8 @@ class JsonLLMClient:
         # Off for one-shot prompts (whole documents) that would only use memory.
         self._cache_enabled = cache
         self._cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        # Total budget per call, retries included; None leaves only the SDK timeout.
+        self._deadline = deadline
         self._breaker = breaker or GenericCircuitBreaker(
             failure_threshold=config.circuit_failure_threshold,
             recovery_timeout=config.circuit_recovery_timeout,
@@ -101,18 +105,21 @@ class JsonLLMClient:
 
         async def _call() -> dict[str, Any] | None:
             client = self._get_client()
-            response = await client.chat.completions.create(
-                model=self._config.openai_model,
-                messages=[{"role": "user", "content": prompt}],
-                response_format={"type": "json_object"},
-            )
+            # Inside the breaker call, so a missed deadline counts as a failure
+            # and cancels the request instead of leaving it running.
+            async with asyncio.timeout(self._deadline):
+                response = await client.chat.completions.create(
+                    model=self._config.openai_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    response_format={"type": "json_object"},
+                )
             content = response.choices[0].message.content
             return json.loads(content) if content else None
 
         try:
             result = await self._breaker.call(_call)
         except Exception as e:  # breaker open, API error, bad JSON — degrade
-            logger.warning("JSON LLM call failed", name=self._name, error=str(e))
+            logger.warning("JSON LLM call failed", name=self._name, error=str(e) or repr(e))
             return None
         if self._cache_enabled and isinstance(result, dict) and result:
             self._cache[prompt] = (time.monotonic() + _CACHE_TTL_SECONDS, copy.deepcopy(result))

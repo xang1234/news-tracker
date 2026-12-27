@@ -43,7 +43,9 @@ class GenericCircuitBreaker:
     - CLOSED: Calls pass through. Consecutive failures tracked.
     - OPEN: Calls rejected with CircuitOpenError. After recovery_timeout,
       moves to HALF_OPEN.
-    - HALF_OPEN: Single probe call allowed. Success → CLOSED, failure → OPEN.
+    - HALF_OPEN: Single probe call allowed; concurrent calls are rejected until
+      it settles. Success → CLOSED, failure → OPEN. Only the probe can reopen the
+      circuit: a call admitted while CLOSED that settles now is just counted.
 
     Args:
         failure_threshold: Consecutive failures before opening circuit.
@@ -94,20 +96,31 @@ class GenericCircuitBreaker:
             CircuitOpenError: If circuit is open and recovery timeout
                 has not elapsed.
         """
+        probe = False
         if self._state == CircuitState.OPEN:
             if time.monotonic() - self._last_failure_time >= self._recovery_timeout:
                 self._state = CircuitState.HALF_OPEN
+                probe = True
                 logger.info(
                     "Circuit breaker %s: OPEN → HALF_OPEN (recovery probe)",
                     self._name,
                 )
             else:
                 raise CircuitOpenError(f"Circuit breaker {self._name} is OPEN")
+        elif self._state == CircuitState.HALF_OPEN:
+            # One probe at a time: the call that moved us to HALF_OPEN is it.
+            raise CircuitOpenError(f"Circuit breaker {self._name} is HALF_OPEN (probe in flight)")
 
         try:
             result = await fn(*args, **kwargs)
         except Exception:
-            self._record_failure()
+            self._record_failure(probe)
+            raise
+        except BaseException:
+            # A cancelled probe proved nothing; reopen so the next call probes again
+            # instead of leaving the breaker stuck in HALF_OPEN.
+            if probe and self._state == CircuitState.HALF_OPEN:
+                self._state = CircuitState.OPEN
             raise
 
         # Success path
@@ -120,18 +133,22 @@ class GenericCircuitBreaker:
         self._consecutive_failures = 0
         return result
 
-    def _record_failure(self) -> None:
+    def _record_failure(self, probe: bool = False) -> None:
         """Record a failure and potentially open the circuit."""
         self._consecutive_failures += 1
         self._last_failure_time = time.monotonic()
 
         if self._state == CircuitState.HALF_OPEN:
-            self._state = CircuitState.OPEN
-            logger.warning(
-                "Circuit breaker %s: HALF_OPEN → OPEN (probe failed)",
-                self._name,
-            )
-        elif self._consecutive_failures >= self._failure_threshold:
+            if probe:
+                self._state = CircuitState.OPEN
+                logger.warning(
+                    "Circuit breaker %s: HALF_OPEN → OPEN (probe failed)",
+                    self._name,
+                )
+        elif (
+            self._state == CircuitState.CLOSED
+            and self._consecutive_failures >= self._failure_threshold
+        ):
             self._state = CircuitState.OPEN
             logger.warning(
                 "Circuit breaker %s: CLOSED → OPEN after %d failures",

@@ -7,7 +7,9 @@ grounding refusal, breaker-open/no-key templated low-confidence). No model, no D
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -55,6 +57,7 @@ class _FakeScoringConfig:
     llm_timeout = 30.0
     circuit_failure_threshold = 5
     circuit_recovery_timeout = 60.0
+    interactive_llm_deadline: float | None = None
 
 
 class _FakeLLM:
@@ -208,3 +211,30 @@ class TestRejectedReplyIsNotReused:
         assert (await svc.answer("Who supplies NVIDIA?")).confidence == CONFIDENCE_LOW
         assert (await svc.answer("Who supplies NVIDIA?")).generated_by == "llm"
         assert completions.calls == 2
+
+
+class _SlowCompletions:
+    """Answers validly, but only after 2 s, well past the test's deadline."""
+
+    async def create(self, **kwargs):
+        await asyncio.sleep(2)
+        content = json.dumps({"segments": [{"text": "x.", "claim_ids": ["claim_a"]}]})
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+
+class _DeadlineScoringConfig(_FakeScoringConfig):
+    interactive_llm_deadline = 0.05
+
+
+class TestInteractiveDeadline:
+    async def test_slow_llm_falls_back_to_low_confidence_within_deadline(self) -> None:
+        # Real JsonLLMClient (no llm= injected), so this covers the deadline wiring.
+        svc = CitedQAService(
+            retrieval_service=_FakeRetrieval([("claim_a", 0.9)]),
+            scoring_config=_DeadlineScoringConfig(),
+        )
+        svc._llm._client = SimpleNamespace(chat=SimpleNamespace(completions=_SlowCompletions()))
+        start = time.monotonic()
+        answer = await svc.answer("Who supplies NVIDIA?")
+        assert time.monotonic() - start < 1.0
+        assert (answer.generated_by, answer.confidence) == ("template", CONFIDENCE_LOW)

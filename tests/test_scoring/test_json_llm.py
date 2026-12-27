@@ -9,6 +9,7 @@ open breaker. The OpenAI client is faked by setting ``_client`` directly.
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -191,3 +192,29 @@ async def test_cache_disabled_always_calls_api() -> None:
     await llm.complete_json("p")
     await llm.complete_json("p")
     assert completions.calls == 2
+
+
+class _HangingCompletions:
+    """A provider that accepts the request and never answers."""
+
+    def __init__(self) -> None:
+        self.cancelled = False
+
+    async def create(self, **kwargs):
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+
+@pytest.mark.asyncio
+async def test_deadline_cancels_hung_call_and_counts_as_failure() -> None:
+    completions = _HangingCompletions()
+    llm = JsonLLMClient(_Config(), name="test", deadline=0.05)
+    llm._client = _fake_client(completions)
+    start = time.monotonic()
+    assert await llm.complete_json("p") is None
+    assert time.monotonic() - start < 1.0
+    assert completions.cancelled  # the request was torn down, not left running
+    assert llm._breaker.consecutive_failures == 1

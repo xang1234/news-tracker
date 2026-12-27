@@ -8,7 +8,9 @@ open, no API key, LLM returns nothing groundable). No model, no DB.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -66,6 +68,7 @@ class _FakeScoringConfig:
     llm_timeout = 30.0
     circuit_failure_threshold = 5
     circuit_recovery_timeout = 60.0
+    interactive_llm_deadline: float | None = None
 
 
 class _FakeLLM:
@@ -249,3 +252,31 @@ class TestRejectedReplyIsNotReused:
         assert (await svc.generate("t1")).generated_by == "llm"
         assert (await svc.generate("t1")).generated_by == "llm"
         assert completions.calls == 2  # the accepted reply is cached
+
+
+class _SlowCompletions:
+    """Answers validly, but only after 2 s, well past the test's deadline."""
+
+    async def create(self, **kwargs):
+        await asyncio.sleep(2)
+        content = json.dumps({"clauses": [{"text": "X.", "claim_ids": ["claim_a"]}]})
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+
+class _DeadlineScoringConfig(_FakeScoringConfig):
+    interactive_llm_deadline = 0.05
+
+
+class TestInteractiveDeadline:
+    async def test_slow_llm_falls_back_to_template_within_deadline(self) -> None:
+        # Real JsonLLMClient (no llm= injected), so this covers the deadline wiring.
+        svc = ThemeBriefingService(
+            theme_repository=_FakeThemeRepo({"t1": _FakeTheme("t1")}),
+            retrieval_service=_FakeRetrieval([_claim("claim_a")]),
+            scoring_config=_DeadlineScoringConfig(),
+        )
+        svc._llm._client = SimpleNamespace(chat=SimpleNamespace(completions=_SlowCompletions()))
+        start = time.monotonic()
+        brief = await svc.generate("t1")
+        assert time.monotonic() - start < 1.0
+        assert brief.generated_by == "template"
