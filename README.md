@@ -28,7 +28,19 @@ docker compose -f docker-compose.yml -f docker-compose.native-ml.yml up -d   # D
 scripts/native-ml-workers.sh                                                 # Ctrl-C stops both
 ```
 
-`device=auto` picks MPS natively and stays on CPU elsewhere, so nothing needs configuring. The default `docker compose up -d` is unchanged and brings the Docker workers back. The script reads `DATABASE_URL`/`REDIS_URL` (localhost by default). The sentiment worker serves metrics on 8004, because the API already publishes 8001.
+- **Ports.** The override also publishes Postgres on `127.0.0.1:15432` and Redis on `127.0.0.1:16379`, and the script defaults to those.
+  - A Homebrew Redis or Postgres on `localhost:6379`/`5432` would otherwise answer instead of the containers, and the workers would wait on an empty queue.
+  - Before starting, the script checks that both servers report Linux, and it exits with an error if either doesn't.
+  - Adding the ports recreates the two containers once. Their data lives on volumes.
+- **Environment.** The script's exported `DATABASE_URL`, `REDIS_URL` and `WORKER_MAX_CONSECUTIVE_FAILURES` override `.env`. Set them in the shell to change them.
+- **Device.** `device=auto` picks CUDA when present, MPS on Apple Silicon, and CPU otherwise, so nothing needs configuring.
+- **No supervisor.** Unlike compose's `restart: unless-stopped`, nothing restarts these workers.
+  - Each worker retries an outage for about 3 hours (`WORKER_MAX_CONSECUTIVE_FAILURES=100`).
+  - If either worker exits, the script stops the other and exits non-zero. Wrap it in your own supervisor if you need restarts.
+  - During an outage, Ctrl-C waits for the workers' current retry delay, which can be up to 2 minutes.
+- **No memory cap.** The compose `mem_limit` doesn't apply natively. The MPS driver cache reached 2.0 GiB after 96 articles through both models.
+- **Metrics.** The sentiment worker serves metrics on 8004, because the API already publishes 8001.
+- **Going back.** The default `docker compose up -d` is unchanged and brings the Docker workers back.
 
 Measured on an M2, torch 2.2.2, fp32. The sample was real financial tweets and news articles, run back to back against the compose workers at their limits (`cpus: 2`, `OMP_NUM_THREADS=2`):
 

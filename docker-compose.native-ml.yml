@@ -1,10 +1,20 @@
 # Opt-in, Apple Silicon only: run the embedding and sentiment workers natively on the Mac
 # (device=auto picks the GPU via MPS) instead of in Docker. Linux containers can't reach
-# MPS or Accelerate's matrix unit, so these two workers run 9-16x faster natively.
+# MPS or Accelerate's matrix unit. On an M2 with the locked torch 2.2.2, native MPS runs
+# FinBERT embedding 9.5x and sentiment 11.3x faster than these containers.
 #   docker compose -f docker-compose.yml -f docker-compose.native-ml.yml up -d
 #   scripts/native-ml-workers.sh
-# Run `docker compose up -d` to bring the Docker workers back.
+# Postgres and Redis are also published on loopback-only ports. A Homebrew Redis or
+# Postgres listening on 127.0.0.1:6379/5432 would otherwise answer the native workers
+# instead of these containers. Adding the ports recreates both containers once; their
+# data is on volumes. Run `docker compose up -d` to bring the Docker workers back.
 services:
+  postgres:
+    ports:
+      - "127.0.0.1:15432:5432"
+  redis:
+    ports:
+      - "127.0.0.1:16379:6379"
   embedding-worker:
     scale: 0
   sentiment-worker:
