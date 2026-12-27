@@ -49,6 +49,23 @@ async def test_array_filters_use_gin_containment(mock_db: AsyncMock) -> None:
 
 
 @pytest.mark.asyncio
+async def test_search_count_raises_work_mem_for_its_own_transaction_only() -> None:
+    conn = AsyncMock()
+    conn.fetchval = AsyncMock(return_value=7)
+    db = MagicMock()
+    db.transaction.return_value.__aenter__.return_value = conn
+    db.fetchval = AsyncMock(return_value=3)
+    repo = DocumentRepository(db)
+
+    assert await repo.list_documents_count(q="chip") == 7
+    conn.execute.assert_awaited_once_with("SET LOCAL work_mem = '32MB'")
+    assert "plainto_tsquery('english', $1)" in conn.fetchval.call_args.args[0]
+
+    assert await repo.list_documents_count(ticker="nvda") == 3
+    db.transaction.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_sentiment_rows_carry_only_the_stored_aggregation_keys(mock_db: AsyncMock) -> None:
     mock_db.fetch.return_value = [
         {
