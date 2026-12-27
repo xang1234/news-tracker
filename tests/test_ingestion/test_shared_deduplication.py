@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -20,6 +21,7 @@ class FakeRedis:
     def __init__(self) -> None:
         self.values: dict[str, str] = {}
         self.sets: dict[str, set[str]] = {}
+        self.zsets: dict[str, set[str]] = {}
         self.pipelines = 0
 
     async def exists(self, key: str) -> bool:
@@ -40,16 +42,35 @@ class FakeRedis:
         if key in self.sets:
             del self.sets[key]
             deleted += 1
+        if key in self.zsets:
+            del self.zsets[key]
+            deleted += 1
         return deleted
 
-    async def smembers(self, key: str) -> set[str]:
-        return set(self.sets.get(key, set()))
+    async def unlink(self, *keys: str) -> int:
+        return sum([await self.delete(key) for key in keys])
+
+    async def scan_iter(self, *, match: str, count: int):
+        del count
+        for key in [*self.values, *self.sets, *self.zsets]:
+            if fnmatch.fnmatchcase(key, match):
+                yield key
 
     async def sadd(self, key: str, *values: str) -> int:
         members = self.sets.setdefault(key, set())
         before = len(members)
         members.update(values)
         return len(members) - before
+
+    async def zadd(self, key: str, mapping: dict[str, float]) -> int:
+        members = self.zsets.setdefault(key, set())
+        before = len(members)
+        members.update(mapping)
+        return len(members) - before
+
+    async def zrange(self, key: str, start: str, end: str, *, bylex: bool = False) -> list[str]:
+        assert bylex and start.startswith("[") and end.startswith("(")
+        return sorted(m for m in self.zsets.get(key, ()) if start[1:] <= m < end[1:])
 
     def pipeline(self, transaction: bool = False) -> FakePipeline:
         del transaction
@@ -289,7 +310,7 @@ async def test_shared_deduplicator_contested_lock_falls_back_safely(duplicate_do
 
     repository = FakeRepository()
     redis_client = FakeRedis()
-    await redis_client.set("dedupe:lsh:warm", "1")
+    await redis_client.set("dedupe:lsh:v2:warm", "1")
 
     dedup = SharedDeduplicator(FakeDatabase(), redis_client=redis_client, threshold=0.5)
     doc = duplicate_documents[0]
@@ -400,10 +421,28 @@ async def test_redelivery_finishes_a_doc_that_committed_but_was_never_indexed(
 
     assert result.is_duplicate is False
     assert result.stored is True
-    buckets = dedup._bucket_keys(dedup.create_signature(doc.content))
-    assert all(doc.id in redis_client.sets[key] for key in buckets)
+    assert await dedup._candidate_document_ids(dedup.create_signature(doc.content)) == {doc.id}
     # A different document with the same content is still an exact duplicate.
     copy = await dedup.store_if_unique(
         doc.model_copy(update={"id": "news_1_copy"}), repository=repository
     )
     assert copy.is_duplicate is True
+
+
+@pytest.mark.asyncio
+async def test_shared_deduplicator_rewarm_drops_legacy_bucket_sets(duplicate_documents) -> None:
+    """Pre-v2 one-set-per-bucket keys never expire: the re-warm deletes them, not live locks."""
+    redis_client = FakeRedis()
+    await redis_client.sadd("dedupe:lsh:band:3:abc", "news_old")
+    await redis_client.set("dedupe:lsh:band:3:abc:lock", "old-worker")
+    repository = FakeRepository()
+    dedup = SharedDeduplicator(FakeDatabase(), redis_client=redis_client, threshold=0.5)
+
+    first = await dedup.store_if_unique(duplicate_documents[0], repository=repository)
+    near = await dedup.store_if_unique(duplicate_documents[1], repository=repository)
+
+    assert "dedupe:lsh:band:3:abc" not in redis_client.sets
+    assert redis_client.values["dedupe:lsh:band:3:abc:lock"] == "old-worker"
+    assert first.stored is True
+    assert near.duplicate_type == "near"
+    assert near.canonical_document_id == duplicate_documents[0].id

@@ -61,6 +61,15 @@ def _minhash(text: str, num_perm: int) -> MinHash:
     return minhash
 
 
+# The shared LSH index keeps each band's buckets in 2**13 small sorted sets
+# ("shards"); a bucket is the lex range of members "{tag}:{document_id}".
+# Redis stores a sorted set of up to 128 members as one compact listpack, so a
+# bucket entry costs ~40 B instead of the ~150 B of one Redis set per bucket
+# (main's layout: 4.7 KB per document). Past ~740k documents (~90 per shard)
+# shards start to outgrow the listpack and cost about what one key per bucket
+# did. Changing the shard or tag layout needs a new key version (":v2:").
+_SHARD_BITS = 13
+
 _COMPARE_AND_DELETE_LUA = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
     return redis.call('DEL', KEYS[1])
@@ -428,7 +437,7 @@ class SharedDeduplicator:
         self.rows_per_band = max(1, num_perm // bands)
         self.lock_ttl_seconds = lock_ttl_seconds
         self.redis_prefix = redis_prefix
-        self._warm_key = f"{self.redis_prefix}:warm"
+        self._warm_key = f"{self.redis_prefix}:v2:warm"
         self._warm_lock_key = f"{self.redis_prefix}:warm_lock"
         self._total_processed = 0
         self._duplicates_found = 0
@@ -573,6 +582,7 @@ class SharedDeduplicator:
             self._indexed_documents = len(rows)
             await self._index_rows(rows)
             await redis_client.set(self._warm_key, "1", ex=86_400)
+            await self._drop_legacy_buckets()
         finally:
             await self._release_lock(self._warm_lock_key, warm_token)
 
@@ -580,28 +590,49 @@ class SharedDeduplicator:
         """Add persisted signatures to their bucket sets, one pipeline per chunk."""
         pipe = self._redis_client.pipeline(transaction=False)
         for count, row in enumerate(rows, start=1):
-            document_id = str(row["document_id"])
             signature = self.deserialize_signature(row["minhash_signature"])
-            for bucket_key in self._bucket_keys(signature):
-                pipe.sadd(bucket_key, document_id)
+            self._queue_index(pipe, str(row["document_id"]), signature)
             if count % chunk_size == 0:
                 await pipe.execute()
         await pipe.execute()
 
+    async def _drop_legacy_buckets(self, batch_size: int = 5_000) -> None:
+        """Delete the one-set-per-bucket keys of the pre-v2 layout, which never expire."""
+        redis_client = self._redis_client
+        batch: list[str] = []
+        try:
+            async for key in redis_client.scan_iter(
+                match=f"{self.redis_prefix}:band:*", count=batch_size
+            ):
+                if not key.endswith(":lock"):  # an old worker's live lock: its TTL frees it
+                    batch.append(key)
+                if len(batch) >= batch_size:
+                    await redis_client.unlink(*batch)
+                    batch.clear()
+            if batch:
+                await redis_client.unlink(*batch)
+        except redis.RedisError:
+            # Only memory is at stake: the next daily re-warm retries.
+            logger.warning("Dropping legacy dedupe bucket keys failed", exc_info=True)
+
     async def _candidate_document_ids(self, signature: list[int]) -> set[str]:
         pipe = self._redis_client.pipeline(transaction=False)
-        for bucket_key in self._bucket_keys(signature):
-            pipe.smembers(bucket_key)
+        for shard_key, tag in self._buckets(signature):
+            # Members "{tag}:{id}" sort in [ "{tag}:", "{tag};" ) because ';' follows ':'.
+            pipe.zrange(shard_key, f"[{tag}:", f"({tag};", bylex=True)
         candidate_ids: set[str] = set()
         for members in await pipe.execute():
-            candidate_ids.update(members)
+            candidate_ids.update(member.partition(":")[2] for member in members)
         return candidate_ids
 
     async def _index_signature(self, document_id: str, signature: list[int]) -> None:
         pipe = self._redis_client.pipeline(transaction=False)
-        for bucket_key in self._bucket_keys(signature):
-            pipe.sadd(bucket_key, document_id)
+        self._queue_index(pipe, document_id, signature)
         await pipe.execute()
+
+    def _queue_index(self, pipe, document_id: str, signature: list[int]) -> None:
+        for shard_key, tag in self._buckets(signature):
+            pipe.zadd(shard_key, {f"{tag}:{document_id}": 0})
 
     async def _acquire_locks(self, bucket_keys: list[str]) -> dict[str, str]:
         redis_client = self._redis_client
@@ -690,8 +721,17 @@ class SharedDeduplicator:
         return [int(item) for item in parsed]
 
     def _bucket_keys(self, signature: list[int]) -> list[str]:
-        """Compute deterministic Redis bucket keys for a signature."""
-        keys: list[str] = []
+        """One name per LSH bucket of a signature, used for its lock."""
+        return [f"{shard_key}:{tag}" for shard_key, tag in self._buckets(signature)]
+
+    def _buckets(self, signature: list[int]) -> list[tuple[str, str]]:
+        """(shard key, bucket tag) for each band of a signature.
+
+        The bucket is 37 bits of the band's SHA-1 (shard + tag). A shorter
+        digest only adds candidates, and each is re-checked against the
+        similarity threshold, so it cannot create a false duplicate.
+        """
+        buckets: list[tuple[str, str]] = []
         for band_index in range(self.bands):
             start = band_index * self.rows_per_band
             end = start + self.rows_per_band
@@ -701,8 +741,9 @@ class SharedDeduplicator:
             band_digest = hashlib.sha1(
                 ":".join(str(value) for value in band).encode("utf-8")
             ).hexdigest()
-            keys.append(f"{self.redis_prefix}:band:{band_index}:{band_digest}")
-        return keys
+            shard = int(band_digest[:4], 16) >> (16 - _SHARD_BITS)
+            buckets.append((f"{self.redis_prefix}:v2:{band_index}:{shard:x}", band_digest[4:10]))
+        return buckets
 
     def _find_nearest_match(
         self,
