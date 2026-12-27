@@ -222,6 +222,11 @@ class NERService:
             logger.info(f"Loading fastcoref model on {device}...")
             self._coref_model = FCoref(device=device)
             logger.info("Coreference model loaded")
+            logger.warning(
+                "Coreference resolution is on: NER runs on the resolved text, so entity "
+                "start/end offsets will not index doc.content for docs of %d+ chars.",
+                self.config.coref_min_length,
+            )
         except ImportError:
             logger.warning(
                 "fastcoref not installed. Coreference resolution disabled. "

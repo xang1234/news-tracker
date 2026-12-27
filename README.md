@@ -244,7 +244,9 @@ XUI_INSTALL=false
 # Model selection
 EMBEDDING_MODEL_NAME=ProsusAI/finbert
 SENTIMENT_MODEL_NAME=ProsusAI/finbert
-NER_SPACY_MODEL=en_core_web_trf
+NER_SPACY_MODEL=en_core_web_sm
+# Coreference resolution is off by default: it rewrites the text, so entity offsets
+# would not index the stored content. Opt in with NER_ENABLE_COREFERENCE=true.
 
 # Processing thresholds
 SPAM_THRESHOLD=0.7
