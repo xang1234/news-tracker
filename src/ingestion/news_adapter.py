@@ -386,9 +386,10 @@ class NewsAdapter(BaseAdapter):
                 response.raise_for_status()
                 articles = response.json()
 
-            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            except httpx.ConnectTimeout:
                 # Every ticker would wait out the same connect timeout; retry next cycle.
-                logger.error(f"Finnhub unreachable ({type(e).__name__}); skipping it this cycle")
+                # A fast ConnectError (refused, DNS, TLS) only skips this ticker.
+                logger.error("Finnhub connect timed out; skipping it this cycle")
                 break
             except Exception as e:
                 logger.error(f"Finnhub error for {ticker}: {e}")

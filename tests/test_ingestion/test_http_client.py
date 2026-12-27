@@ -184,33 +184,6 @@ class TestRetryConfig:
         assert config.is_retryable_status(201) is False
         assert config.is_retryable_status(204) is False
 
-    def test_is_retryable_exception_timeout(self):
-        """Should retry on timeout."""
-        config = RetryConfig()
-        assert config.is_retryable_exception(httpx.TimeoutException("timeout")) is True
-
-    def test_is_retryable_exception_connect_error(self):
-        """Should retry on connection error."""
-        config = RetryConfig()
-        assert config.is_retryable_exception(httpx.ConnectError("connection failed")) is True
-
-    def test_is_retryable_exception_read_error(self):
-        """Should retry on read error."""
-        config = RetryConfig()
-        assert config.is_retryable_exception(httpx.ReadError("read failed")) is True
-
-    def test_is_retryable_exception_other(self):
-        """Should not retry on other exceptions."""
-        config = RetryConfig()
-
-        assert config.is_retryable_exception(ValueError("bad value")) is False
-        assert (
-            config.is_retryable_exception(
-                httpx.HTTPStatusError("error", request=None, response=None)
-            )
-            is False
-        )
-
 
 class TestHTTPClient:
     """Tests for HTTPClient."""
@@ -444,10 +417,12 @@ class TestHTTPClient:
         assert call_count == 2
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout])
+    @pytest.mark.parametrize(
+        ("error", "attempts"), [(httpx.ConnectError, 2), (httpx.ConnectTimeout, 1)]
+    )
     @respx.mock
-    async def test_unreachable_host_is_tried_once_per_client(self, error):
-        """A host that never accepts a connection is not retried until the next client."""
+    async def test_unreachable_host_is_tried_once_per_client(self, error, attempts):
+        """A dead host is not tried again until the next client; a failed connect gets one retry."""
         down = respx.get("https://down.example.com/data").mock(side_effect=error("no connection"))
         respx.get("https://up.example.com/data").mock(return_value=httpx.Response(200))
 
@@ -457,13 +432,27 @@ class TestHTTPClient:
                 with pytest.raises(HTTPClientError):
                     await client.get("https://down.example.com/data")
             up = await client.get("https://up.example.com/data")
-        assert down.call_count == 1
+        assert down.call_count == attempts
         assert up.status_code == 200
 
         async with HTTPClient(retry_config=config) as client:  # next cycle
             with pytest.raises(HTTPClientError):
                 await client.get("https://down.example.com/data")
-        assert down.call_count == 2
+        assert down.call_count == 2 * attempts
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_refused_connect_then_success_keeps_the_host(self):
+        """A provider restarting (one refused connect) recovers within the cycle."""
+        route = respx.get("https://api.example.com/data").mock(
+            side_effect=[httpx.ConnectError("refused"), httpx.Response(200), httpx.Response(200)]
+        )
+
+        config = RetryConfig(max_retries=3, base_delay=0.01, jitter_factor=0.0)
+        async with HTTPClient(retry_config=config) as client:
+            assert (await client.get("https://api.example.com/data")).status_code == 200
+            assert (await client.get("https://api.example.com/data")).status_code == 200
+        assert route.call_count == 3
 
     @pytest.mark.asyncio
     @respx.mock
@@ -614,3 +603,4 @@ def test_parse_retry_after_accepts_both_forms():
     assert 28 <= parse_retry_after(format_datetime(when, usegmt=True)) <= 30
     assert parse_retry_after("7") == 7.0
     assert parse_retry_after("soon") is None
+    assert parse_retry_after("Mon, 01 Jan 2024 99999999999999999999:00:00 GMT") is None

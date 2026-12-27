@@ -120,23 +120,24 @@ class TestRedditUnreachableHost:
 
     @pytest.mark.asyncio
     @respx.mock
-    async def test_connect_failure_skips_remaining_subreddits(self):
+    async def test_connect_timeout_skips_remaining_subreddits(self):
         calls = []
 
         def hot(request):
             calls.append(request.url.path)
-            raise httpx.ConnectError("refused")
+            raise httpx.ConnectTimeout("no route")
 
         adapter = self._adapter(hot)
         assert [item async for item in adapter._fetch_raw()] == []
         assert len(calls) == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.ConnectError])
     @respx.mock
-    async def test_read_timeout_moves_on_to_next_subreddit(self):
+    async def test_transient_failure_moves_on_to_next_subreddit(self, error):
         def hot(request):
             if request.url.path.endswith("/r/a/hot"):
-                raise httpx.ReadTimeout("slow")
+                raise error("slow, or a DNS blip")
             return httpx.Response(200, json={"data": {"children": [{"data": {"id": "p"}}]}})
 
         adapter = self._adapter(hot)
