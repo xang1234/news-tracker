@@ -71,7 +71,8 @@ class TestMockAdapter:
 
         spam_count = 0
         async for doc in adapter.fetch():
-            if "discord" in doc.content.lower() or "join" in doc.content.lower():
+            # Match on id: only 2 of the 4 spam templates say "discord"/"join".
+            if "_mock_spam_" in doc.id:
                 spam_count += 1
 
         # Should have some spam content (roughly 10%)
