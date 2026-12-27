@@ -39,3 +39,29 @@ async def test_first_publication_yields_before_a_slow_later_one_answers() -> Non
 
     assert first["publication_slug"] == "first"
     assert rest == ["second"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_moved_publication_follows_https_redirect_but_not_a_downgrade() -> None:
+    """Substack 301s publications that moved to a custom domain; plain http is refused."""
+    respx.get("https://moved.substack.com/feed").mock(
+        return_value=httpx.Response(301, headers={"Location": "https://www.moved.com/feed"})
+    )
+    respx.get("https://www.moved.com/feed").mock(
+        return_value=httpx.Response(200, text=RSS.format(slug="moved"))
+    )
+    respx.get("https://downgraded.substack.com/feed").mock(
+        return_value=httpx.Response(301, headers={"Location": "http://downgraded.com/feed"})
+    )
+    plain_http = respx.get("http://downgraded.com/feed").mock(
+        return_value=httpx.Response(200, text=RSS.format(slug="downgraded"))
+    )
+    adapter = SubstackAdapter(
+        publications=[("moved", "Moved", ""), ("downgraded", "Downgraded", "")]
+    )
+
+    slugs = [item["publication_slug"] async for item in adapter._fetch_raw()]
+
+    assert slugs == ["moved"]
+    assert not plain_http.called
