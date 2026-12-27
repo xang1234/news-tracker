@@ -345,3 +345,41 @@ class TestEventTypesCoverage:
                     found = True
                     break
             assert found, f"No patterns matched for event_type={event_type}"
+
+
+class TestActionGate:
+    """Event extraction skips a pattern when its action group finds nothing."""
+
+    def test_every_pattern_requires_its_action_group(self, pattern_extractor):
+        """The skip is exact only while no pattern can match without its action."""
+        from re import _constants as c
+        from re import _parser
+
+        def required(items, optional, out):
+            for op, av in items:
+                if op is c.SUBPATTERN:
+                    out[av[0]] = not optional
+                    required(av[3], optional, out)
+                elif op in (c.MAX_REPEAT, c.MIN_REPEAT, c.POSSESSIVE_REPEAT):
+                    required(av[2], optional or av[0] == 0, out)
+                elif op in (c.BRANCH, c.GROUPREF_EXISTS):
+                    for branch in av[-1] if op is c.BRANCH else av[1:]:
+                        if branch is not None:
+                            required(branch, True, out)
+            return out
+
+        for patterns in pattern_extractor.patterns.values():
+            for pattern in patterns:
+                groups = required(_parser.parse(pattern.pattern, pattern.flags), False, {})
+                assert groups[pattern.groupindex["action"]], pattern.pattern
+
+    def test_gate_is_the_action_group(self, pattern_extractor):
+        """Each gate matches what the pattern's own action group matched."""
+        texts = ["TSMC is expanding fab capacity in Arizona.", "NVIDIA launched the H200 GPU."]
+        events = [e for t in texts for e in pattern_extractor.extract(_make_doc(t))]
+        assert {e.event_type for e in events} == {"capacity_expansion", "product_launch"}
+        for event in events:
+            gates = [
+                pattern_extractor._gates[p] for p in pattern_extractor.patterns[event.event_type]
+            ]
+            assert any(g.fullmatch(event.action) for g in gates)

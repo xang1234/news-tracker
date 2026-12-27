@@ -176,6 +176,26 @@ def _build_patterns() -> dict[str, list[re.Pattern[str]]]:
     return compiled
 
 
+def _action_gate(pattern: re.Pattern[str]) -> re.Pattern[str]:
+    """Compile a pattern's ``action`` group on its own.
+
+    Every pattern requires its action group, so a text in which the group alone
+    finds nothing cannot match the whole pattern. Searching for the action
+    first skips the expensive scan (a lazy actor/object prefix tried at every
+    position) without changing which events are found.
+    """
+    source = pattern.pattern
+    start = source.index("(?P<action>") + len("(?P<action>")
+    depth, i = 1, start
+    while depth:
+        if source[i] == "\\":
+            i += 2
+            continue
+        depth += {"(": 1, ")": -1}.get(source[i], 0)
+        i += 1
+    return re.compile(source[start : i - 1], pattern.flags)
+
+
 class PatternExtractor:
     """
     Regex-based event extractor for semiconductor financial text.
@@ -196,6 +216,7 @@ class PatternExtractor:
         self._config = config or EventExtractionConfig()
         self._normalizer = normalizer or TimeNormalizer()
         self._patterns: dict[str, list[re.Pattern[str]]] | None = None
+        self._gates: dict[re.Pattern[str], re.Pattern[str]] = {}
         self._ticker_extractor = None
 
     @property
@@ -203,6 +224,7 @@ class PatternExtractor:
         """Lazy-compile patterns on first access."""
         if self._patterns is None:
             self._patterns = _build_patterns()
+            self._gates = {p: _action_gate(p) for ps in self._patterns.values() for p in ps}
         return self._patterns
 
     def _get_ticker_extractor(self):
@@ -232,6 +254,8 @@ class PatternExtractor:
 
         for event_type, compiled_patterns in self.patterns.items():
             for pattern in compiled_patterns:
+                if not self._gates[pattern].search(text):
+                    continue
                 for match in pattern.finditer(text):
                     span = (match.start(), match.end())
 
