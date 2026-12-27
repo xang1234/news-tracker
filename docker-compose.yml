@@ -23,7 +23,11 @@ services:
     # A cpus quota alone lets each backend run on a different core and then throttles
     # them all; meanwhile they contend on the same shared buffers, so at 10 concurrent
     # queries each costs ~3.5x the CPU. Pinned to one core, the cost stays flat.
-    cpuset: '0'
+    # Override with POSTGRES_CPUSET in .env (see .env.example): another CPU when several
+    # stacks share a host, since each defaults to CPU 0 and they would split it; one
+    # Docker can use if it can't use CPU 0 ("Requested CPUs are not available"); or empty
+    # to turn pinning off.
+    cpuset: "${POSTGRES_CPUSET-0}"
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
