@@ -416,19 +416,53 @@ class ProcessingService:
             batch_timeout=5.0,
             block_ms=5000,
         ):
-            await self._process_batch([(msg.message_id, msg.document) for msg in msgs])
+            await self._process_batch(
+                [(msg.message_id, msg.document) for msg in msgs],
+                first_deliveries={msg.message_id for msg in msgs if msg.retry_count == 0},
+            )
             if not self._running:
                 break
+
+    async def _stored_repeats(
+        self,
+        batch: list[tuple[str, NormalizedDocument]],
+        first_deliveries: set[str],
+    ) -> set[str]:
+        """Message ids of first deliveries whose exact content is already stored.
+
+        Adapters return their latest N items every poll, so most docs in a cycle
+        were stored by an earlier one. For those, store_if_unique writes nothing
+        (an exact match is another doc's duplicate or this doc's own row), so
+        preprocessing, the embedding/sentiment re-queues and claim extraction are
+        wasted. Redeliveries still run in full: they may be finishing a delivery
+        that committed but never indexed.
+        """
+        assert self._repository is not None
+        prints = {
+            msg_id: self._deduplicator.build_exact_fingerprint(doc)
+            for msg_id, doc in batch
+            if msg_id in first_deliveries
+        }
+        if not prints:
+            return set()
+        try:
+            stored = await self._repository.existing_exact_fingerprints(list(set(prints.values())))
+        except Exception as e:
+            logger.warning("Repeat lookup failed, processing batch in full", error=str(e))
+            return set()
+        return {msg_id for msg_id, fp in prints.items() if fp in stored}
 
     async def _process_batch(
         self,
         batch: list[tuple[str, NormalizedDocument]],
+        first_deliveries: set[str] | None = None,
     ) -> None:
         """
         Process a batch of documents.
 
         Args:
             batch: List of (message_id, document) tuples
+            first_deliveries: Message ids read for the first time (not reclaimed)
         """
         if not batch:
             return
@@ -440,8 +474,14 @@ class ProcessingService:
         duplicates = 0
         errors = 0
         ack_ids: list[str] = []
+        repeats = await self._stored_repeats(batch, first_deliveries or set())
 
         for msg_id, doc in batch:
+            if msg_id in repeats:
+                duplicates += 1
+                self._metrics.duplicates_detected.labels(platform=doc.platform).inc()
+                ack_ids.append(msg_id)
+                continue
             try:
                 # Stage 1: Preprocessing. NER + coref hold the CPU for up to seconds
                 # per doc, so it runs in a thread and the event loop (shared with
