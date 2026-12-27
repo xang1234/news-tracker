@@ -1,0 +1,11 @@
+# Opt-in, Apple Silicon only: run the embedding and sentiment workers natively on the Mac
+# (device=auto picks the GPU via MPS) instead of in Docker. Linux containers can't reach
+# MPS or Accelerate's matrix unit, so these two workers run 9-16x faster natively.
+#   docker compose -f docker-compose.yml -f docker-compose.native-ml.yml up -d
+#   scripts/native-ml-workers.sh
+# Run `docker compose up -d` to bring the Docker workers back.
+services:
+  embedding-worker:
+    scale: 0
+  sentiment-worker:
+    scale: 0

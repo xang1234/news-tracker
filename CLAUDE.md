@@ -35,6 +35,20 @@ Test markers: `@pytest.mark.performance` (benchmarks), `@pytest.mark.integration
 
 **Apple Silicon: the venv must be native arm64.** `.python-version` pins 3.11 (torch 2.2.2 ships only cp311/cp312 wheels), and uv then picks its native arm64 build. A venv made from Intel Homebrew Python (`/usr/local/...`) runs under Rosetta 2, which has no AVX. Measured on an M2: torch CPU inference is 2.8–4.3x slower, NER 4.3x, pytest 1.4x. MPS inference, which `device=auto` already picks, is the same either way. `news-tracker health` warns when this happens. To rebuild: `rm -rf .venv && uv sync --extra dev`. Check with `file .venv/bin/python`.
 
+**Native ML workers (opt-in, Apple Silicon).** Linux containers can't reach MPS or Accelerate/AMX. In the Docker VM, torch SGEMM gets about 40 GFLOPS/CPU-s, against about 450 natively. `docker compose -f docker-compose.yml -f docker-compose.native-ml.yml up -d` scales `embedding-worker`/`sentiment-worker` to 0. `scripts/native-ml-workers.sh` then runs both on the host against the compose Postgres/Redis, with `device=auto` resolving to MPS.
+
+Speedup vs the compose workers on an M2 (fp32, identical outputs):
+
+| Model | Native MPS vs compose worker |
+|---|---|
+| FinBERT embedding | 9.5x |
+| Sentiment | 11.3x |
+| MiniLM | 3.8x (native CPU 4.5x) |
+
+Full table: README. Leaving `OMP_NUM_THREADS` unset or at 1 makes no difference on MPS. The sentiment worker uses metrics port 8004, because 8001 is the API's. Defaults are unchanged.
+
+Follow-up: torch 2.16 adds another ~1.5x on MPS (FinBERT 14x, sentiment 16x, MiniLM 15x). It needs a uv marker fork, because 2.2.2 is the last Intel-Mac wheel.
+
 ## Frontend (Node.js)
 
 ### Node.js Setup

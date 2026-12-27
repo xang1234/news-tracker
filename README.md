@@ -19,6 +19,33 @@ docker compose up -d
 uv run news-tracker init-db
 ```
 
+#### Optional: native ML workers on Apple Silicon
+
+Docker on a Mac runs a Linux VM, and Linux there can't reach the Mac's GPU (MPS) or Accelerate's matrix unit. Inside it, torch gets about 40 GFLOPS per CPU-second, against about 450 natively. The embedding and sentiment workers can instead run on the host, against the compose Postgres and Redis:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.native-ml.yml up -d   # Docker ML workers scaled to 0
+scripts/native-ml-workers.sh                                                 # Ctrl-C stops both
+```
+
+`device=auto` picks MPS natively and stays on CPU elsewhere, so nothing needs configuring. The default `docker compose up -d` is unchanged and brings the Docker workers back. The script reads `DATABASE_URL`/`REDIS_URL` (localhost by default). The sentiment worker serves metrics on 8004, because the API already publishes 8001.
+
+Measured on an M2, torch 2.2.2, fp32. The sample was real financial tweets and news articles, run back to back against the compose workers at their limits (`cpus: 2`, `OMP_NUM_THREADS=2`):
+
+| Model | Docker docs/s | Native CPU | Native MPS | CPU-s/doc, Docker → MPS |
+|---|---|---|---|---|
+| FinBERT 768 embedding | 0.66 | 3.3x | **9.5x** | 3.01 → 0.038 |
+| ProsusAI/finbert sentiment | 2.12 | 3.5x | **11.3x** | 0.94 → 0.011 |
+| MiniLM 384 embedding (tweets)¹ | 57.6 | 4.5x | 3.8x | 0.036 → 0.0045 |
+
+¹ From a noisier run (host load 11–23, against 4–8 for the rows above).
+
+Outputs match the Docker workers. Over 1,024 docs per model:
+- FinBERT and MiniLM: cosine ≥ 0.999999999998, with identical top-10 neighbours.
+- Sentiment: 100% label agreement, score MAE ≤ 3.3e-7.
+
+NER/coref stays in the `worker` container. Natively it is only 2.8x faster, because fastcoref is about 95% of that stage.
+
 ### 2) Create Reproducible Mock State
 
 ```bash
