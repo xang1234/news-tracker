@@ -20,6 +20,12 @@ from src.queues import BaseRedisQueue, QueueConfig, StreamConfig
 logger = logging.getLogger(__name__)
 
 
+def _stream_id(entry_id: str) -> tuple[int, int]:
+    """Order stream ids numerically: "10-0" comes after "9-0"."""
+    ms, _, seq = entry_id.partition("-")
+    return int(ms), int(seq or 0)
+
+
 @dataclass
 class QueueMessage:
     """A message from the queue with its ID for acknowledgment."""
@@ -95,6 +101,33 @@ class DocumentQueue(BaseRedisQueue[QueueMessage]):
     def _set_job_retry_count(self, job: QueueMessage, retry_count: int) -> None:
         """Set retry count on QueueMessage."""
         job.retry_count = retry_count
+
+    async def ack_batch(self, message_ids: list[str]) -> None:
+        """Acknowledge, then drop the entries every consumer group is done with."""
+        await super().ack_batch(message_ids)
+        try:
+            await self._trim_acked()
+        except Exception as e:
+            logger.warning(f"Trimming acked entries failed: {e}")
+
+    async def _trim_acked(self) -> None:
+        """XTRIM below the oldest entry any consumer group still needs.
+
+        MAXLEN keeps the newest entries whether or not they were processed, so
+        at a 60 s poll the stream sits at its cap: about 2 KB per entry, ~200 MB
+        at 100k entries of documents already stored. A group still needs its
+        oldest pending entry and everything after its last delivered one.
+        """
+        stream = self.stream_config.stream_name
+        floor: str | None = None
+        for group in await self.redis.xinfo_groups(stream):
+            needed = group["last-delivered-id"]
+            if group["pending"]:
+                oldest_pending = (await self.redis.xpending(stream, group["name"]))["min"]
+                needed = min(needed, oldest_pending, key=_stream_id)
+            floor = needed if floor is None else min(floor, needed, key=_stream_id)
+        if floor is not None:
+            await self.redis.xtrim(stream, minid=floor, approximate=True)
 
     async def publish(self, doc: NormalizedDocument) -> str:
         """
