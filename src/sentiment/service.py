@@ -17,6 +17,7 @@ import structlog
 from src.inference.redis_cache import mget_json, setex_json
 from src.inference.runtime import (
     RuntimeSelection,
+    from_pretrained_local_first,
     get_ort,
     get_torch,
     is_onnx_available,
@@ -143,7 +144,8 @@ class SentimentService:
 
         from transformers import AutoTokenizer
 
-        self._tokenizer = AutoTokenizer.from_pretrained(
+        self._tokenizer = from_pretrained_local_first(
+            AutoTokenizer,
             model_source,
             model_max_length=self._config.max_sequence_length,
         )
@@ -153,7 +155,8 @@ class SentimentService:
             from transformers import AutoModelForSequenceClassification
 
             device = self._detect_device()
-            self._model = AutoModelForSequenceClassification.from_pretrained(
+            self._model = from_pretrained_local_first(
+                AutoModelForSequenceClassification,
                 self._config.model_name,
             )
             self._model.to(device)

@@ -47,6 +47,20 @@ def get_torch() -> Any:
     return _torch_module
 
 
+def from_pretrained_local_first(loader: Any, source: str, **kwargs: Any) -> Any:
+    """``loader.from_pretrained`` from the local Hugging Face cache; the Hub only on a miss.
+
+    Without ``local_files_only`` transformers HEADs the Hub for every file even when
+    the model is fully cached, and huggingface_hub retries a dead Hub for ~46 s per
+    model (166 s when packets are dropped). Refresh a cached model with
+    ``huggingface-cli download <repo>``.
+    """
+    try:
+        return loader.from_pretrained(source, local_files_only=True, **kwargs)
+    except OSError:
+        return loader.from_pretrained(source, **kwargs)
+
+
 def get_ort() -> Any:
     """Lazily import and return the onnxruntime module, or None if unavailable."""
     global _ort_module
