@@ -15,6 +15,7 @@ import asyncio
 import time
 from typing import Any
 
+import asyncpg
 import structlog
 from redis.exceptions import RedisError
 
@@ -30,6 +31,15 @@ from src.storage.database import Database
 from src.storage.repository import DocumentRepository
 
 logger = structlog.get_logger(__name__)
+
+# A lost Redis or Postgres connection, or an I/O timeout: the doc itself is fine.
+# InterfaceError is what asyncpg raises on a connection that closed under it.
+_TRANSIENT_STORE_ERRORS = (
+    RedisError,
+    asyncpg.PostgresConnectionError,
+    asyncpg.InterfaceError,
+    OSError,
+)
 
 
 class ProcessingService:
@@ -58,6 +68,7 @@ class ProcessingService:
         embedding_queue: EmbeddingQueue | None = None,
         sentiment_queue: SentimentQueue | None = None,
         batch_size: int = 32,
+        store_concurrency: int | None = None,
         enable_embedding_queue: bool = True,
         enable_sentiment_queue: bool = True,
     ):
@@ -72,6 +83,8 @@ class ProcessingService:
             embedding_queue: Embedding job queue (or create from config)
             sentiment_queue: Sentiment job queue (or create from config)
             batch_size: Documents to process per batch
+            store_concurrency: Docs of a batch in stages 2-6 at once
+                (default: settings.processing_store_concurrency); 1 is serial
             enable_embedding_queue: Whether to publish to embedding queue
             enable_sentiment_queue: Whether to publish to sentiment queue
         """
@@ -84,6 +97,7 @@ class ProcessingService:
         self._enable_embedding_queue = enable_embedding_queue
         self._enable_sentiment_queue = enable_sentiment_queue
         self._batch_size = batch_size
+        self._store_concurrency = store_concurrency or get_settings().processing_store_concurrency
 
         self._repository: DocumentRepository | None = None
         self._running = False
@@ -427,6 +441,14 @@ class ProcessingService:
         """
         Process a batch of documents.
 
+        Stage 1 runs doc by doc: it is CPU-bound and holds one thread. Each kept
+        doc's stages 2-6 then run as a task, so their DB and Redis round trips
+        overlap the next doc's preprocessing and each other, up to
+        ``store_concurrency`` tasks at once. A task first waits for the earlier
+        docs it could be a duplicate of, and stage 6 runs in batch order, so every
+        dedup decision and write matches a one-doc-at-a-time pass over the batch.
+        With ``store_concurrency=1`` it is that pass.
+
         Args:
             batch: List of (message_id, document) tuples
         """
@@ -435,133 +457,88 @@ class ProcessingService:
 
         assert self._repository is not None
         start_time = time.monotonic()
-        processed = 0
         filtered = 0
-        duplicates = 0
         errors = 0
         ack_ids: list[str] = []
+        last_writer: dict[str, asyncio.Task[str]] = {}
+        tasks: list[tuple[str, asyncio.Task[str]]] = []
+        in_flight: set[asyncio.Task[str]] = set()
 
-        for msg_id, doc in batch:
-            try:
-                # Stage 1: Preprocessing. NER + coref hold the CPU for up to seconds
-                # per doc, so it runs in a thread and the event loop (shared with
-                # ingestion in the `worker` command) keeps serving I/O meanwhile.
+        try:
+            for msg_id, doc in batch:
+                # Bound the stores in flight: each holds a pool connection, and
+                # its dedup locks while it waits for one. The oldest task in
+                # flight waits only on finished ones, so this cannot deadlock.
+                while len(in_flight) >= self._store_concurrency:
+                    _, in_flight = await asyncio.wait(
+                        in_flight, return_when=asyncio.FIRST_COMPLETED
+                    )
                 try:
-                    stage_start = time.monotonic()
-                    doc = await asyncio.to_thread(self._preprocessor.process, doc)
-                    self._metrics.record_stage_latency(
-                        "preprocessing",
-                        time.monotonic() - stage_start,
-                    )
-                except Exception as e:
-                    errors += 1
-                    logger.error(
-                        "Error in preprocessing",
-                        doc_id=doc.id,
-                        error=str(e),
-                    )
-                    self._metrics.record_error(
-                        "preprocessing",
-                        type(e).__name__,
-                        is_adapter=False,
-                    )
-                    await self._queue.nack(msg_id, str(e))
-                    continue
-
-                # Check if filtered
-                if doc.should_filter:
-                    filtered += 1
-                    self._metrics.spam_filtered.labels(
-                        platform=doc.platform,
-                    ).inc()
-                    ack_ids.append(msg_id)
-                    continue
-
-                # Stage 2/3: Shared deduplication + transactional storage
-                try:
-                    stage_start = time.monotonic()
-                    dedup_result = await self._deduplicator.store_if_unique(
-                        doc,
-                        repository=self._repository,
-                    )
-                    self._metrics.record_stage_latency(
-                        "deduplication",
-                        time.monotonic() - stage_start,
-                    )
-                except Exception as e:
-                    errors += 1
-                    logger.error(
-                        "Error in deduplication/storage",
-                        doc_id=doc.id,
-                        error=str(e),
-                    )
-                    self._metrics.record_error(
-                        "deduplication",
-                        type(e).__name__,
-                        is_adapter=False,
-                    )
-                    # Redis trouble is transient: leave the message pending so
-                    # XAUTOCLAIM redelivers it (and DLQs it after max attempts).
-                    # A nack would dead-letter it, and nothing replays the DLQ.
-                    if not isinstance(e, RedisError):
+                    # Stage 1: Preprocessing. NER + coref hold the CPU for up to seconds
+                    # per doc, so it runs in a thread and the event loop (shared with
+                    # ingestion in the `worker` command) keeps serving I/O meanwhile.
+                    try:
+                        stage_start = time.monotonic()
+                        doc = await asyncio.to_thread(self._preprocessor.process, doc)
+                        self._metrics.record_stage_latency(
+                            "preprocessing",
+                            time.monotonic() - stage_start,
+                        )
+                    except Exception as e:
+                        errors += 1
+                        logger.error(
+                            "Error in preprocessing",
+                            doc_id=doc.id,
+                            error=str(e),
+                        )
+                        self._metrics.record_error(
+                            "preprocessing",
+                            type(e).__name__,
+                            is_adapter=False,
+                        )
                         await self._queue.nack(msg_id, str(e))
+                        continue
+
+                    # Check if filtered
+                    if doc.should_filter:
+                        filtered += 1
+                        self._metrics.spam_filtered.labels(
+                            platform=doc.platform,
+                        ).inc()
+                        ack_ids.append(msg_id)
+                        continue
+
+                    keys = self._deduplicator.collision_keys(doc)
+                except Exception as e:
+                    self._log_unexpected_error(doc, e)
+                    errors += 1
                     continue
 
-                if dedup_result.is_duplicate:
-                    duplicates += 1
-                    self._metrics.duplicates_detected.labels(
-                        platform=doc.platform,
-                    ).inc()
-                    ack_ids.append(msg_id)
-                    continue
+                after = {last_writer[key] for key in keys if key in last_writer}
+                previous = tasks[-1][1] if tasks else None
+                task = asyncio.create_task(self._store_and_finish(msg_id, doc, after, previous))
+                for key in keys:
+                    last_writer[key] = task
+                tasks.append((msg_id, task))
+                in_flight.add(task)
 
-                # Stage 4: Queue for embedding generation
-                if self._embedding_queue:
-                    try:
-                        await self._embedding_queue.publish(doc.id)
-                    except Exception as e:
-                        # Log but don't fail the document processing
-                        logger.warning(
-                            "Failed to queue embedding job",
-                            doc_id=doc.id,
-                            error=str(e),
-                        )
+            outcomes = await asyncio.gather(*(task for _, task in tasks))
+        except BaseException:
+            # Cancelled mid-batch: stop the stores too, or they would race the
+            # shutdown that closes their DB pool. Nothing was acked, so every
+            # message is redelivered.
+            for _, task in tasks:
+                task.cancel()
+            raise
 
-                # Stage 5: Queue for sentiment analysis
-                if self._sentiment_queue:
-                    try:
-                        await self._sentiment_queue.publish(doc.id)
-                    except Exception as e:
-                        # Log but don't fail the document processing
-                        logger.warning(
-                            "Failed to queue sentiment job",
-                            doc_id=doc.id,
-                            error=str(e),
-                        )
-
-                # Stage 6: Extract narrative claims (events/entities → claims)
-                if self._claim_extraction_enabled and self._claim_repo is not None:
-                    await self._extract_and_persist_claims(doc, self._claim_repo)
-
-                processed += 1
-                self._metrics.documents_stored.labels(
-                    platform=doc.platform,
-                ).inc()
-                ack_ids.append(msg_id)
-
-            except Exception as e:
-                # Catch any unexpected errors (e.g., from queue.nack itself)
-                errors += 1
-                logger.error(
-                    "Unexpected error processing document",
-                    doc_id=doc.id,
-                    error=str(e),
-                )
-                self._metrics.record_error(
-                    "unknown",
-                    type(e).__name__,
-                    is_adapter=False,
-                )
+        processed = outcomes.count("stored")
+        duplicates = outcomes.count("duplicate")
+        errors += outcomes.count("error")
+        ack_ids += [
+            msg_id
+            for (msg_id, _), outcome in zip(tasks, outcomes, strict=True)
+            if outcome != "error"
+        ]
 
         # Acknowledge every finished message with one XACK. Unacked messages
         # stay pending and are redelivered (then caught as duplicates).
@@ -584,6 +561,110 @@ class ProcessingService:
             duplicates=duplicates,
             errors=errors,
             elapsed_seconds=round(elapsed, 2),
+        )
+
+    async def _store_and_finish(
+        self,
+        msg_id: str,
+        doc: NormalizedDocument,
+        after: set[asyncio.Task[str]],
+        previous: asyncio.Task[str] | None,
+    ) -> str:
+        """Stages 2-6 of one preprocessed doc: returns "stored", "duplicate" or "error".
+
+        Waits for ``after`` (earlier docs sharing a dedup key) before its store,
+        and for ``previous`` (the batch's prior doc) before stage 6.
+        """
+        assert self._repository is not None
+        if after:
+            await asyncio.wait(after)
+        try:
+            # Stage 2/3: Shared deduplication + transactional storage
+            try:
+                stage_start = time.monotonic()
+                dedup_result = await self._deduplicator.store_if_unique(
+                    doc,
+                    repository=self._repository,
+                )
+                self._metrics.record_stage_latency(
+                    "deduplication",
+                    time.monotonic() - stage_start,
+                )
+            except Exception as e:
+                logger.error(
+                    "Error in deduplication/storage",
+                    doc_id=doc.id,
+                    error=str(e),
+                )
+                self._metrics.record_error(
+                    "deduplication",
+                    type(e).__name__,
+                    is_adapter=False,
+                )
+                # Connection trouble is transient: leave the message pending so
+                # XAUTOCLAIM redelivers it (and DLQs it after max attempts).
+                # A nack would dead-letter it, and nothing replays the DLQ. Stores
+                # overlap, so one dropped DB connection hits every doc in flight.
+                if not isinstance(e, _TRANSIENT_STORE_ERRORS):
+                    await self._queue.nack(msg_id, str(e))
+                return "error"
+
+            if dedup_result.is_duplicate:
+                self._metrics.duplicates_detected.labels(
+                    platform=doc.platform,
+                ).inc()
+                return "duplicate"
+
+            # Stage 4: Queue for embedding generation
+            if self._embedding_queue:
+                try:
+                    await self._embedding_queue.publish(doc.id)
+                except Exception as e:
+                    # Log but don't fail the document processing
+                    logger.warning(
+                        "Failed to queue embedding job",
+                        doc_id=doc.id,
+                        error=str(e),
+                    )
+
+            # Stage 5: Queue for sentiment analysis
+            if self._sentiment_queue:
+                try:
+                    await self._sentiment_queue.publish(doc.id)
+                except Exception as e:
+                    # Log but don't fail the document processing
+                    logger.warning(
+                        "Failed to queue sentiment job",
+                        doc_id=doc.id,
+                        error=str(e),
+                    )
+
+            # Stage 6: Extract narrative claims (events/entities → claims), in
+            # batch order: reconciliation reads the claims persisted before it.
+            if self._claim_extraction_enabled and self._claim_repo is not None:
+                if previous is not None:
+                    await asyncio.wait({previous})
+                await self._extract_and_persist_claims(doc, self._claim_repo)
+
+            self._metrics.documents_stored.labels(
+                platform=doc.platform,
+            ).inc()
+            return "stored"
+        except Exception as e:
+            # Catch any unexpected errors (e.g., from queue.nack itself)
+            self._log_unexpected_error(doc, e)
+            return "error"
+
+    def _log_unexpected_error(self, doc: NormalizedDocument, e: Exception) -> None:
+        logger.error(
+            "Unexpected error processing document",
+            doc_id=doc.id,
+            error=str(e),
+        )
+        self._metrics.record_error(
+            "unknown",
+            type(e).__name__,
+            is_adapter=False,
         )
 
     async def run_once(

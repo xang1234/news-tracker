@@ -28,6 +28,7 @@ class _SlowPreprocessor:
 async def test_preprocessing_does_not_block_the_event_loop() -> None:
     # Bypass __init__ (queue/DB construction); filtered docs skip storage.
     svc = ProcessingService.__new__(ProcessingService)
+    svc._store_concurrency = 1
     svc._preprocessor = _SlowPreprocessor()
     svc._queue = AsyncMock()
     svc._metrics = MagicMock()

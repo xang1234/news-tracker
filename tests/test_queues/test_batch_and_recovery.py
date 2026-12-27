@@ -296,3 +296,39 @@ async def test_consume_batches_block_never_outlasts_socket_timeout() -> None:
         pass
 
     assert blocks[0] == 500
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consume", ["consume", "consume_batches"])
+async def test_a_cancel_dropped_by_wait_for_still_stops_the_consumer(consume: str) -> None:
+    """redis-py sends every command through asyncio.wait_for, and on Python 3.11
+    wait_for drops a cancel that lands just as the send completes. The consumer
+    must stop anyway instead of polling an idle stream forever (a hung shutdown).
+    """
+    q = _make_queue(QueueConfig(reclaim_interval_seconds=60.0))
+    q._redis.xautoclaim = AsyncMock(return_value=["0-0", [], []])
+    sending = asyncio.Event()
+
+    async def fake_xreadgroup(**kwargs):
+        del kwargs
+        sent = asyncio.get_running_loop().create_future()
+        sent.set_result(None)  # the command is written
+        sending.set()
+        await asyncio.wait_for(sent, timeout=5)  # how redis-py sends it
+        await asyncio.sleep(0.01)  # BLOCK on an idle stream
+        return []
+
+    q._redis.xreadgroup = fake_xreadgroup
+
+    async def run() -> None:
+        async for _ in getattr(q, consume)():
+            pass
+
+    task = asyncio.create_task(run())
+    await sending.wait()
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=1)
+    task.cancel()  # a second cancel gets through; don't leak the task
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert task in done

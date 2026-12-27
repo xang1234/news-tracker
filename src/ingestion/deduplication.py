@@ -61,6 +61,13 @@ def _minhash(text: str, num_perm: int) -> MinHash:
     return minhash
 
 
+@functools.lru_cache(maxsize=64)
+def _signature(text: str, num_perm: int) -> tuple[int, ...]:
+    """A doc's MinHash values, memoised: the processing batch loop hashes each doc
+    for its collision keys just before store_if_unique hashes it again."""
+    return tuple(_minhash(text, num_perm).hashvalues.tolist())
+
+
 _COMPARE_AND_DELETE_LUA = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
     return redis.call('DEL', KEYS[1])
@@ -665,6 +672,11 @@ class SharedDeduplicator:
             return 0
         return int(await self._redis.eval(_COMPARE_AND_DELETE_LUA, 1, lock_key, token))
 
+    def collision_keys(self, doc: NormalizedDocument) -> set[str]:
+        """Keys two documents share whenever one could be a duplicate of the other."""
+        signature = self.create_signature(doc.content)
+        return {self.build_exact_fingerprint(doc), *self._bucket_keys(signature)}
+
     def build_exact_fingerprint(self, doc: NormalizedDocument) -> str:
         """Build a deterministic exact fingerprint across workers and restarts."""
         payload = {
@@ -676,7 +688,7 @@ class SharedDeduplicator:
 
     def create_signature(self, text: str) -> list[int]:
         """Create a MinHash signature ready for JSON persistence."""
-        return _minhash(text, self.num_perm).hashvalues.tolist()
+        return list(_signature(text, self.num_perm))
 
     def serialize_signature(self, signature: list[int]) -> list[str]:
         """Convert signature integers to JSON-safe strings."""

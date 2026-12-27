@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     )
     db_pool_min_size: int = 5
     db_pool_max_size: int = 20
+    # Docs of a processing batch storing at once, each on one pool connection:
+    # keep it at or below db_pool_min_size. 1 stores one doc at a time, as
+    # before overlapped stores existed.
+    processing_store_concurrency: int = Field(default=5, ge=1)
     db_connect_timeout: float = Field(
         default=5.0,
         ge=0.5,
