@@ -16,6 +16,7 @@ from src.embedding.config import EmbeddingConfig, ModelType
 from src.inference.redis_cache import mget_json, setex_json
 from src.inference.runtime import (
     RuntimeSelection,
+    from_pretrained_local_first,
     get_ort,
     get_torch,
     is_onnx_available,
@@ -121,7 +122,8 @@ class EmbeddingService:
 
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(
+        tokenizer = from_pretrained_local_first(
+            AutoTokenizer,
             tokenizer_source,
             model_max_length=max_length,
         )
@@ -130,7 +132,7 @@ class EmbeddingService:
             assert is_torch_available()
             from transformers import AutoModel
 
-            model = AutoModel.from_pretrained(model_name)
+            model = from_pretrained_local_first(AutoModel, model_name)
             model.to(device)
             model.eval()
 
