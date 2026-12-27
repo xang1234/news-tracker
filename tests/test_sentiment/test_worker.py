@@ -159,6 +159,45 @@ class TestSentimentWorker:
         mock_queue.ack.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_entity_offsets_follow_the_prepended_title(
+        self,
+        mock_queue,
+        mock_database,
+        mock_sentiment_service,
+    ):
+        """NER offsets index doc.content, but the scored text starts with the title."""
+        content = "Shares rose after TSMC raised its capex guidance."
+        start = content.index("TSMC")
+        doc = _make_document(
+            "doc_entity",
+            title="Chip stocks rally",
+            content=content,
+            entities_mentioned=[
+                {"text": "TSMC", "type": "COMPANY", "start": start, "end": start + 4}
+            ],
+        )
+        worker = SentimentWorker(
+            queue=mock_queue,
+            database=mock_database,
+            sentiment_service=mock_sentiment_service,
+            config=SentimentConfig(enable_entity_sentiment=True),
+        )
+        mock_sentiment_service.analyze_with_entities_batch.return_value = [
+            {"label": "positive", "confidence": 0.9}
+        ]
+        mock_repo = AsyncMock(spec=DocumentRepository)
+        mock_repo.get_by_ids = AsyncMock(return_value=[doc])
+        mock_repo.update_sentiment_batch = AsyncMock(return_value={"doc_entity"})
+        worker._repository = mock_repo
+
+        with patch("src.sentiment.worker.get_metrics", return_value=MagicMock()):
+            await worker._process_batch([SentimentJob(message_id="m", document_id="doc_entity")])
+
+        [(text, entities)] = mock_sentiment_service.analyze_with_entities_batch.await_args.args[0]
+        assert [text[e["start"] : e["end"]] for e in entities] == ["TSMC"]
+        assert doc.entities_mentioned[0]["start"] == start  # stored offsets untouched
+
+    @pytest.mark.asyncio
     async def test_process_batch_nacks_plain_jobs_on_batch_result_mismatch(
         self,
         mock_queue,
