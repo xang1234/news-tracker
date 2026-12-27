@@ -16,10 +16,10 @@ class TestNERConfig:
             monkeypatch.delenv(var, raising=False)
         config = NERConfig(_env_file=None)
 
-        assert config.spacy_model == "en_core_web_trf"
+        assert config.spacy_model == "en_core_web_sm"
         assert config.fallback_model == "en_core_web_sm"
         assert config.fuzzy_threshold == 85
-        assert config.enable_coreference is True
+        assert config.enable_coreference is False
         assert config.batch_size == 32
         assert config.max_text_length == 10000
         assert config.confidence_threshold == 0.5
@@ -44,15 +44,15 @@ class TestNERConfig:
 
     def test_env_override(self, monkeypatch):
         """Should allow environment variable overrides."""
-        monkeypatch.setenv("NER_SPACY_MODEL", "en_core_web_sm")
+        monkeypatch.setenv("NER_SPACY_MODEL", "en_core_web_lg")
         monkeypatch.setenv("NER_FUZZY_THRESHOLD", "90")
-        monkeypatch.setenv("NER_ENABLE_COREFERENCE", "false")
+        monkeypatch.setenv("NER_ENABLE_COREFERENCE", "true")
 
         config = NERConfig()
 
-        assert config.spacy_model == "en_core_web_sm"
+        assert config.spacy_model == "en_core_web_lg"
         assert config.fuzzy_threshold == 90
-        assert config.enable_coreference is False
+        assert config.enable_coreference is True
 
     def test_fuzzy_threshold_bounds(self):
         """Fuzzy threshold should be between 0 and 100."""

@@ -180,7 +180,7 @@ class Config: ...  # ❌ Never use this
 - **DB vs Clustering Schemas**: `Theme` (persistence) vs `ThemeCluster` (in-memory BERTopic)
 - **Deterministic Theme IDs**: `theme_{sha256(sorted_topic_words)[:12]}`
 - **EntityRuler Before NER**: spaCy EntityRuler runs before statistical NER for domain pattern priority
-- **Pre-NER Coref Resolution**: fastcoref resolves text ("The chipmaker" → "Samsung") BEFORE NER runs, gated by `coref_min_length` (500 chars) to skip short content
+- **Pre-NER Coref Resolution (opt-in, off by default)**: with `NER_ENABLE_COREFERENCE=true`, fastcoref resolves text ("The chipmaker" → "Samsung") BEFORE NER runs, gated by `coref_min_length` (500 chars). Off by default because the rewritten text shifts entity `start`/`end` away from `doc.content` (88% of entities in rewritten docs), which entity sentiment and claim co-occurrence slice, and it was ~72% of NER CPU on the eval corpus
 - **Bayesian Authority Smoothing**: `(correct + alpha) / (total + alpha + beta)` Beta prior prevents new sources with 1/1 accuracy from outranking established sources
 - **Authority Probation Ramp**: `min(1.0, days_active / 30)` linearly gates new sources over their first 30 days
 - **Tier-Based Base Weight**: anonymous (1.0) / verified (5.0) / research (10.0) multiplied into authority formula
@@ -245,7 +245,7 @@ Settings in `src/config/settings.py` (Pydantic BaseSettings, env var overrides).
 
 | Feature | Flag | Env Prefix | Key Settings |
 |---------|------|------------|--------------|
-| NER | `ner_enabled` | `NER_*` | `ner_spacy_model` (en_core_web_trf), semantic linking, `coref_min_length` (500), `coref_device` (cpu) |
+| NER | `ner_enabled` | `NER_*` | `spacy_model` (en_core_web_sm), `enable_coreference` (false), semantic linking, `coref_min_length` (500), `coref_device` (cpu) |
 | Keywords | `keywords_enabled` | `KEYWORDS_*` | `top_n` (10), `min_score` |
 | Events | `events_enabled` | `EVENTS_*` | `min_confidence`, `max_events_per_doc` |
 | Clustering | `clustering_enabled` | `CLUSTERING_*` | HDBSCAN/UMAP params, assignment thresholds |

@@ -19,12 +19,13 @@ class NERConfig(BaseSettings):
     Example: NER_SPACY_MODEL=en_core_web_sm
 
     Attributes:
-        spacy_model: spaCy model to use. Transformer model (en_core_web_trf)
-            provides higher accuracy but requires more memory (~500MB).
-            Use en_core_web_sm for faster, lighter processing.
+        spacy_model: spaCy model to use. en_core_web_sm is the only model the
+            image installs; en_core_web_trf must be downloaded separately.
         patterns_dir: Directory containing EntityRuler JSONL pattern files.
         fuzzy_threshold: Minimum score (0-100) for fuzzy entity matching.
-        enable_coreference: Whether to resolve coreferences ("the company" -> "Nvidia").
+        enable_coreference: Whether to resolve coreferences ("the company" -> "Nvidia")
+            before NER. Off by default: it rewrites the text, so entity offsets
+            no longer index the document content.
         batch_size: Number of texts to process in parallel.
         max_text_length: Maximum text length to process (truncate longer texts).
         confidence_threshold: Minimum confidence score for entity inclusion.
@@ -40,8 +41,8 @@ class NERConfig(BaseSettings):
 
     # Model configuration
     spacy_model: str = Field(
-        default="en_core_web_trf",
-        description="spaCy model name. Use 'en_core_web_sm' for faster processing.",
+        default="en_core_web_sm",
+        description="spaCy model name. Only en_core_web_sm ships in the image.",
     )
     fallback_model: str = Field(
         default="en_core_web_sm",
@@ -62,8 +63,11 @@ class NERConfig(BaseSettings):
         description="Minimum fuzzy match score (0-100) for entity variations.",
     )
     enable_coreference: bool = Field(
-        default=True,
-        description="Enable coreference resolution to link pronouns to entities.",
+        default=False,
+        description="Resolve coreferences before NER (opt-in). The resolved text "
+        "replaces mentions, so entity start/end index it rather than the document "
+        "content that entity sentiment and claim co-occurrence slice; it also costs "
+        "~0.9 CPU-s per long document.",
     )
     coref_min_length: int = Field(
         default=500,
