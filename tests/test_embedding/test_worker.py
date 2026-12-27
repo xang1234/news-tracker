@@ -118,6 +118,16 @@ class TestEmbeddingWorkerInitialization:
 
         assert worker._batch_size == 16
 
+    @pytest.mark.asyncio
+    async def test_worker_service_skips_redis_cache(self):
+        """The worker only embeds unembedded docs, so its vectors never go to Redis."""
+        worker = EmbeddingWorker(queue=AsyncMock(), database=AsyncMock())
+
+        await worker._connect_dependencies()
+
+        assert worker._embedding_service is not None
+        assert worker._embedding_service._redis is None
+
 
 class TestEmbeddingWorkerProcessing:
     """Tests for embedding job processing."""
