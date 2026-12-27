@@ -149,6 +149,20 @@ async def _load_db_sources() -> tuple[
         await db.close()
 
 
+async def _stored_docs_repository() -> Any:
+    """Repository ingestion checks for already-stored docs, or None when the DB is down."""
+    from src.storage.database import Database
+    from src.storage.repository import DocumentRepository
+
+    db = Database(min_size=1, max_size=2)
+    try:
+        await db.connect()
+    except Exception as e:
+        click.echo(f"Database unavailable, ingestion will publish every doc: {e}", err=True)
+        return None
+    return DocumentRepository(db)
+
+
 @click.group(cls=LazyGroup, lazy_subcommands=_LAZY_SUBCOMMANDS)
 @click.option("--debug", is_flag=True, help="Enable debug logging")
 def main(debug: bool) -> None:
@@ -189,6 +203,7 @@ def ingest(mock: bool, metrics: bool) -> None:
             twitter_sources=twitter_src,
             reddit_sources=reddit_src,
             substack_sources=substack_src,
+            repository=await _stored_docs_repository(),
         )
 
         if metrics:
@@ -246,6 +261,7 @@ def worker(mock: bool, metrics_port: int) -> None:
             twitter_sources=twitter_src,
             reddit_sources=reddit_src,
             substack_sources=substack_src,
+            repository=await _stored_docs_repository(),
         )
         processing = ProcessingService()
 

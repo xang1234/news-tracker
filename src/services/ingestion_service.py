@@ -14,7 +14,7 @@ Features:
 import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import structlog
 
@@ -26,10 +26,13 @@ from src.ingestion.mock_adapter import create_mock_adapters
 from src.ingestion.news_adapter import NewsAdapter
 from src.ingestion.queue import DocumentQueue
 from src.ingestion.reddit_adapter import RedditAdapter
-from src.ingestion.schemas import Platform
+from src.ingestion.schemas import NormalizedDocument, Platform
 from src.ingestion.substack_adapter import SubstackAdapter
 from src.ingestion.twitter_adapter import TwitterAdapter
 from src.observability.metrics import get_metrics
+
+if TYPE_CHECKING:
+    from src.storage.repository import DocumentRepository
 
 logger = structlog.get_logger(__name__)
 
@@ -65,6 +68,7 @@ class IngestionService:
         substack_sources: list[tuple[str, str, str]] | None = None,
         rss_feeds: list[Feed] | None = None,
         rss_health_sink: Callable[[str, dict[str, object]], Awaitable[bool]] | None = None,
+        repository: "DocumentRepository | None" = None,
     ):
         """
         Initialize ingestion service.
@@ -78,6 +82,8 @@ class IngestionService:
             substack_sources: Override Substack publications as (slug, name, desc) tuples
             rss_feeds: Override RSS/Atom feeds (from sources DB)
             rss_health_sink: Optional callback for persisting RSS per-feed health
+            repository: Lets each cycle skip docs whose exact content is already
+                stored (None publishes everything)
         """
         settings = get_settings()
 
@@ -86,6 +92,7 @@ class IngestionService:
         self._tasks: list[asyncio.Task[None]] = []
         self._metrics = get_metrics()
         self._rss_health_sink = rss_health_sink
+        self._repository = repository
 
         # Initialize queue
         self._queue = queue or DocumentQueue()
@@ -285,10 +292,13 @@ class IngestionService:
                     continue
 
                 # Fetch documents
-                doc_count = 0
-                async for doc in adapter.fetch():
-                    await self._queue.publish(doc)
-                    doc_count += 1
+                docs: list[NormalizedDocument] = []
+                try:
+                    async for doc in adapter.fetch():
+                        docs.append(doc)
+                finally:
+                    published = await self._publish_unstored(docs)
+                doc_count = len(docs)
 
                 # Record metrics
                 elapsed = time.monotonic() - start_time
@@ -303,6 +313,7 @@ class IngestionService:
                     "Adapter fetch completed",
                     platform=platform.value,
                     documents=doc_count,
+                    published=published,
                     elapsed_seconds=round(elapsed, 2),
                 )
 
@@ -320,6 +331,30 @@ class IngestionService:
             await asyncio.sleep(self._resolve_adapter_poll_interval(adapter))
 
         logger.info("Adapter stopped", platform=platform.value)
+
+    async def _publish_unstored(self, docs: list[NormalizedDocument]) -> int:
+        """Publish the docs whose exact content isn't stored yet; return how many.
+
+        Adapters return their latest N items every poll, so at a 60 s poll almost
+        every doc is one an earlier cycle stored. Processing writes nothing for
+        those, so they are not worth an XADD of the whole document. A doc that
+        was published but never stored (trimmed, dead-lettered, filtered) has no
+        stored fingerprint and is published again, as before. A failed lookup
+        publishes everything.
+        """
+        if self._repository is not None and docs:
+            from src.ingestion.deduplication import SharedDeduplicator
+
+            prints = [SharedDeduplicator.build_exact_fingerprint(doc) for doc in docs]
+            try:
+                stored = await self._repository.existing_exact_fingerprints(list(set(prints)))
+            except Exception as e:
+                logger.warning("Stored-doc lookup failed, publishing all", error=str(e))
+                stored = set()
+            docs = [doc for doc, fp in zip(docs, prints, strict=True) if fp not in stored]
+        for doc in docs:
+            await self._queue.publish(doc)
+        return len(docs)
 
     def _resolve_adapter_poll_interval(self, adapter: BaseAdapter) -> float:
         """
@@ -362,18 +397,20 @@ class IngestionService:
 
         try:
             for platform, adapter in self._adapters.items():
-                count = 0
+                docs: list[NormalizedDocument] = []
                 try:
-                    async for doc in adapter.fetch():
-                        await self._queue.publish(doc)
-                        count += 1
+                    try:
+                        async for doc in adapter.fetch():
+                            docs.append(doc)
+                    finally:
+                        await self._publish_unstored(docs)
                 except Exception as e:
                     logger.error(
                         "Adapter error in run_once",
                         platform=platform.value,
                         error=str(e),
                     )
-                results[platform] = count
+                results[platform] = len(docs)
                 await self._publish_rss_health(platform, adapter)
         finally:
             await self._queue.close()

@@ -167,6 +167,17 @@ class DocumentRepository:
         row = await executor.fetchrow(query, exact_fingerprint)
         return dict(row) if row is not None else None
 
+    async def existing_exact_fingerprints(self, fingerprints: list[str]) -> set[str]:
+        """Return the subset of these exact fingerprints that are already stored."""
+        if not fingerprints:
+            return set()
+        rows = await self._db.fetch(
+            "SELECT exact_fingerprint FROM document_dedup_signatures"
+            " WHERE exact_fingerprint = ANY($1::text[])",
+            fingerprints,
+        )
+        return {row["exact_fingerprint"] for row in rows}
+
     async def fetch_dedup_signatures(
         self,
         document_ids: list[str],
