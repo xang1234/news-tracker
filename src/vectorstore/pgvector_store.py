@@ -23,6 +23,18 @@ logger = structlog.get_logger(__name__)
 # A larger filtered set keeps the first query's rows, exactly as on main.
 _EXACT_RERANK_MAX_ROWS = 2_000
 
+# An iterative scan expands each visited tuple's HNSW neighbours, so with the
+# default cap (20k) a filter whose matches sit far from the query read most of
+# the 1.5 GB index: 0.1-29 s per query at 500k docs, cold cache. 1,000 still
+# fills a page for filters that keep ~1% of docs, at main's latency.
+_MAX_SCAN_TUPLES = 1_000
+
+# hnsw.iterative_scan arrived in pgvector 0.8.0; older builds reject the setting.
+_ITERATIVE_SCAN_SUPPORTED_SQL = """
+    SELECT string_to_array(extversion, '.')::int[] >= '{0,8}'
+    FROM pg_extension WHERE extname = 'vector'
+"""
+
 
 class PgVectorStore(VectorStore):
     """
@@ -54,6 +66,7 @@ class PgVectorStore(VectorStore):
         self._db = database
         self._repo = repository or DocumentRepository(database)
         self._config = config or VectorStoreConfig()
+        self._iterative_scan: bool | None = None
 
     async def upsert(
         self,
@@ -162,47 +175,39 @@ class PgVectorStore(VectorStore):
 
         where_clause = " AND ".join(conditions)
 
-        # Build query with similarity calculation
+        columns = """
+            id, platform, url, title, content, author_name, author_verified,
+            author_followers, tickers, theme_ids, spam_score, authority_score,
+            engagement, timestamp
+        """
+        # The threshold sits outside the top-k CTE: distance-ordered rows that
+        # pass it are a prefix, so the answer is the same as filtering inside,
+        # but an iterative scan stops at LIMIT filter-passing rows instead of
+        # walking max_scan_tuples whenever few rows clear the threshold.
         sql = f"""
-            SELECT
-                id,
-                platform,
-                url,
-                title,
-                content,
-                author_name,
-                author_verified,
-                author_followers,
-                tickers,
-                theme_ids,
-                spam_score,
-                authority_score,
-                engagement,
-                timestamp,
-                1 - (embedding <=> $1) AS similarity
-            FROM documents
-            WHERE {where_clause}
-              AND 1 - (embedding <=> $1) >= ${param_idx}
-            ORDER BY embedding <=> $1
-            LIMIT ${param_idx + 1}
+            WITH nearest AS MATERIALIZED (
+                SELECT {columns}, embedding <=> $1 AS distance
+                FROM documents
+                WHERE {where_clause}
+                ORDER BY embedding <=> $1
+                LIMIT ${param_idx + 1}
+            )
+            SELECT *, 1 - distance AS similarity
+            FROM nearest
+            WHERE 1 - distance >= ${param_idx}
+            ORDER BY distance
         """
         params.extend([threshold, limit])
 
-        rows = await self._db.fetch(sql, *params)
+        # Only a filter can reject HNSW candidates; unfiltered skips the transaction.
+        rows = await self._fetch_nearest(sql, params, filtered=len(conditions) > 1)
 
         if len(rows) < limit and filters and (filters.tickers or filters.theme_ids):
-            # HNSW yields only its ef_search nearest candidates before filters
-            # apply, so a ticker/theme filter can come back short or empty. Rank
-            # a small GIN-filtered set exactly instead; over the cap it returns
-            # no rows and main's stand. MATERIALIZED keeps the planner from
-            # routing the ORDER BY back through the HNSW index.
-            # ponytail: move to hnsw.iterative_scan once its bounded scan
-            # returns rows reliably.
-            columns = """
-                id, platform, url, title, content, author_name, author_verified,
-                author_followers, tickers, theme_ids, spam_score, authority_score,
-                engagement, timestamp
-            """
+            # The iterative scan stops at _MAX_SCAN_TUPLES, so a ticker/theme
+            # far from the query can still come back short.
+            # Rank a small GIN-filtered set exactly instead; over the cap it
+            # returns no rows and the first query's stand. MATERIALIZED keeps
+            # the planner from routing the ORDER BY back through the HNSW index.
             exact = await self._db.fetch(
                 f"""
                 WITH candidates AS MATERIALIZED (
@@ -226,6 +231,28 @@ class PgVectorStore(VectorStore):
             rows = exact or rows
 
         return [self._row_to_result(row) for row in rows]
+
+    async def _fetch_nearest(self, sql: str, params: list[Any], *, filtered: bool) -> list[Any]:
+        """Run the top-k query, letting HNSW scan past filtered-out candidates.
+
+        Without an iterative scan HNSW yields only its ef_search (40) nearest
+        candidates and the WHERE filters drop the rest, so a platform,
+        authority or common-ticker filter returns a fraction of the matches,
+        or none. relaxed_order keeps scanning until LIMIT rows pass or it has
+        visited _MAX_SCAN_TUPLES; the CTE's caller re-sorts by distance.
+        """
+        if not filtered:
+            return await self._db.fetch(sql, *params)
+        if self._iterative_scan is None:
+            self._iterative_scan = bool(await self._db.fetchval(_ITERATIVE_SCAN_SUPPORTED_SQL))
+        if not self._iterative_scan:
+            return await self._db.fetch(sql, *params)
+        async with self._db.transaction() as conn:
+            await conn.execute(
+                "SET LOCAL hnsw.iterative_scan = relaxed_order;"
+                f" SET LOCAL hnsw.max_scan_tuples = {_MAX_SCAN_TUPLES}"
+            )
+            return await conn.fetch(sql, *params)
 
     async def search_by_centroid(
         self,
