@@ -94,6 +94,7 @@ class FakeRepository:
         self.documents: dict[str, object] = {}
         self.signatures: dict[str, dict[str, object]] = {}
         self.exact_index: dict[str, str] = {}
+        self.pages_listed = 0
 
     async def insert(self, doc, *, conn=None) -> bool:
         del conn
@@ -116,9 +117,12 @@ class FakeRepository:
             if document_id in self.signatures
         ]
 
-    async def list_dedup_signatures(self, *, conn=None):
+    async def iter_dedup_signatures(self, conn, *, page_size: int = 500):
         del conn
-        return list(self.signatures.values())
+        rows = list(self.signatures.values())
+        for start in range(0, len(rows), page_size):
+            self.pages_listed += 1
+            yield rows[start : start + page_size]
 
     async def upsert_dedup_signature(
         self,
@@ -185,6 +189,34 @@ async def test_shared_deduplicator_warms_redis_from_persisted_signatures_for_nea
     assert second_result.is_duplicate is True
     assert second_result.duplicate_type == "near"
     assert second_result.canonical_document_id == original.id
+
+
+@pytest.mark.asyncio
+async def test_shared_deduplicator_rewarm_pages_through_every_persisted_signature(
+    duplicate_documents,
+) -> None:
+    database = FakeDatabase()
+    repository = FakeRepository()
+    seeder = SharedDeduplicator(database, redis_client=FakeRedis(), threshold=0.5)
+    original = duplicate_documents[0]
+    for index in range(4):
+        filler = original.model_copy(
+            update={"id": f"news_0{index}", "content": f"unrelated filler story {index} " * 20}
+        )
+        assert (await seeder.store_if_unique(filler, repository=repository)).stored
+    # Stored last, so the warm reaches it only on its last page.
+    assert (await seeder.store_if_unique(original, repository=repository)).stored
+
+    restarted = SharedDeduplicator(database, redis_client=FakeRedis(), threshold=0.5)
+    repository.pages_listed = 0
+    await restarted._index_persisted(repository, page_size=2)
+    await restarted._redis_client.set("dedupe:lsh:warm", "1")  # no second warm
+
+    assert repository.pages_listed == 3  # pages of 2, 2, 1
+    assert restarted.stats["index_size"] == 5
+    result = await restarted.store_if_unique(duplicate_documents[1], repository=repository)
+    assert result.duplicate_type == "near"
+    assert result.canonical_document_id == original.id
 
 
 @pytest.mark.asyncio
