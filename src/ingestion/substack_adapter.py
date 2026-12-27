@@ -34,6 +34,23 @@ from src.ingestion.schemas import (
 
 logger = logging.getLogger(__name__)
 
+
+async def _https_only(request: httpx.Request) -> None:
+    """Feed URLs are https, so a redirect hop must not downgrade to plain http."""
+    if request.url.scheme != "https":
+        raise httpx.UnsupportedProtocol(f"Refusing non-https feed URL {request.url}")
+
+
+def _feed_client(timeout: float) -> httpx.AsyncClient:
+    """Client that follows a few https redirects (publications moved to custom domains)."""
+    return httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=True,
+        max_redirects=3,
+        event_hooks={"request": [_https_only]},
+    )
+
+
 # Curated Substack publications for semiconductor/tech analysis
 # Format: (slug, display_name, description)
 TRACKED_PUBLICATIONS = [
@@ -96,7 +113,7 @@ class SubstackAdapter(BaseAdapter):
 
         Yields raw article data from configured publications.
         """
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with _feed_client(30.0) as client:
             # Feeds download concurrently (the rate limiter still spaces the
             # requests); each is yielded, in configured publication order, as
             # soon as it and the ones before it have landed.
@@ -302,7 +319,7 @@ class SubstackAdapter(BaseAdapter):
             slug = self._publications[0][0]
             feed_url = self._get_feed_url(slug)
 
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with _feed_client(10.0) as client:
                 response = await client.get(feed_url)
                 return response.status_code == 200
 
