@@ -343,8 +343,10 @@ class TickerExtractor:
         )
 
         # Compile company lookup regexes (kept for curated/small maps).
-        # This avoids substring matches like "lam" in "lamb".
-        self._company_patterns: list[tuple[re.Pattern[str], str]] = []
+        # This avoids substring matches like "lam" in "lamb". Each carries the
+        # alias's words when it is ASCII: ``extract`` skips the regex when one
+        # of them is missing from the text.
+        self._company_patterns: list[tuple[re.Pattern[str], str, list[str]]] = []
         if self.enable_company_lookup and self.company_map:
             # Longest first reduces accidental matches on shorter aliases.
             for company, ticker in sorted(
@@ -355,7 +357,8 @@ class TickerExtractor:
                     continue
                 escaped = re.escape(company_norm).replace(r"\ ", r"\s+")
                 pattern = re.compile(rf"\b{escaped}\b", re.IGNORECASE)
-                self._company_patterns.append((pattern, ticker))
+                words = company_norm.split() if company_norm.isascii() else []
+                self._company_patterns.append((pattern, ticker, words))
 
         # Fuzzy candidates: single-word aliases of small curated maps.
         self._fuzzy_companies: list[tuple[str, str]] = []
@@ -444,8 +447,16 @@ class TickerExtractor:
         # 5) Company name / alias lookup (curated lists)
         text_lower = text.lower()
         if self.enable_company_lookup:
-            for pattern, ticker in self._company_patterns:
+            # IGNORECASE matches an ASCII letter only to its other case and to
+            # İ ı ſ K. lower() leaves no uppercase ASCII and rewrites İ and K, so
+            # unless ı or ſ is left, an ASCII alias can match only where each of
+            # its words appears verbatim: a substring test that fails skips the
+            # regex, which scans the whole text (most of extract's time).
+            prefilter = "\u0131" not in text_lower and "\u017f" not in text_lower
+            for pattern, ticker, words in self._company_patterns:
                 if ticker in tickers_found:
+                    continue
+                if prefilter and words and not all(w in text_lower for w in words):
                     continue
                 if pattern.search(text_lower) is not None and ticker in self.tickers:
                     tickers_found.add(ticker)
