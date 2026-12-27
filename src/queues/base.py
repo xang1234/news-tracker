@@ -37,6 +37,18 @@ from src.queues.config import QueueConfig
 
 logger = logging.getLogger(__name__)
 
+
+def _cancel_requested() -> bool:
+    """True once the current task was cancelled, even if no CancelledError came.
+
+    redis-py sends every command through asyncio.wait_for, and Python 3.11's
+    wait_for drops a cancel that lands just as the send completes (3.12 fixed
+    it). The consume loops stop on either signal.
+    """
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
 T = TypeVar("T")
 
 
@@ -308,7 +320,7 @@ class BaseRedisQueue(ABC, Generic[T]):
         )
         last_reclaim: float | None = None
 
-        while True:
+        while not _cancel_requested():
             try:
                 # Step 1: Reclaim idle pending messages FIRST (fairness + recovery).
                 # Messages only become reclaimable after idle_timeout_ms, so
@@ -419,7 +431,7 @@ class BaseRedisQueue(ABC, Generic[T]):
         # consume()-and-buffer loops did; span links if every parent must show.
         trace_ctx = None
 
-        while True:
+        while not _cancel_requested():
             try:
                 if batch and (len(batch) >= batch_size or time.monotonic() >= deadline):
                     ready, batch = batch, []
