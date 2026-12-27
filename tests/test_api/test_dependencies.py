@@ -77,3 +77,27 @@ async def test_close_attempts_all_resources_even_if_one_fails() -> None:
     assert services.sentiment_service is None
     assert services.redis_client is None
     assert services.database is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_timeout", "deadline", "expected"),
+    [(30.0, 15.0, 15.0), (10.0, 30.0, 5.0), (6.0, 6.0, 3.0)],
+)
+async def test_interactive_llm_deadline_fits_inside_request_timeout(
+    monkeypatch, request_timeout, deadline, expected
+) -> None:
+    """A deadline at or past the request timeout would 504 again, so DI caps it."""
+    monkeypatch.setenv("SCORING_INTERACTIVE_LLM_DEADLINE", str(deadline))
+    services = AppServices()
+    services._settings = services._settings.model_copy(
+        update={"request_timeout_seconds": request_timeout}
+    )
+    services.claim_retrieval_service = object()
+    services.theme_repository = object()
+
+    qa = await services.get_qa_service()
+    briefing = await services.get_briefing_service()
+
+    assert qa._llm._deadline == expected
+    assert briefing._llm._deadline == expected

@@ -119,7 +119,7 @@ class ScoringConfig(BaseSettings):
         gt=0.0,
         description=(
             "Total seconds a user-facing LLM call (briefing, Q&A) may take, SDK retries "
-            "included. Keep it below request_timeout_seconds so a stuck provider yields "
+            "included. The API caps it below request_timeout_seconds so a stuck provider yields "
             "the templated fallback instead of a 504."
         ),
     )

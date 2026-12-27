@@ -172,3 +172,41 @@ class TestHalfOpenSingleProbe:
         assert breaker.state == CircuitState.OPEN
         assert await breaker.call(_success) == "ok"  # next call is the new probe
         assert breaker.state == CircuitState.CLOSED
+
+    @pytest.mark.parametrize("settle", ["cancel", "fail"])
+    async def test_straggler_settling_in_half_open_leaves_the_probe_alone(self, settle) -> None:
+        """A call admitted while CLOSED that settles during HALF_OPEN isn't the probe."""
+        breaker = GenericCircuitBreaker(failure_threshold=1, recovery_timeout=0.01)
+        straggler_release = asyncio.Event()
+
+        async def _straggler() -> str:
+            await straggler_release.wait()
+            raise RuntimeError("late 500")
+
+        straggler = asyncio.create_task(breaker.call(_straggler))  # admitted in CLOSED
+        await asyncio.sleep(0)
+        with pytest.raises(RuntimeError):
+            await breaker.call(_failure)  # → OPEN
+        time.sleep(0.02)
+        probe_release = asyncio.Event()
+
+        async def _probe() -> str:
+            await probe_release.wait()
+            return "ok"
+
+        probe = asyncio.create_task(breaker.call(_probe))
+        await asyncio.sleep(0)
+        assert breaker.state == CircuitState.HALF_OPEN
+
+        if settle == "cancel":
+            straggler.cancel()
+        else:
+            straggler_release.set()
+        await asyncio.gather(straggler, return_exceptions=True)
+
+        assert breaker.state == CircuitState.HALF_OPEN
+        with pytest.raises(CircuitOpenError, match="HALF_OPEN"):
+            await breaker.call(_success)  # still one probe in flight
+        probe_release.set()
+        assert await probe == "ok"
+        assert breaker.state == CircuitState.CLOSED
