@@ -1,6 +1,7 @@
 """Unit tests for PgVectorStore implementation."""
 
 import json
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
@@ -250,13 +251,13 @@ class TestPgVectorStoreSearch:
         assert "ORDER BY embedding <=> $1" in sql
 
     @pytest.mark.asyncio
-    async def test_first_query_is_mains_and_exact_pass_keeps_its_threshold(
+    async def test_first_query_and_exact_pass_share_threshold_and_limit(
         self,
         mock_database,
         sample_embedding,
     ):
-        # The first query is main's (threshold in WHERE), so a full page is
-        # main's answer; the exact pass applies the same threshold.
+        # The first query takes the top-k inside its CTE and applies the
+        # threshold outside it; the exact pass applies the same threshold.
         mock_database.fetch = AsyncMock(return_value=[])
         store = PgVectorStore(database=mock_database)
 
@@ -268,9 +269,79 @@ class TestPgVectorStoreSearch:
         )
 
         first, exact = (c.args for c in mock_database.fetch.await_args_list)
-        assert "AND 1 - (embedding <=> $1) >= $3" in first[0] and "LIMIT $4" in first[0]
+        assert "LIMIT $4\n" in first[0] and "WHERE 1 - distance >= $3" in first[0]
         assert "WHERE 1 - distance >= $3" in exact[0] and "LIMIT $4" in exact[0]
         assert first[1:] == exact[1:] and first[-2:] == (0.7, 10)
+
+    @pytest.mark.asyncio
+    async def test_iterative_scan_runs_in_a_transaction_when_pgvector_supports_it(
+        self,
+        mock_database,
+        sample_embedding,
+    ):
+        # Without it HNSW post-filters only ef_search (40) candidates, so a
+        # platform/authority filter returned a fraction of its matches.
+        conn = AsyncMock()
+        conn.fetch = AsyncMock(return_value=[_row("doc_1", 0.9)])
+
+        @asynccontextmanager
+        async def transaction():
+            yield conn
+
+        mock_database.fetchval = AsyncMock(return_value=True)
+        mock_database.transaction = transaction
+        store = PgVectorStore(database=mock_database)
+
+        for _ in range(2):
+            results = await store.search(
+                query_embedding=sample_embedding,
+                limit=10,
+                threshold=0.7,
+                filters=VectorSearchFilter(platforms=["substack"], min_authority_score=0.8),
+            )
+
+        assert [r.document_id for r in results] == ["doc_1"]
+        assert mock_database.fetchval.await_count == 1  # version checked once
+        conn.execute.assert_awaited_with(
+            "SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.max_scan_tuples = 1000"
+        )
+        assert conn.fetch.await_count == 2
+        mock_database.fetch.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_pgvector_before_0_8_skips_iterative_scan(
+        self,
+        mock_database,
+        sample_embedding,
+    ):
+        # Older pgvector rejects SET hnsw.iterative_scan, so it must not be sent.
+        mock_database.fetchval = AsyncMock(return_value=False)
+        mock_database.fetch = AsyncMock(return_value=[])
+        store = PgVectorStore(database=mock_database)
+
+        await store.search(
+            query_embedding=sample_embedding,
+            limit=10,
+            threshold=0.7,
+            filters=VectorSearchFilter(platforms=["news"]),
+        )
+
+        assert mock_database.fetch.await_count == 1
+        mock_database.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unfiltered_search_skips_the_version_check_and_transaction(
+        self,
+        mock_database,
+        sample_embedding,
+    ):
+        mock_database.fetchval = AsyncMock(return_value=True)
+        store = PgVectorStore(database=mock_database)
+
+        await store.search(query_embedding=sample_embedding, limit=10, threshold=0.7)
+
+        mock_database.fetchval.assert_not_awaited()
+        assert mock_database.fetch.await_count == 1
 
     @pytest.mark.asyncio
     async def test_exact_pass_is_capped_and_keeps_hnsw_rows_over_the_cap(
