@@ -125,6 +125,28 @@ def test_merge_entity_invalidates_cached_aggregates():
     run(scenario())
 
 
+def test_cooccurrence_is_cached_per_entity_and_cleared_by_merge():
+    async def scenario():
+        db = AsyncMock()
+        db.fetchval = AsyncMock(return_value=1)
+        db.fetch = AsyncMock(
+            return_value=[
+                {"type": "TICKER", "normalized": "NVDA", "cooccurrence_count": 3, "jaccard": 0.5}
+            ]
+        )
+        repo = DocumentRepository(db)
+        first = await repo.get_cooccurring_entities("COMPANY", "NVIDIA")
+        assert await repo.get_cooccurring_entities("COMPANY", "NVIDIA", limit=20) == first
+        assert db.fetch.await_count == 1
+        await repo.get_cooccurring_entities("COMPANY", "AMD")
+        assert db.fetch.await_count == 2
+        await repo.merge_entity("COMPANY", "NVIDIA CORP", "COMPANY", "NVIDIA")
+        await repo.get_cooccurring_entities("COMPANY", "NVIDIA")
+        assert db.fetch.await_count == 3
+
+    run(scenario())
+
+
 def test_timed_out_caller_does_not_cancel_the_shared_computation():
     async def scenario():
         gate = asyncio.Event()

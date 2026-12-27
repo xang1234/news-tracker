@@ -1870,6 +1870,7 @@ class DocumentRepository:
             for r in rows
         ]
 
+    @cached_aggregate
     async def get_cooccurring_entities(
         self,
         entity_type: str,
@@ -1879,6 +1880,10 @@ class DocumentRepository:
     ) -> list[dict[str, Any]]:
         """
         Entities frequently appearing in same documents as the target entity.
+
+        Re-reads every document mentioning the target (seconds for a common
+        entity at 500k docs), so it is served through the aggregate cache like
+        the other entity-page reads.
         """
         entity_filter = json.dumps([{"type": entity_type, "normalized": normalized}])
 
