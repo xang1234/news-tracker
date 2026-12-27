@@ -13,7 +13,6 @@ import math
 import time
 from typing import Any
 
-import redis.asyncio as redis
 import structlog
 
 from src.clustering.queue import ClusteringQueue
@@ -73,13 +72,11 @@ class EmbeddingWorker:
         self._queue = queue or EmbeddingQueue(config=self._config)
         self._database = database or Database()
 
-        # Create embedding service with shared Redis for caching
         self._embedding_service = embedding_service
 
         self._batch_size = batch_size or self._config.batch_size
 
         self._repository: DocumentRepository | None = None
-        self._redis: redis.Redis | None = None
         self._running = False
         self._metrics = get_metrics()
 
@@ -95,26 +92,14 @@ class EmbeddingWorker:
 
     async def _connect_dependencies(self) -> None:
         """Connect to all external dependencies (Redis, DB, queues)."""
-        settings = get_settings()
-
         await self._queue.connect()
         await self._database.connect()
 
-        # Create Redis client for caching
-        self._redis = redis.from_url(
-            str(settings.redis_url),
-            encoding="utf-8",
-            decode_responses=True,
-            socket_connect_timeout=settings.redis_socket_connect_timeout,
-            socket_timeout=settings.redis_socket_timeout,
-        )
-
-        # Initialize embedding service with caching
+        # No Redis cache: the worker only embeds docs without an embedding, and
+        # dedup never stores two docs with the same text, so a cached vector is
+        # never read back. It cost ~17 KB of Redis per doc for a week.
         if self._embedding_service is None:
-            self._embedding_service = EmbeddingService(
-                config=self._config,
-                redis_client=self._redis,
-            )
+            self._embedding_service = EmbeddingService(config=self._config)
 
         # Create repository
         self._repository = DocumentRepository(self._database)
@@ -185,8 +170,6 @@ class EmbeddingWorker:
         """Clean up resources."""
         await self._queue.close()
         await self._database.close()
-        if self._redis:
-            await self._redis.close()
         if self._embedding_service:
             await self._embedding_service.close()
         if self._clustering_queue:
@@ -446,22 +429,10 @@ class EmbeddingWorker:
         Returns:
             Processing statistics
         """
-        settings = get_settings()
         await self._database.connect()
 
-        self._redis = redis.from_url(
-            str(settings.redis_url),
-            encoding="utf-8",
-            decode_responses=True,
-            socket_connect_timeout=settings.redis_socket_connect_timeout,
-            socket_timeout=settings.redis_socket_timeout,
-        )
-
         if self._embedding_service is None:
-            self._embedding_service = EmbeddingService(
-                config=self._config,
-                redis_client=self._redis,
-            )
+            self._embedding_service = EmbeddingService(config=self._config)
 
         self._repository = DocumentRepository(self._database)
 
@@ -519,8 +490,6 @@ class EmbeddingWorker:
 
         finally:
             await self._database.close()
-            if self._redis:
-                await self._redis.close()
 
         return stats
 
