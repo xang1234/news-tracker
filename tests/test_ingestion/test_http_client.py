@@ -417,6 +417,30 @@ class TestHTTPClient:
         assert call_count == 2
 
     @pytest.mark.asyncio
+    @respx.mock
+    async def test_retry_on_connection_dropped_mid_response(self):
+        """A page cut off mid-body is retried like a reset, not lost for the cycle."""
+        call_count = 0
+
+        def side_effect(request):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise httpx.RemoteProtocolError(
+                    "peer closed connection without sending complete message body"
+                )
+            return httpx.Response(200, json={"success": True})
+
+        respx.post("https://api.example.com/search").mock(side_effect=side_effect)
+
+        config = RetryConfig(max_retries=3, base_delay=0.01, jitter_factor=0.0)
+        async with HTTPClient(retry_config=config) as client:
+            response = await client.post("https://api.example.com/search", json_body={})
+
+        assert response.status_code == 200
+        assert call_count == 2
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("error", "attempts"), [(httpx.ConnectError, 2), (httpx.ConnectTimeout, 1)]
     )

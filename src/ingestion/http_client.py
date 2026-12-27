@@ -199,7 +199,8 @@ class HTTPClient:
     - Exponential backoff with jitter on retryable errors
     - Automatic retry on 429, 5xx status codes, waiting at least Retry-After
       (no retry when it exceeds max_backoff_seconds)
-    - Automatic retry on read errors and timeouts other than connect timeouts
+    - Automatic retry on read errors, connections dropped mid-response, and
+      timeouts other than connect timeouts
     - One retry for a failed connect (refused, DNS, TLS reset). A connect timeout,
       or a second failed connect, marks the host unreachable: later requests to
       it fail at once for the life of the client
@@ -454,7 +455,9 @@ class HTTPClient:
                 connect_failed = True
                 error: Exception = e
 
-            except (httpx.TimeoutException, httpx.ReadError) as e:
+            # A connection that closes mid-response (RemoteProtocolError) is a
+            # dropped page like a reset (ReadError): retried, not the cycle's loss.
+            except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError) as e:
                 error = e
 
             # Only a retryable transport error gets here.
