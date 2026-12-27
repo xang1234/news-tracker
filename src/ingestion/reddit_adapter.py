@@ -189,6 +189,11 @@ class RedditAdapter(BaseAdapter):
                     response.raise_for_status()
                     data = response.json()
 
+                except httpx.ConnectTimeout:
+                    # Every subreddit is on this host; retry next cycle. A fast
+                    # ConnectError (refused, DNS, TLS) only skips this subreddit.
+                    logger.error("Reddit connect timed out; skipping it this cycle")
+                    break
                 except httpx.HTTPStatusError as e:
                     logger.error(f"Reddit API error for r/{subreddit}: {e.response.status_code}")
                     continue
