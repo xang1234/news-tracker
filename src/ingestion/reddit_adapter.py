@@ -11,6 +11,7 @@ from financial subreddits. Handles:
 
 import logging
 import re
+import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
@@ -84,6 +85,7 @@ class RedditAdapter(BaseAdapter):
         self._posts_per_subreddit = posts_per_subreddit
 
         self._access_token: str | None = None
+        self._token_expires_at = 0.0  # time.monotonic() deadline
 
         if not self._client_id or not self._client_secret:
             logger.warning(
@@ -101,7 +103,7 @@ class RedditAdapter(BaseAdapter):
         Returns:
             Access token string or None on failure
         """
-        if self._access_token:
+        if self._access_token and time.monotonic() < self._token_expires_at:
             return self._access_token
 
         try:
@@ -122,6 +124,8 @@ class RedditAdapter(BaseAdapter):
 
             data = response.json()
             self._access_token = data.get("access_token")
+            # Renew a minute early so no request goes out on a lapsing token.
+            self._token_expires_at = time.monotonic() + float(data.get("expires_in") or 3600) - 60
             return self._access_token
 
         except Exception as e:
@@ -139,17 +143,17 @@ class RedditAdapter(BaseAdapter):
             return
 
         async with httpx.AsyncClient(timeout=30.0) as client:
-            # Get access token
-            token = await self._get_access_token(client)
-            if not token:
-                return
-
-            headers = {
-                "Authorization": f"Bearer {token}",
-                "User-Agent": self._user_agent,
-            }
-
             for subreddit in self._subreddits:
+                # Cached until it expires, which can happen mid-cycle.
+                token = await self._get_access_token(client)
+                if not token:
+                    return
+
+                headers = {
+                    "Authorization": f"Bearer {token}",
+                    "User-Agent": self._user_agent,
+                }
+
                 try:
                     # Rate limit before each subreddit API call
                     await self._rate_limiter.acquire()
@@ -166,6 +170,9 @@ class RedditAdapter(BaseAdapter):
                     if response.status_code == 429:
                         logger.warning("Reddit rate limit hit")
                         continue
+
+                    if response.status_code == 401:
+                        self._access_token = None  # revoked: re-authenticate next request
 
                     response.raise_for_status()
                     data = response.json()
