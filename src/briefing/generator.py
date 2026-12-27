@@ -81,6 +81,8 @@ class ThemeBriefingService:
             if parsed:
                 clauses = parsed[: self._config.max_clauses]
                 model = self._llm.model
+            else:
+                self._llm.forget(prompt)  # a reply the gate rejected must not be reused
 
         if clauses is None:
             clauses = templated_clauses(claims, limit=self._config.max_clauses)

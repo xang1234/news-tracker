@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 import structlog
+from redis.exceptions import RedisError
 
 from src.config.settings import get_settings
 from src.embedding.queue import EmbeddingQueue
@@ -499,7 +500,11 @@ class ProcessingService:
                         type(e).__name__,
                         is_adapter=False,
                     )
-                    await self._queue.nack(msg_id, str(e))
+                    # Redis trouble is transient: leave the message pending so
+                    # XAUTOCLAIM redelivers it (and DLQs it after max attempts).
+                    # A nack would dead-letter it, and nothing replays the DLQ.
+                    if not isinstance(e, RedisError):
+                        await self._queue.nack(msg_id, str(e))
                     continue
 
                 if dedup_result.is_duplicate:

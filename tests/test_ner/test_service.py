@@ -843,8 +843,7 @@ class TestNERMatchesMain:
         service = NERService(config=config)
         assert [service.extract_sync(t) for t in texts] == expected
         assert await service.extract_batch(texts) == expected_batch
-        assert "parser" in service._nlp.pipe_names
-        assert "tagger" not in service._nlp.pipe_names
+        assert service._nlp.pipe_names == ["entity_ruler", "ner"]
 
     def test_concurrent_extract_matches_sequential(self):
         """Threads share one pipeline (PR #44 runs preprocessing via to_thread)."""
@@ -887,3 +886,45 @@ class TestNERMatchesMain:
         await mock_ner_service_with_coref.extract_batch([bad, good])
         resolved = "Samsung announced new HBM capacity. Samsung expects strong demand."
         assert seen == [bad, resolved]
+
+
+# Long enough for coref (>= coref_min_length) and full of mentions it rewrites.
+_COREFERENT_ARTICLE = (
+    "Nvidia reported record data center revenue on Wednesday, and the company said "
+    "demand for its H100 GPU still outstrips supply. Its chief executive said the "
+    "chipmaker would lean on TSMC for more CoWoS packaging capacity next year. TSMC, "
+    "which builds nearly all of Nvidia's accelerators, said it plans to double that "
+    "capacity by 2026. The foundry also expects HBM3E supply from SK Hynix and Micron "
+    "Technology to stay tight. Analysts expect AMD to gain share as its MI300 ramps, "
+    "but they cautioned that the company still trails Nvidia in software. Intel, "
+    "meanwhile, said it would cut its capital spending as it restructures its foundry."
+)
+
+
+class TestDefaultPipeline:
+    """What NERService() runs when nothing is configured."""
+
+    @pytest.fixture
+    def default_service(self, monkeypatch):
+        for var in ("NER_SPACY_MODEL", "NER_ENABLE_COREFERENCE", "NER_COREF_MIN_LENGTH"):
+            monkeypatch.delenv(var, raising=False)
+        return NERService(NERConfig(_env_file=None))
+
+    def test_runs_the_configured_model_without_coref_or_parser(self, default_service):
+        default_service.extract_sync("Nvidia ships H100 GPUs.")
+        meta = default_service._nlp.meta
+        assert f"{meta['lang']}_{meta['name']}" == default_service.config.spacy_model
+        assert default_service._coref_model is None
+        assert default_service._nlp.pipe_names == ["entity_ruler", "ner"]
+
+    def test_entity_offsets_index_the_original_long_document(self, default_service):
+        """Entity sentiment and claim co-occurrence slice doc.content by start/end."""
+        text = _COREFERENT_ARTICLE
+        assert len(text) >= default_service.config.coref_min_length
+
+        entities = default_service.extract_sync(text)
+
+        assert {"NVIDIA", "TSMC", "AMD"} <= {e.normalized for e in entities}
+        assert [
+            (e.text, text[e.start : e.end]) for e in entities if text[e.start : e.end] != e.text
+        ] == []

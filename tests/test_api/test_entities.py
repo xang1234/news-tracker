@@ -24,9 +24,7 @@ def mock_doc_repo():
     repo.get_documents_by_entity = AsyncMock(return_value=[])
     repo.list_documents_by_entity = AsyncMock(return_value=[])
     repo.merge_entity = AsyncMock(return_value=0)
-    # _db for direct queries in stats endpoint
-    repo._db = AsyncMock()
-    repo._db.fetchval = AsyncMock(return_value=0)
+    repo.count_documents_with_entities = AsyncMock(return_value=0)
     return repo
 
 
@@ -202,7 +200,7 @@ class TestEntityStats:
     def test_stats_empty(self, mock_settings, client, mock_doc_repo):
         mock_settings.return_value = MagicMock(ner_enabled=True)
         mock_doc_repo.get_entity_counts.return_value = []
-        mock_doc_repo._db.fetchval.return_value = 0
+        mock_doc_repo.count_documents_with_entities.return_value = 0
 
         resp = client.get("/entities/stats")
         assert resp.status_code == 200
@@ -219,7 +217,7 @@ class TestEntityStats:
             ("COMPANY", "AMD", 30),
             ("TICKER", "NVDA", 25),
         ]
-        mock_doc_repo._db.fetchval.return_value = 120
+        mock_doc_repo.count_documents_with_entities.return_value = 120
 
         resp = client.get("/entities/stats")
         assert resp.status_code == 200

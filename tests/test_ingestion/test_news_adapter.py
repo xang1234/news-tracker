@@ -121,3 +121,33 @@ async def test_finnhub_yields_each_ticker_before_its_later_tickers_answer() -> N
 
     assert first["article"]["url"] == "u-AAA"
     assert rest == ["u-BBB", "u-CCC"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_unreachable_finnhub_is_tried_once_per_cycle() -> None:
+    finnhub = respx.get(FINNHUB_NEWS_URL).mock(side_effect=httpx.ConnectTimeout("no route"))
+    respx.get(NEWSAPI_EVERYTHING_URL).mock(
+        return_value=httpx.Response(200, json={"articles": _articles("https://n/1")})
+    )
+    adapter = _adapter(finnhub_key="k", newsapi_key="k")
+
+    assert await _raw(adapter) == [("newsapi", "https://n/1")]
+    assert finnhub.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_failed_finnhub_connect_skips_only_that_ticker() -> None:
+    """A refused connect or DNS blip fails fast and may not recur; the next ticker is tried."""
+
+    def finnhub(request: httpx.Request) -> httpx.Response:
+        symbol = request.url.params["symbol"]
+        if symbol == "AAA":
+            raise httpx.ConnectError("Temporary failure in name resolution")
+        return httpx.Response(200, json=_articles(f"u-{symbol}"))
+
+    respx.get(FINNHUB_NEWS_URL).mock(side_effect=finnhub)
+
+    urls = sorted(url for _, url in await _raw(_adapter(finnhub_key="k")))
+    assert len(urls) == 2 and "u-AAA" not in urls

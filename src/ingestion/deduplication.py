@@ -418,6 +418,8 @@ class SharedDeduplicator:
         settings = get_settings()
         self._database = database
         self._redis_url = redis_url or str(settings.redis_url)
+        self._socket_connect_timeout = settings.redis_socket_connect_timeout
+        self._socket_timeout = settings.redis_socket_timeout
         self._redis = redis_client
         self._owns_redis = redis_client is None
         self.threshold = settings.duplicate_threshold if threshold is None else threshold
@@ -444,10 +446,14 @@ class SharedDeduplicator:
         """Initialize the Redis client when the service starts."""
         if self._redis is not None:
             return
+        # Without timeouts a silent Redis (partition, failover) hangs the
+        # processing loop on the first doc forever, or 75-130 s per doc on connect.
         self._redis = redis.from_url(
             self._redis_url,
             encoding="utf-8",
             decode_responses=True,
+            socket_connect_timeout=self._socket_connect_timeout,
+            socket_timeout=self._socket_timeout,
         )
 
     async def close(self) -> None:
@@ -482,7 +488,10 @@ class SharedDeduplicator:
                     exact_fingerprint,
                     conn=conn,
                 )
-                if exact_match is not None:
+                # A match on this doc's own id is not a duplicate: an earlier
+                # delivery committed it, then failed before indexing it (e.g. a
+                # Redis timeout) and was left pending. Finish that delivery.
+                if exact_match is not None and str(exact_match["document_id"]) != doc.id:
                     self._duplicates_found += 1
                     return SharedDuplicateResult(
                         is_duplicate=True,
@@ -491,29 +500,30 @@ class SharedDeduplicator:
                         similar_doc_ids=[str(exact_match["document_id"])],
                     )
 
-                candidate_rows = await repository.fetch_dedup_signatures(
-                    sorted(candidate_ids),
-                    conn=conn,
-                )
-                near_match = self._find_nearest_match(signature, candidate_rows)
-                if near_match is not None:
-                    self._duplicates_found += 1
-                    return SharedDuplicateResult(
-                        is_duplicate=True,
-                        canonical_document_id=near_match["canonical_document_id"],
-                        duplicate_type="near",
-                        similar_doc_ids=[near_match["document_id"]],
-                        similarity_score=near_match["similarity_score"],
+                if exact_match is None:
+                    candidate_rows = await repository.fetch_dedup_signatures(
+                        sorted(candidate_ids),
+                        conn=conn,
                     )
+                    near_match = self._find_nearest_match(signature, candidate_rows)
+                    if near_match is not None:
+                        self._duplicates_found += 1
+                        return SharedDuplicateResult(
+                            is_duplicate=True,
+                            canonical_document_id=near_match["canonical_document_id"],
+                            duplicate_type="near",
+                            similar_doc_ids=[near_match["document_id"]],
+                            similarity_score=near_match["similarity_score"],
+                        )
 
-                await repository.insert(doc, conn=conn)
-                await repository.upsert_dedup_signature(
-                    document_id=doc.id,
-                    canonical_document_id=doc.id,
-                    exact_fingerprint=exact_fingerprint,
-                    minhash_signature=self.serialize_signature(signature),
-                    conn=conn,
-                )
+                    await repository.insert(doc, conn=conn)
+                    await repository.upsert_dedup_signature(
+                        document_id=doc.id,
+                        canonical_document_id=doc.id,
+                        exact_fingerprint=exact_fingerprint,
+                        minhash_signature=self.serialize_signature(signature),
+                        conn=conn,
+                    )
             await self._index_signature(doc.id, signature)
             self._indexed_documents += 1
             return SharedDuplicateResult(is_duplicate=False, stored=True)

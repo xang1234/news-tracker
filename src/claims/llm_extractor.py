@@ -102,7 +102,8 @@ class LLMClaimExtractor:
         from src.scoring.json_llm import JsonLLMClient
 
         self._config = config or LLMExtractionConfig()
-        self._llm = llm or JsonLLMClient(scoring_config, name="claim_extraction")
+        # Prompts carry whole documents and rarely repeat, so caching only costs memory.
+        self._llm = llm or JsonLLMClient(scoring_config, name="claim_extraction", cache=False)
 
     @property
     def config(self) -> LLMExtractionConfig:

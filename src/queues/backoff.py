@@ -6,6 +6,12 @@ queue consumers that need to reconnect after transient failures.
 """
 
 import random
+import time
+
+# A failure after a run at least this long is not "consecutive" with the
+# failures before it. Longer than a cold model load, so a run that dies on
+# its first batch still escalates.
+HEALTHY_RUN_SECONDS = 60.0
 
 
 class ExponentialBackoff:
@@ -59,3 +65,15 @@ class ExponentialBackoff:
     def reset(self) -> None:
         """Reset the attempt counter after a successful operation."""
         self._attempt = 0
+
+    def reset_after_healthy_run(self, started: float) -> None:
+        """Reset if the attempt that just failed began ``HEALTHY_RUN_SECONDS`` ago.
+
+        For supervisor loops whose work never returns: without this the
+        counter only grows, so after one long outage every later blip waits
+        the capped delay, and ``max_consecutive_failures`` counts lifetime
+        failures. ``started`` is the ``time.monotonic()`` reading taken once
+        the run had connected (``math.inf`` if it never did).
+        """
+        if time.monotonic() - started >= HEALTHY_RUN_SECONDS:
+            self.reset()

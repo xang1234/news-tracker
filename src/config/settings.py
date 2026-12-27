@@ -245,7 +245,7 @@ class Settings(BaseSettings):
 
     # NER (Named Entity Recognition)
     ner_enabled: bool = Field(default=False, description="Enable NER extraction in preprocessing")
-    ner_spacy_model: str = Field(default="en_core_web_trf", description="spaCy model for NER")
+    ner_spacy_model: str = Field(default="en_core_web_sm", description="spaCy model for NER")
 
     # Keywords extraction
     keywords_enabled: bool = Field(

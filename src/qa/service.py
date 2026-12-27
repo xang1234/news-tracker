@@ -78,6 +78,8 @@ class CitedQAService:
             if parsed:
                 segments = parsed[: self._config.max_segments]
                 model = self._llm.model
+            else:
+                self._llm.forget(prompt)  # a reply the gate rejected must not be reused
 
         if segments is None:
             # Grounding was sufficient, but the LLM was unavailable → templated

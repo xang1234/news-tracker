@@ -8,6 +8,8 @@ the tier tests, never a live API.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from src.assertions.semantic_judge import (
@@ -72,3 +74,35 @@ async def test_judge_short_circuits_without_api_key():
 
     assert verdict is None
     assert judge._llm._breaker.consecutive_failures == 0  # breaker untouched
+
+
+class _SeqCompletions:
+    """Replies with each content in turn (the last repeats) and counts calls."""
+
+    def __init__(self, *contents: str) -> None:
+        self.contents = contents
+        self.calls = 0
+
+    async def create(self, **kwargs):
+        content = self.contents[min(self.calls, len(self.contents) - 1)]
+        self.calls += 1
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+
+class _KeyConfig(_NoKeyConfig):
+    openai_api_key = "sk-test"
+
+
+@pytest.mark.asyncio
+async def test_malformed_verdict_is_not_reused():
+    from src.assertions.semantic_judge import SemanticContradictionJudge
+
+    judge = SemanticContradictionJudge(_KeyConfig())
+    completions = _SeqCompletions(
+        '{"relation": "contradict", "confidence": 0.95}',  # misspelled relation
+        '{"relation": "contradicts", "confidence": 0.95}',
+    )
+    judge._llm._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    assert await judge.judge("TSMC will raise prices", "TSMC will cut prices") is None
+    verdict = await judge.judge("TSMC will raise prices", "TSMC will cut prices")
+    assert verdict is not None and verdict.relation == "contradicts"

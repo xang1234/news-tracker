@@ -9,6 +9,7 @@ Runs as a standalone service that:
 """
 
 import asyncio
+import math
 import time
 from typing import Any
 
@@ -26,6 +27,22 @@ from src.storage.database import Database
 from src.storage.repository import DocumentRepository
 
 logger = structlog.get_logger(__name__)
+
+
+def _scoring_input(doc: Any) -> tuple[str, list[dict[str, Any]]]:
+    """The text sentiment scores (title first) and entities whose offsets index it.
+
+    NER offsets index ``doc.content``. Prepending the title moves the content, so
+    the offsets move with it; otherwise every entity context window lands early.
+    """
+    prefix = f"{doc.title}. " if doc.title else ""
+    entities = [
+        {**e, "start": e["start"] + len(prefix), "end": e["end"] + len(prefix)}
+        if prefix and "start" in e and "end" in e
+        else e
+        for e in doc.entities_mentioned or []
+    ]
+    return prefix + doc.content, entities
 
 
 class SentimentWorker:
@@ -95,6 +112,8 @@ class SentimentWorker:
             str(settings.redis_url),
             encoding="utf-8",
             decode_responses=True,
+            socket_connect_timeout=settings.redis_socket_connect_timeout,
+            socket_timeout=settings.redis_socket_timeout,
         )
 
         # Initialize sentiment service with caching
@@ -124,8 +143,10 @@ class SentimentWorker:
         logger.info("Starting sentiment worker")
 
         while self._running:
+            started = math.inf  # a failed connect is never a healthy run
             try:
                 await self._connect_dependencies()
+                started = time.monotonic()
                 await self._process_loop()
                 if not self._running:
                     break
@@ -133,6 +154,7 @@ class SentimentWorker:
                 logger.info("Sentiment worker cancelled")
                 break
             except Exception as e:
+                backoff.reset_after_healthy_run(started)
                 if backoff.attempt >= settings.worker_max_consecutive_failures:
                     logger.error(
                         "Sentiment worker exceeded max consecutive failures",
@@ -226,7 +248,7 @@ class SentimentWorker:
         doc_map = {doc.id: doc for doc in documents}
 
         plain_jobs: list[tuple[SentimentJob, Any, str]] = []
-        entity_jobs: list[tuple[SentimentJob, Any, str]] = []
+        entity_jobs: list[tuple[SentimentJob, Any, str, list[dict[str, Any]]]] = []
 
         for job in batch:
             try:
@@ -260,13 +282,9 @@ class SentimentWorker:
                     await self._queue.ack(job.message_id)
                     continue
 
-                # Combine title and content for analysis
-                text = doc.content
-                if doc.title:
-                    text = f"{doc.title}. {text}"
-
-                if doc.entities_mentioned and self._config.enable_entity_sentiment:
-                    entity_jobs.append((job, doc, text))
+                text, entities = _scoring_input(doc)
+                if entities and self._config.enable_entity_sentiment:
+                    entity_jobs.append((job, doc, text, entities))
                 else:
                     plain_jobs.append((job, doc, text))
 
@@ -301,7 +319,7 @@ class SentimentWorker:
         if entity_jobs:
             try:
                 results = await self._sentiment_service.analyze_with_entities_batch(
-                    [(text, doc.entities_mentioned) for _, doc, text in entity_jobs]
+                    [(text, entities) for _, _, text, entities in entity_jobs]
                 )
                 if len(results) != len(entity_jobs):
                     raise ValueError(
@@ -310,16 +328,14 @@ class SentimentWorker:
                     )
                 scored.extend(
                     (job, doc, result)
-                    for (job, doc, _), result in zip(entity_jobs, results, strict=True)
+                    for (job, doc, _, _), result in zip(entity_jobs, results, strict=True)
                 )
             except Exception as e:
                 # nack dead-letters, so retry one by one rather than lose the whole lane.
                 logger.warning("Entity sentiment batch failed; retrying per document", error=str(e))
-                for job, doc, text in entity_jobs:
+                for job, doc, text, entities in entity_jobs:
                     try:
-                        result = await self._sentiment_service.analyze_with_entities(
-                            text, doc.entities_mentioned
-                        )
+                        result = await self._sentiment_service.analyze_with_entities(text, entities)
                     except Exception as doc_err:
                         errors += await self._nack_all([job], doc_err)
                     else:
@@ -434,6 +450,8 @@ class SentimentWorker:
             str(settings.redis_url),
             encoding="utf-8",
             decode_responses=True,
+            socket_connect_timeout=settings.redis_socket_connect_timeout,
+            socket_timeout=settings.redis_socket_timeout,
         )
 
         if self._sentiment_service is None:
@@ -468,14 +486,9 @@ class SentimentWorker:
                         continue
 
                     # Analyze
-                    text = doc.content
-                    if doc.title:
-                        text = f"{doc.title}. {text}"
-
-                    if doc.entities_mentioned and self._config.enable_entity_sentiment:
-                        result = await self._sentiment_service.analyze_with_entities(
-                            text, doc.entities_mentioned
-                        )
+                    text, entities = _scoring_input(doc)
+                    if entities and self._config.enable_entity_sentiment:
+                        result = await self._sentiment_service.analyze_with_entities(text, entities)
                     else:
                         result = await self._sentiment_service.analyze(text)
 

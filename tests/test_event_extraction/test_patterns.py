@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime
 
+import pytest
+
 from src.event_extraction.config import EventExtractionConfig
 from src.event_extraction.patterns import PatternExtractor
 from src.event_extraction.schemas import VALID_EVENT_TYPES
@@ -345,3 +347,108 @@ class TestEventTypesCoverage:
                     found = True
                     break
             assert found, f"No patterns matched for event_type={event_type}"
+
+
+class TestActionGate:
+    """Event extraction skips a pattern when its action group finds nothing."""
+
+    def test_every_pattern_requires_its_action_group(self, pattern_extractor):
+        """The skip is exact only while no pattern can match without its action."""
+        from re import _constants as c
+        from re import _parser
+
+        def required(items, optional, out):
+            for op, av in items:
+                if op is c.SUBPATTERN:
+                    out[av[0]] = not optional
+                    required(av[3], optional, out)
+                elif op in (c.MAX_REPEAT, c.MIN_REPEAT, c.POSSESSIVE_REPEAT):
+                    required(av[2], optional or av[0] == 0, out)
+                elif op in (c.BRANCH, c.GROUPREF_EXISTS):
+                    for branch in av[-1] if op is c.BRANCH else av[1:]:
+                        if branch is not None:
+                            required(branch, True, out)
+            return out
+
+        for patterns in pattern_extractor.patterns.values():
+            for pattern in patterns:
+                groups = required(_parser.parse(pattern.pattern, pattern.flags), False, {})
+                assert groups[pattern.groupindex["action"]], pattern.pattern
+
+    def test_gate_is_the_action_group(self, pattern_extractor):
+        """Each gate parses to exactly its pattern's action subtree, group ids aside."""
+        from re import _constants as c
+        from re import _parser
+
+        def shape(node):
+            if isinstance(node, _parser.SubPattern):
+                node = node.data
+            if isinstance(node, list | tuple):
+                if len(node) == 2 and node[0] is c.SUBPATTERN:
+                    return (c.SUBPATTERN, (None, *(shape(x) for x in node[1][1:])))
+                return type(node)(shape(x) for x in node)
+            return node
+
+        def action_subtree(node, group):
+            for op, av in node:
+                if op is c.SUBPATTERN and av[0] == group:
+                    return av[3]
+                for child in av if isinstance(av, list | tuple) else ():
+                    for sub in child if isinstance(child, list) else [child]:
+                        if isinstance(sub, _parser.SubPattern):
+                            found = action_subtree(sub, group)
+                            if found is not None:
+                                return found
+            return None
+
+        patterns, gates = pattern_extractor._compile()
+        for pattern in (p for ps in patterns.values() for p in ps):
+            full = _parser.parse(pattern.pattern, pattern.flags)
+            expected = action_subtree(full, pattern.groupindex["action"])
+            gate = gates[pattern]
+            assert shape(_parser.parse(gate.pattern, gate.flags)) == shape(expected), gate.pattern
+
+    def test_first_use_from_two_threads_sees_patterns_with_gates(self, monkeypatch):
+        """A thread that arrives while another is building gates must not KeyError."""
+        import threading
+
+        import src.event_extraction.patterns as patterns_module
+
+        extractor = PatternExtractor()
+        doc = _make_doc("TSMC is expanding fab capacity in Arizona.")
+        builder_waiting, release_builder = threading.Event(), threading.Event()
+        real_gate = patterns_module._action_gate
+
+        def gate_that_stalls_the_builder(pattern):
+            if threading.current_thread() is builder:
+                builder_waiting.set()
+                release_builder.wait(5)
+            return real_gate(pattern)
+
+        monkeypatch.setattr(patterns_module, "_action_gate", gate_that_stalls_the_builder)
+        builder = threading.Thread(target=extractor.extract, args=(doc,))
+        builder.start()
+        try:
+            assert builder_waiting.wait(5)
+            assert [e.event_type for e in extractor.extract(doc)] == ["capacity_expansion"]
+        finally:
+            release_builder.set()
+            builder.join(5)
+
+    def test_failed_gate_build_is_retried(self, monkeypatch):
+        import src.event_extraction.patterns as patterns_module
+
+        real_gate = patterns_module._action_gate
+        failures = [RuntimeError("gate build failed")]
+
+        def flaky_gate(pattern):
+            if failures:
+                raise failures.pop()
+            return real_gate(pattern)
+
+        monkeypatch.setattr(patterns_module, "_action_gate", flaky_gate)
+        extractor = PatternExtractor()
+        doc = _make_doc("TSMC is expanding fab capacity in Arizona.")
+        with pytest.raises(RuntimeError):
+            extractor.extract(doc)
+        assert [e.event_type for e in extractor.extract(doc)] == ["capacity_expansion"]

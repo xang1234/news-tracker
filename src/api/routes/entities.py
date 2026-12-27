@@ -71,9 +71,7 @@ async def get_entity_stats(
         total_entities = len(all_entities)
 
         # Documents with entities
-        docs_with = await doc_repo._db.fetchval(
-            "SELECT COUNT(*) FROM documents WHERE jsonb_array_length(entities_mentioned) > 0"
-        )
+        docs_with = await doc_repo.count_documents_with_entities()
 
         latency_ms = (time.perf_counter() - start) * 1000
         return EntityStatsResponse(
