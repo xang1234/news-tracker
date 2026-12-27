@@ -398,12 +398,16 @@ class DriftService:
             if centroid is None:
                 continue
 
-            # Get recent docs assigned to this theme
+            # The theme's 100 most recent docs. ``@>`` (not ``= ANY``) lets the
+            # GIN index on theme_ids find them instead of filtering every doc in
+            # the window once per theme; vector_send() is pgvector's binary
+            # format (see DocumentRepository.get_with_embeddings_since).
             doc_rows = await self._db.fetch(
-                "SELECT embedding FROM documents "
-                "WHERE $1 = ANY(theme_ids) "
+                "SELECT vector_send(embedding) AS embedding FROM documents "
+                "WHERE theme_ids @> ARRAY[$1]::text[] "
                 "AND embedding IS NOT NULL "
                 "AND fetched_at >= $2 "
+                "ORDER BY fetched_at DESC "
                 "LIMIT 100",
                 theme_row["theme_id"],
                 since,
@@ -412,14 +416,10 @@ class DriftService:
             if len(doc_rows) < 3:
                 continue
 
-            doc_embeddings = []
-            for dr in doc_rows:
-                emb = _parse_embedding(dr["embedding"])
-                if emb is not None:
-                    doc_embeddings.append(emb)
-
-            if len(doc_embeddings) < 3:
-                continue
+            doc_embeddings = [
+                np.frombuffer(dr["embedding"], dtype=">f4", offset=4).astype(np.float32)
+                for dr in doc_rows
+            ]
 
             # Mean doc embedding
             mean_emb = np.mean(doc_embeddings, axis=0)
