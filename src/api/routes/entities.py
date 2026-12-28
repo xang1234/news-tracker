@@ -410,7 +410,7 @@ async def get_entity_sentiment(
             )
 
         return EntitySentimentResponse(
-            avg_score=round(result["avg_score"], 4) if result["avg_score"] else None,
+            avg_score=round(result["avg_score"], 4) if result["avg_score"] is not None else None,
             pos_count=result["pos_count"],
             neg_count=result["neg_count"],
             neu_count=result["neu_count"],

@@ -1770,27 +1770,55 @@ class DocumentRepository:
     ) -> dict[str, Any] | None:
         """
         Aggregate sentiment from documents mentioning an entity.
+
+        Each document counts once, by the sentiment worker's score for this
+        entity (``entity_sentiments``) when it made one, else by the document's
+        own ``label``/``scores``. The score is ``positive - negative``, as in
+        theme metrics' ``sentiment_score``.
         """
         entity_filter = json.dumps([{"type": entity_type, "normalized": normalized}])
+        entity_vars = json.dumps({"name": normalized, "type": entity_type})
 
         sql = """
+            -- MATERIALIZED: detoast and pick once per row, not once per reference below.
+            WITH per_doc AS MATERIALIZED (
+                SELECT
+                    timestamp,
+                    COALESCE(
+                        jsonb_path_query_first(
+                            sentiment,
+                            '$.entity_sentiments[*] ? (@.entity == $name && @.type == $type)',
+                            $2::jsonb
+                        ),
+                        sentiment - 'entity_sentiments'
+                    ) AS s
+                FROM documents
+                WHERE entities_mentioned @> $1::jsonb
+                  AND sentiment IS NOT NULL
+            ),
+            scored AS (
+                SELECT
+                    timestamp,
+                    s->>'label' AS label,
+                    (s->'scores'->>'positive')::float
+                        - (s->'scores'->>'negative')::float AS score
+                FROM per_doc
+            )
             SELECT
-                AVG((sentiment->>'overall_score')::float) AS avg_score,
-                COUNT(*) FILTER (WHERE sentiment->>'overall_label' = 'positive') AS pos_count,
-                COUNT(*) FILTER (WHERE sentiment->>'overall_label' = 'negative') AS neg_count,
-                COUNT(*) FILTER (WHERE sentiment->>'overall_label' = 'neutral') AS neu_count,
-                AVG((sentiment->>'overall_score')::float) FILTER (
+                AVG(score) AS avg_score,
+                COUNT(*) FILTER (WHERE label = 'positive') AS pos_count,
+                COUNT(*) FILTER (WHERE label = 'negative') AS neg_count,
+                COUNT(*) FILTER (WHERE label = 'neutral') AS neu_count,
+                AVG(score) FILTER (
                     WHERE timestamp >= NOW() - INTERVAL '7 days'
                 ) AS recent_avg,
-                AVG((sentiment->>'overall_score')::float) FILTER (
+                AVG(score) FILTER (
                     WHERE timestamp < NOW() - INTERVAL '7 days'
                       AND timestamp >= NOW() - INTERVAL '30 days'
                 ) AS baseline_avg
-            FROM documents
-            WHERE entities_mentioned @> $1::jsonb
-              AND sentiment IS NOT NULL
+            FROM scored
         """
-        row = await self._db.fetchrow(sql, entity_filter)
+        row = await self._db.fetchrow(sql, entity_filter, entity_vars)
         if not row or (row["pos_count"] + row["neg_count"] + row["neu_count"]) == 0:
             return None
 

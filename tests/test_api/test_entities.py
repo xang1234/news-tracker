@@ -411,6 +411,20 @@ class TestEntitySentiment:
         assert data["pos_count"] == 20
         assert data["trend"] == "improving"
 
+    @patch("src.api.routes.entities._get_settings")
+    def test_zero_average_is_a_score_not_missing(self, mock_settings, client, mock_doc_repo):
+        mock_settings.return_value = MagicMock(ner_enabled=True)
+        mock_doc_repo.get_entity_sentiment.return_value = {
+            "avg_score": 0.0,
+            "pos_count": 1,
+            "neg_count": 1,
+            "neu_count": 0,
+            "trend": "stable",
+        }
+
+        resp = client.get("/entities/COMPANY/NVIDIA/sentiment")
+        assert resp.json()["avg_score"] == 0.0
+
 
 # ── POST /entities/{type}/{normalized}/merge ─────
 

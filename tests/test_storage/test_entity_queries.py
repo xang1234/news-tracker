@@ -4,7 +4,8 @@ These test the SQL query construction and parameter handling of
 DocumentRepository entity methods using a mocked asyncpg database.
 """
 
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -161,6 +162,63 @@ class TestGetEntitySentiment:
         assert result["avg_score"] == 0.352
         assert result["pos_count"] == 20
         assert result["trend"] == "improving"
+
+
+def _sentiment(label: str, pos: float, neg: float) -> dict:
+    """A sentiment payload shaped like the sentiment worker's (doc or entity level)."""
+    return {
+        "label": label,
+        "confidence": 0.9,
+        "scores": {"positive": pos, "negative": neg, "neutral": round(1 - pos - neg, 4)},
+    }
+
+
+@pytest.mark.integration
+async def test_entity_sentiment_reads_what_the_sentiment_worker_writes(pg):
+    """Each doc counts once: its own score for the entity when scored, else the doc's."""
+    company = {"type": "COMPANY", "normalized": "ESENT_CO"}
+    scored = {"entity": "ESENT_CO", "type": "COMPANY", **_sentiment("positive", 0.9, 0.05)}
+    # Same name, other type: must not be read as the COMPANY's sentiment.
+    product = {"entity": "ESENT_CO", "type": "PRODUCT", **_sentiment("positive", 0.9, 0.0)}
+    now = datetime.now(UTC)
+    docs = [
+        # Entity scored: its entity label wins over the negative doc label.
+        (
+            "esent_scored",
+            now - timedelta(days=1),
+            {**_sentiment("negative", 0.1, 0.8), "entity_sentiments": [scored]},
+        ),
+        # SENTIMENT_ENABLE_ENTITY_SENTIMENT=false: no entity_sentiments, so the doc's own.
+        ("esent_doc_only", now - timedelta(days=10), _sentiment("negative", 0.2, 0.7)),
+        # Entity left unscored (e.g. a bad span): the doc's own.
+        (
+            "esent_unscored",
+            now - timedelta(days=10),
+            {**_sentiment("neutral", 0.1, 0.1), "entity_sentiments": [product]},
+        ),
+    ]
+    try:
+        for doc_id, ts, sentiment in docs:
+            await pg.execute(
+                "INSERT INTO documents (id, platform, timestamp, author_id, author_name,"
+                " content, entities_mentioned, sentiment)"
+                " VALUES ($1, 'news', $2, 'a', 'a', 'c', $3::jsonb, $4::jsonb)",
+                doc_id,
+                ts,
+                json.dumps([company]),
+                json.dumps(sentiment),
+            )
+
+        result = await DocumentRepository(pg).get_entity_sentiment("COMPANY", "ESENT_CO")
+    finally:
+        await pg.execute("DELETE FROM documents WHERE id LIKE 'esent\\_%'")
+
+    assert result is not None
+    assert (result["pos_count"], result["neg_count"], result["neu_count"]) == (1, 1, 1)
+    # Mean of positive - negative, as theme metrics' sentiment_score: (0.85 - 0.5 + 0) / 3.
+    assert result["avg_score"] == pytest.approx(0.35 / 3)
+    # Recent 0.85 against a -0.25 baseline.
+    assert result["trend"] == "improving"
 
 
 # ── get_trending_entities ────────────────────────
