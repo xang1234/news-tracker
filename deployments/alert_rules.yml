@@ -48,6 +48,24 @@ groups:
           summary: "Clustering queue backlog"
           description: "Clustering queue depth is {{ $value }}, exceeding 500 for 10+ minutes."
 
+      # ── Stream trimming (MAXLEN drops entries whether or not they were processed) ──
+      - alert: QueueLagNearMaxlen
+        expr: news_tracker_queue_lag_fraction > 0.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Queue backlog approaching its MAXLEN"
+          description: "{{ $labels.queue }} has {{ $value | humanizePercentage }} of its MAXLEN not yet delivered. At 100%, trimming drops entries that were never processed, without an error."
+
+      - alert: QueueEntriesTrimmedUnprocessed
+        expr: increase(news_tracker_queue_pending_deleted_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Queue entries trimmed before they were processed"
+          description: "{{ $value | printf \"%.0f\" }} pending entries of {{ $labels.queue }} were trimmed by MAXLEN before being acked in the last 15 minutes; they are lost."
+
   - name: news-tracker-drift
     rules:
       # ── Drift Detection ──────────────────────────────────────

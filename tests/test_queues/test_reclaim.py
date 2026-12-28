@@ -8,10 +8,12 @@ Tests verify that the BaseRedisQueue correctly:
 - Handles Redis errors gracefully
 """
 
+import logging
 from dataclasses import dataclass
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from prometheus_client import REGISTRY
 
 from src.queues import BaseRedisQueue, QueueConfig, StreamConfig
 
@@ -333,6 +335,38 @@ class TestBaseRedisQueueReclaim:
         # Verify: message reclaimed with default retry count
         assert len(reclaimed) == 1
         assert reclaimed[0].retry_count == 0  # delivery_count(1) - 1 = 0
+
+    async def test_pending_messages_trimmed_by_maxlen_are_logged_and_counted(self, queue, caplog):
+        """XAUTOCLAIM drops pending entries MAXLEN already trimmed: lost, so say so."""
+        # Redis 7.4 replies like this once MAXLEN trims delivered-but-unacked entries.
+        queue._redis.xautoclaim.return_value = ["0-0", [], ["1-0", "1-1"]]
+        before = _sample("news_tracker_queue_pending_deleted_total", queue="test_stream")
+
+        with caplog.at_level(logging.WARNING, logger="src.queues.base"):
+            reclaimed = [job async for job in queue._reclaim_pending(count=10)]
+
+        assert reclaimed == []
+        assert _sample("news_tracker_queue_pending_deleted_total", queue="test_stream") == (
+            before + 2
+        )
+        assert "2 pending messages" in caplog.text and "1-0" in caplog.text
+
+    async def test_reclaim_exports_the_groups_backlog_against_maxlen(self, queue):
+        """At lag == MAXLEN, trimming starts dropping entries no consumer has seen."""
+        queue._redis.xautoclaim.return_value = ["0-0", [], []]
+        queue._redis.xinfo_groups.return_value = [
+            {"name": "other_group", "lag": 900},
+            {"name": "test_workers", "lag": 250},
+        ]
+
+        [job async for job in queue._reclaim_pending(count=10)]
+
+        # max_stream_length=1000
+        assert _sample("news_tracker_queue_lag_fraction", queue="test_stream") == 0.25
+
+
+def _sample(name: str, **labels: str) -> float:
+    return REGISTRY.get_sample_value(name, labels) or 0.0
 
 
 class TestBaseRedisQueueLifecycle:
