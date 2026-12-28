@@ -123,6 +123,64 @@ class TestCorrelationIdMiddleware:
             assert resp.status_code == 200
             assert resp.headers.get("X-Request-ID") == "req-id"
 
+    def test_unhandled_error_is_answered_here_with_the_request_id(self):
+        """An exception past this middleware reaches Starlette's ServerErrorMiddleware,
+        which re-raises after sending its 500, and uvicorn then drops the keep-alive
+        connection (seen as dropped requests right after a DB restart)."""
+        app = _make_client()
+
+        @app.get("/test-boom")
+        async def boom():
+            raise RuntimeError("connection was closed in the middle of operation")
+
+        # raise_server_exceptions (the default): an exception leaving the app fails here.
+        resp = TestClient(app).get("/test-boom", headers={"X-Request-ID": "req-500"})
+
+        assert resp.status_code == 500
+        assert resp.json() == {"detail": "Internal server error", "error_type": "internal"}
+        assert resp.headers.get("X-Request-ID") == "req-500"
+
+    async def test_cancelling_a_request_is_not_answered_as_a_500(self):
+        app = _make_client()
+        started = asyncio.Event()
+
+        @app.get("/test-hang")
+        async def hang():
+            started.set()
+            await asyncio.Event().wait()
+
+        messages = [{"type": "http.request", "body": b"", "more_body": False}]
+
+        async def receive():
+            return messages.pop() if messages else await asyncio.Event().wait()
+
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/test-hang",
+            "raw_path": b"/test-hang",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 1),
+            "server": ("testserver", 80),
+        }
+        request = asyncio.create_task(app(scope, receive, send))
+        await started.wait()
+        request.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert sent == []
+
 
 class TestGZipMiddleware:
     """Test GZip response compression for large JSON payloads."""
