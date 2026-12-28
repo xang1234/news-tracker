@@ -635,6 +635,11 @@ def run_once(mock: bool, with_embeddings: bool, with_sentiment: bool, verify: bo
         sys.exit(result)
 
 
+# At the slowest measured cold rate (125k rows in 33 s at 500k docs) a batch takes
+# ~2.6 s, well inside Database's 60 s command timeout.
+_CLEANUP_BATCH_SIZE = 10_000
+
+
 @main.command()
 @click.option("--days", default=90, help="Days of data to keep")
 @click.option("--dry-run", is_flag=True, help="Show count without deleting")
@@ -665,14 +670,19 @@ def cleanup(days: int, dry_run: bool) -> None:
                 click.echo(f"Cutoff: {cutoff.isoformat()}")
                 click.echo("\nRun without --dry-run to actually delete.")
             else:
-                # Perform the deletion
+                # One statement per batch, each committed on its own: a single DELETE
+                # of a big purge outlives the 60 s command timeout and rolls back whole.
                 sql = """
                     DELETE FROM documents
-                    WHERE timestamp < $1
-                    RETURNING id
+                    WHERE id IN (SELECT id FROM documents WHERE timestamp < $1 LIMIT $2)
                 """
-                rows = await db.fetch(sql, cutoff)
-                deleted = len(rows)
+                deleted = 0
+                while True:
+                    status = await db.execute(sql, cutoff, _CLEANUP_BATCH_SIZE)
+                    batch = int(status.split()[-1])  # "DELETE <n>"
+                    deleted += batch
+                    if batch < _CLEANUP_BATCH_SIZE:
+                        break
 
                 click.echo(f"\nDeleted {deleted} documents older than {days} days")
                 click.echo(f"Cutoff: {cutoff.isoformat()}")
