@@ -44,7 +44,10 @@ services:
     cpus: '0.5'
     ports:
       - "6379:6379"
-    command: redis-server --appendonly yes
+    # The AOF is the persistence. --save "" turns off Redis's default RDB snapshots,
+    # which forked and rewrote the whole dataset (the dedup LSH index scales with
+    # the corpus) every 1-5 min. On restart Redis loads the AOF, never dump.rdb.
+    command: redis-server --appendonly yes --save ""
     volumes:
       - redis_data:/data
     healthcheck:
