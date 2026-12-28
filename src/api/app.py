@@ -179,6 +179,15 @@ Requires `X-API-KEY` header for all requests except `/health`.
             timeout_seconds=settings.request_timeout_seconds,
         )
 
+    # Exception handler
+    @app.exception_handler(Exception)
+    async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.error(f"Unhandled exception: {exc}", exc_info=True)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error", "error_type": "internal"},
+        )
+
     # Request logging, correlation ID, and tracing middleware
     @app.middleware("http")
     async def log_requests(request: Request, call_next) -> Response:
@@ -197,23 +206,30 @@ Requires `X-API-KEY` header for all requests except `/health`.
         start_time = time.perf_counter()
 
         try:
-            if is_tracing_enabled():
-                tracer = get_tracer("news-tracker.api")
-                with tracer.start_as_current_span(
-                    f"{request.method} {request.url.path}",
-                    attributes={
-                        "http.method": request.method,
-                        "http.url": str(request.url),
-                        "http.route": request.url.path,
-                        "http.request_id": request_id,
-                    },
-                ) as span:
+            try:
+                if is_tracing_enabled():
+                    tracer = get_tracer("news-tracker.api")
+                    with tracer.start_as_current_span(
+                        f"{request.method} {request.url.path}",
+                        attributes={
+                            "http.method": request.method,
+                            "http.url": str(request.url),
+                            "http.route": request.url.path,
+                            "http.request_id": request_id,
+                        },
+                    ) as span:
+                        response = await call_next(request)
+                        duration = time.perf_counter() - start_time
+                        span.set_attribute("http.status_code", response.status_code)
+                        span.set_attribute("http.duration_ms", round(duration * 1000, 2))
+                else:
                     response = await call_next(request)
                     duration = time.perf_counter() - start_time
-                    span.set_attribute("http.status_code", response.status_code)
-                    span.set_attribute("http.duration_ms", round(duration * 1000, 2))
-            else:
-                response = await call_next(request)
+            except Exception as exc:
+                # Answer here. Past this middleware the exception reaches Starlette's
+                # ServerErrorMiddleware, which re-raises after its 500, and uvicorn then
+                # drops the keep-alive connection. CancelledError is not an Exception.
+                response = await global_exception_handler(request, exc)
                 duration = time.perf_counter() - start_time
 
             # Add correlation ID to response headers
@@ -239,15 +255,6 @@ Requires `X-API-KEY` header for all requests except `/health`.
 
         app.state.limiter = limiter
         app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
-
-    # Exception handler
-    @app.exception_handler(Exception)
-    async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-        logger.error(f"Unhandled exception: {exc}", exc_info=True)
-        return JSONResponse(
-            status_code=500,
-            content={"detail": "Internal server error", "error_type": "internal"},
-        )
 
     # Include routers
     app.include_router(embed.router, tags=["embeddings"])
