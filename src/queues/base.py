@@ -515,11 +515,15 @@ class BaseRedisQueue(ABC, Generic[T]):
             Job objects of type T for messages that should be reprocessed
         """
         metrics = get_metrics()
+        stream = self.stream_config.stream_name
+        # Created at 0 on the first pass, so increase() sees the first loss too.
+        trimmed = metrics.pending_deleted.labels(queue=stream)
+        await self._record_lag()
 
         try:
             # XAUTOCLAIM returns: [next_start_id, [(msg_id, fields), ...], [deleted_ids]]
             result = await self.redis.xautoclaim(
-                name=self.stream_config.stream_name,
+                name=stream,
                 groupname=self.stream_config.consumer_group,
                 consumername=self._consumer_name,
                 min_idle_time=self._queue_config.idle_timeout_ms,
@@ -527,7 +531,20 @@ class BaseRedisQueue(ABC, Generic[T]):
                 count=count,
             )
 
-            if not result or not result[1]:
+            if not result:
+                return
+
+            # Redis 7+ lists pending entries whose stream entry is gone: MAXLEN trimmed
+            # them before an ack. XAUTOCLAIM drops them from the PEL, so they are lost.
+            deleted_ids = result[2] if len(result) > 2 else []
+            if deleted_ids:
+                trimmed.inc(len(deleted_ids))
+                logger.warning(
+                    f"{len(deleted_ids)} pending messages in {stream} were trimmed by MAXLEN "
+                    f"before they were acked and are lost (first: {deleted_ids[0]})"
+                )
+
+            if not result[1]:
                 return
 
             claimed_messages = result[1]  # List of (msg_id, fields)
@@ -598,6 +615,25 @@ class BaseRedisQueue(ABC, Generic[T]):
                 logger.error(f"Error reclaiming pending messages: {e}")
         except Exception as e:
             logger.error(f"Error reclaiming pending messages: {e}")
+
+    async def _record_lag(self) -> None:
+        """Export the group's undelivered backlog as a fraction of the stream's MAXLEN.
+
+        At 1.0, trimming drops entries no consumer has seen. Those leave no trace:
+        not in the PEL, not in XAUTOCLAIM's deleted ids, not in ``lag`` afterwards.
+        """
+        stream = self.stream_config.stream_name
+        try:
+            groups = await self.redis.xinfo_groups(stream)
+        except Exception as e:
+            logger.debug(f"Reading consumer group lag of {stream} failed: {e}")
+            return
+        for group in groups:
+            # lag is absent before Redis 7 and None when Redis can't compute it.
+            if group["name"] == self.stream_config.consumer_group and group.get("lag") is not None:
+                get_metrics().queue_lag_fraction.labels(queue=stream).set(
+                    group["lag"] / self.stream_config.max_stream_length
+                )
 
     async def _get_delivery_counts(self, message_ids: list[str]) -> dict[str, int]:
         """

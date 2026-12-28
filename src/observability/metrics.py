@@ -355,6 +355,20 @@ class MetricsCollector:
             ["queue"],
         )
 
+        # MAXLEN trims the oldest entries whether or not they were processed.
+        self.pending_deleted = Counter(
+            "news_tracker_queue_pending_deleted_total",
+            "Pending messages XAUTOCLAIM found trimmed from the stream before they were acked",
+            ["queue"],
+        )
+
+        self.queue_lag_fraction = Gauge(
+            "news_tracker_queue_lag_fraction",
+            "Entries not yet delivered to the consumer group, as a fraction of the "
+            "stream's MAXLEN; near 1.0 trimming drops entries that were never processed",
+            ["queue"],
+        )
+
         logger.info("Prometheus metrics initialized")
 
     def start_server(self, port: int | None = None) -> None:
