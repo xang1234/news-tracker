@@ -1,5 +1,6 @@
 """Tests for the cluster CLI command group."""
 
+import struct
 from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -575,11 +576,12 @@ class TestClusterRecomputeCentroids:
         mock_db = _mock_db()
         theme = _make_theme("theme_xyz", doc_count=5)
 
-        emb = np.random.randn(768).astype(np.float32).tolist()
+        a, b = np.random.randn(2, 768).astype(np.float32)
+        # vector_send(): uint16 dim, uint16 unused, big-endian float4s
         mock_db.fetch = AsyncMock(
             return_value=[
-                {"embedding": emb},
-                {"embedding": emb},
+                {"embedding": struct.pack(">HH", 768, 0) + a.astype(">f4").tobytes()},
+                {"embedding": struct.pack(">HH", 768, 0) + b.astype(">f4").tobytes()},
             ]
         )
 
@@ -596,6 +598,9 @@ class TestClusterRecomputeCentroids:
         assert "updated (2 docs)" in result.output
         assert "1 updated, 0 skipped" in result.output
         mock_theme_repo.update_centroid.assert_called_once()
+        np.testing.assert_allclose(
+            mock_theme_repo.update_centroid.call_args.args[1], (a + b) / 2, rtol=1e-6
+        )
 
     def test_recompute_skips_empty_themes(self, runner):
         mock_db = _mock_db()
@@ -615,6 +620,59 @@ class TestClusterRecomputeCentroids:
         assert result.exit_code == 0
         assert "skipped (no embeddings)" in result.output
         assert "0 updated, 1 skipped" in result.output
+
+
+@pytest.mark.integration
+def test_recompute_centroids_on_postgres(pg_url):
+    """The centroid is the mean of the theme's document embeddings as Postgres stores them."""
+    import asyncio
+    import functools
+
+    from src.storage.database import Database
+    from src.storage.migrations import apply_migrations
+    from src.themes.repository import ThemeRepository
+    from src.themes.schemas import Theme
+
+    theme_id = "theme_recompute_pg"
+    a = np.full(768, 0.25, dtype=np.float32)
+    b = np.linspace(-1, 1, 768, dtype=np.float32)
+
+    async def seed():
+        await apply_migrations(db)
+        await cleanup()
+        await ThemeRepository(db).create(Theme(theme_id, "t", np.zeros(768, dtype=np.float32)))
+        for i, emb in enumerate((a, b)):
+            await db.execute(
+                "INSERT INTO documents (id, platform, timestamp, author_id, author_name,"
+                " content, theme_ids, embedding)"
+                " VALUES ($1, 'news', NOW(), 'a', 'a', 'c', $2, $3::vector)",
+                f"recompute_pg_{i}",
+                [theme_id],
+                str(emb.tolist()),
+            )
+
+    async def cleanup():
+        await db.execute("DELETE FROM documents WHERE id LIKE 'recompute\\_pg\\_%'")
+        await db.execute("DELETE FROM themes WHERE theme_id = $1", theme_id)
+
+    db = Database(database_url=pg_url)
+    loop = asyncio.new_event_loop()  # not asyncio.run: it clears the main thread's loop
+    loop.run_until_complete(db.connect())
+    try:
+        loop.run_until_complete(seed())
+        with patch(
+            "src.storage.database.Database", functools.partial(Database, database_url=pg_url)
+        ):
+            result = CliRunner().invoke(main, ["cluster", "recompute-centroids"])
+        theme = loop.run_until_complete(ThemeRepository(db).get_by_id(theme_id))
+        loop.run_until_complete(cleanup())
+    finally:
+        loop.run_until_complete(db.close())
+        loop.close()
+
+    assert result.exit_code == 0, result.output
+    assert f"{theme_id:20s}  updated (2 docs)" in result.output
+    np.testing.assert_allclose(theme.centroid, (a + b) / 2, atol=1e-6)
 
 
 # ── cluster help ─────────────────────────────────────────

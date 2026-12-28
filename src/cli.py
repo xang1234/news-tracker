@@ -1401,9 +1401,11 @@ def cluster_recompute_centroids() -> None:
             skipped = 0
 
             for theme in themes:
-                # Fetch embeddings for documents assigned to this theme
+                # Fetch embeddings for documents assigned to this theme. Without a
+                # registered codec asyncpg returns vector columns as text, so read
+                # pgvector's binary form: uint16 dim, uint16 unused, big-endian float4s.
                 rows = await db.fetch(
-                    "SELECT embedding FROM documents "
+                    "SELECT vector_send(embedding) AS embedding FROM documents "
                     "WHERE $1 = ANY(theme_ids) AND embedding IS NOT NULL",
                     theme.theme_id,
                 )
@@ -1413,7 +1415,9 @@ def cluster_recompute_centroids() -> None:
                     skipped += 1
                     continue
 
-                embeddings = np.array([list(row["embedding"]) for row in rows], dtype=np.float32)
+                embeddings = np.stack(
+                    [np.frombuffer(row["embedding"], dtype=">f4", offset=4) for row in rows]
+                ).astype(np.float32)
                 new_centroid = np.mean(embeddings, axis=0)
                 await theme_repo.update_centroid(theme.theme_id, new_centroid)
 
