@@ -388,6 +388,11 @@ class Settings(BaseSettings):
         default=False,
         description="Enable the LLM-judged semantic contradiction tier (costs LLM calls)",
     )
+    semantic_contradiction_max_concurrency: int = Field(
+        default=5,
+        ge=1,
+        description="Judge calls in flight per claim (1 = one at a time; at most 5 candidates)",
+    )
 
     # Claim retrieval: semantic index over the structured claim layer so RAG
     # briefings / Q&A retrieve verified claims, not raw documents. Read-mostly

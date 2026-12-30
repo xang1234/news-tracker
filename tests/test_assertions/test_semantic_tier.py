@@ -9,6 +9,10 @@ A fake judge is injected so no live API is touched.
 
 from __future__ import annotations
 
+import asyncio
+import random
+from types import SimpleNamespace
+
 import pytest
 
 from src.assertions.reconciliation_engine import SemanticTier
@@ -133,3 +137,164 @@ async def test_candidate_count_is_bounded():
     await tier.classify(incoming, [incoming, *others])
 
     assert len(judge.calls) == 3
+
+
+# -- Concurrent judge calls ------------------------------------------------
+
+
+class SlowJudge:
+    """Canned verdicts keyed by candidate text, each after its own latency."""
+
+    def __init__(self, plan: dict[str, tuple[ContradictionVerdict | None, float]]) -> None:
+        self._plan = plan
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    async def judge(self, text_a: str, text_b: str) -> ContradictionVerdict | None:
+        verdict, latency = self._plan[text_b]
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        await asyncio.sleep(latency)
+        self.in_flight -= 1
+        return verdict
+
+
+@pytest.mark.asyncio
+async def test_concurrent_opinions_match_sequential_whatever_the_completion_order():
+    rng = random.Random(7)
+    verdicts = [
+        None,
+        ContradictionVerdict("contradicts", 0.9),
+        ContradictionVerdict("contradicts", 0.5),
+        ContradictionVerdict("agrees", 0.95),
+    ]
+    for _ in range(50):
+        texts = [f"t{i}" for i in range(rng.randint(0, 8))]
+        plan = {t: (rng.choice(verdicts), rng.choice([0, 0.001, 0.003])) for t in texts}
+        incoming = _claim("c0", source_text="A")
+        claims = [incoming, *(_claim(f"c{i + 1}", source_text=t) for i, t in enumerate(texts))]
+        rng.shuffle(claims)
+
+        concurrent = await SemanticTier(SlowJudge(plan)).classify(incoming, claims)
+        sequential = await SemanticTier(SlowJudge(plan), max_concurrency=1).classify(
+            incoming, claims
+        )
+
+        assert list(concurrent.items()) == list(sequential.items())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1, 2, 5])
+async def test_judge_calls_in_flight_are_bounded(limit):
+    plan = {f"t{i}": (None, 0.002) for i in range(5)}
+    judge = SlowJudge(plan)
+    incoming = _claim("c0", source_text="A")
+    others = [_claim(f"c{i + 1}", source_text=t) for i, t in enumerate(plan)]
+
+    await SemanticTier(judge, max_concurrency=limit).classify(incoming, [incoming, *others])
+
+    assert judge.max_in_flight == limit
+
+
+class _JudgeLLMConfig:
+    openai_api_key = "sk-test"
+    openai_model = "gpt-4o-mini"
+    llm_timeout = 30.0
+    circuit_failure_threshold = 5
+    circuit_recovery_timeout = 60.0
+
+
+class FakeCompletions:
+    """OpenAI ``chat.completions`` stand-in: a reply (or error) and latency per Claim B."""
+
+    def __init__(self, plan: dict[str, tuple[str | Exception, float]]) -> None:
+        self._plan = plan
+        self.calls = 0
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    async def create(self, **kwargs):
+        self.calls += 1
+        reply, latency = self._plan[kwargs["messages"][0]["content"].split("Claim B: ")[1].strip()]
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            await asyncio.sleep(latency)
+        finally:
+            self.in_flight -= 1
+        if isinstance(reply, Exception):
+            raise reply
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply))])
+
+
+_CONTRADICTS = '{"relation": "contradicts", "confidence": 0.9}'
+
+
+def _llm_tier(plan, *, deadline=None):
+    from src.assertions.semantic_judge import SemanticContradictionJudge
+    from src.scoring.json_llm import JsonLLMClient
+
+    llm = JsonLLMClient(_JudgeLLMConfig(), name="semantic_judge", deadline=deadline)
+    completions = FakeCompletions(plan)
+    llm._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    judge = SemanticContradictionJudge(_JudgeLLMConfig(), llm=llm)
+    return SemanticTier(judge), llm, completions
+
+
+def _incoming_and_candidates(plan):
+    incoming = _claim("c0", source_text="A")
+    return incoming, [incoming, *(_claim(t, source_text=t) for t in plan)]
+
+
+@pytest.mark.asyncio
+async def test_failed_and_timed_out_calls_keep_the_other_verdicts(monkeypatch):
+    from src.scoring import json_llm
+
+    warnings: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        json_llm.logger, "warning", lambda event, **kw: warnings.append((event, kw))
+    )
+    plan = {
+        "ok1": (_CONTRADICTS, 0.01),
+        "boom": (RuntimeError("provider error"), 0.0),
+        "hang": (_CONTRADICTS, 5.0),  # past the 0.2 s deadline
+        "ok2": (_CONTRADICTS, 0.0),
+    }
+    tier, _, completions = _llm_tier(plan, deadline=0.2)
+    incoming, claims = _incoming_and_candidates(plan)
+
+    opinions = await tier.classify(incoming, claims)
+
+    assert opinions == {"ok1": "contradiction", "ok2": "contradiction"}
+    assert completions.max_in_flight == 4
+    assert [event for event, _ in warnings] == ["JSON LLM call failed"] * 2
+
+
+@pytest.mark.asyncio
+async def test_open_breaker_sends_no_requests():
+    plan = {f"t{i}": (_CONTRADICTS, 0.0) for i in range(5)}
+    tier, llm, completions = _llm_tier(plan)
+    for _ in range(5):  # trip the breaker
+        llm._breaker._record_failure()
+    incoming, claims = _incoming_and_candidates(plan)
+
+    assert await tier.classify(incoming, claims) == {}
+    assert completions.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_unhealthy_breaker_probes_then_judges_one_at_a_time():
+    plan = {f"t{i}": (_CONTRADICTS, 0.001) for i in range(5)}
+    tier, llm, completions = _llm_tier(plan)
+    for _ in range(5):
+        llm._breaker._record_failure()
+    llm._breaker._last_failure_time -= 120  # recovery window over: next call probes
+    incoming, claims = _incoming_and_candidates(plan)
+
+    opinions = await tier.classify(incoming, claims)
+
+    # The probe succeeds and closes the breaker, and the rest are judged in turn,
+    # exactly as the sequential loop did, instead of being rejected mid-probe.
+    assert opinions == dict.fromkeys(plan, "contradiction")
+    assert completions.max_in_flight == 1
+    assert llm.healthy

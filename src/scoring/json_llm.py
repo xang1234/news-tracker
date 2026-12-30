@@ -70,6 +70,12 @@ class JsonLLMClient:
         return bool(self._config.openai_api_key)
 
     @property
+    def healthy(self) -> bool:
+        """No breaker failure since the last success, so the breaker is closed and a
+        caller may send several calls at once."""
+        return self._breaker.consecutive_failures == 0
+
+    @property
     def model(self) -> str:
         """The model these completions run against (for response attribution)."""
         return self._config.openai_model

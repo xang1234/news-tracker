@@ -15,6 +15,7 @@ to the ``tiers`` list; the engine and persist path are untouched.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Protocol
 
 import structlog
@@ -132,14 +133,26 @@ class SemanticTier:
     whether each (bounded) same-predicate candidate contradicts the incoming
     claim, emitting a ``contradiction`` opinion only for high-confidence
     ``contradicts`` verdicts. Support is left to the corroboration tier.
+
+    Up to ``max_concurrency`` judge calls run at once (default: all
+    ``max_candidates``; 1 = one at a time). A judge exposing ``healthy`` gets
+    the fan-out only while that is true; otherwise calls go one at a time, so
+    a tripped or recovering breaker short-circuits and probes as it would
+    sequentially.
     """
 
     def __init__(
-        self, judge, *, confidence_threshold: float = 0.7, max_candidates: int = 5
+        self,
+        judge,
+        *,
+        confidence_threshold: float = 0.7,
+        max_candidates: int = 5,
+        max_concurrency: int | None = None,
     ) -> None:
         self._judge = judge
         self._threshold = confidence_threshold
         self._max_candidates = max_candidates
+        self._max_concurrency = max_concurrency or max_candidates
 
     def applies_to(self, claim: EvidenceClaim) -> bool:
         return (
@@ -165,9 +178,20 @@ class SemanticTier:
             c for c in claims if c.claim_id != claim.claim_id and c.predicate == claim.predicate
         ][: self._max_candidates]
 
+        concurrency = self._max_concurrency if getattr(self._judge, "healthy", True) else 1
+        gate = asyncio.Semaphore(concurrency)
+
+        async def judge(candidate: EvidenceClaim):
+            async with gate:
+                return await self._judge.judge(self._text(claim), self._text(candidate))
+
+        # All calls settle before anything is raised, so none is left running.
+        verdicts = await asyncio.gather(*map(judge, candidates), return_exceptions=True)
+
         opinions: dict[str, str] = {}
-        for candidate in candidates:
-            verdict = await self._judge.judge(self._text(claim), self._text(candidate))
+        for candidate, verdict in zip(candidates, verdicts, strict=True):  # candidate order
+            if isinstance(verdict, BaseException):
+                raise verdict
             if (
                 verdict is not None
                 and verdict.relation == "contradicts"
