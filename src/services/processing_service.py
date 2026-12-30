@@ -194,11 +194,17 @@ class ProcessingService:
             PredicateContradictionTier(),
             CorroborationTier(),
         ]
-        if get_settings().semantic_contradiction_enabled:
+        settings = get_settings()
+        if settings.semantic_contradiction_enabled:
             from src.assertions.semantic_judge import SemanticContradictionJudge
             from src.scoring.config import ScoringConfig
 
-            tiers.append(SemanticTier(SemanticContradictionJudge(ScoringConfig())))
+            tiers.append(
+                SemanticTier(
+                    SemanticContradictionJudge(ScoringConfig()),
+                    max_concurrency=settings.semantic_contradiction_max_concurrency,
+                )
+            )
         self._reconciliation_engine = ClaimReconciliationEngine(
             claim_repo,
             AssertionRepository(self._database),

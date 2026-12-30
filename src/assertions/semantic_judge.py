@@ -100,6 +100,11 @@ class SemanticContradictionJudge:
 
         self._llm = llm or JsonLLMClient(config, name="semantic_judge")
 
+    @property
+    def healthy(self) -> bool:
+        """Whether the LLM breaker has seen no failure since its last success."""
+        return self._llm.healthy
+
     async def judge(self, text_a: str, text_b: str) -> ContradictionVerdict | None:
         """Judge two claim texts; returns a verdict or None on failure/open circuit."""
         prompt = build_judge_prompt(text_a, text_b)
