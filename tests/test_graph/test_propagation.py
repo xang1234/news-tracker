@@ -4,6 +4,7 @@ Tests the core BFS algorithm, edge-type weighting, decay, confidence
 attenuation, cycle detection, and min_impact filtering.
 """
 
+import random
 from unittest.mock import AsyncMock
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 from src.graph.causal_graph import CausalGraph
 from src.graph.config import GraphConfig
 from src.graph.propagation import PropagationImpact, SentimentPropagation
+from src.graph.seed_data import ALL_EDGES
 from src.graph.storage import GraphRepository
 
 
@@ -421,10 +423,11 @@ class TestPropagateFromAdjacency:
         assert mock_database.fetch.call_args[0][1:] == (["A"], 2)
 
 
-# ── Mixed-Sign Diamonds (pinned to main) ────────────────
+# ── Tie-break rule: strongest arrival wins ─────────────
 
-# (source, target, relation, confidence, depth) in the order main's recursive CTE
-# returned them for these graphs on Postgres.
+# (source, target, relation, confidence, depth) rows of the recursive CTE. Postgres
+# returns rows inside a depth in whatever order its plan produces, so every test
+# also runs on the reversed rows.
 _DIAMONDS: dict[str, list[tuple]] = {
     "one_level": [
         ("S", "n", "competes_with", 1.0, 1),
@@ -450,54 +453,151 @@ _DIAMONDS: dict[str, list[tuple]] = {
 }
 
 
-def _rows(graph: str) -> list[dict]:
+def _rows(edges: list[tuple], reverse: bool = False) -> list[dict]:
     keys = ("source", "target", "relation", "confidence", "depth")
-    return [dict(zip(keys, edge, strict=True)) for edge in _DIAMONDS[graph]]
+    rows = [dict(zip(keys, edge, strict=True)) for edge in edges]
+    return rows[::-1] if reverse else rows
 
 
 def _summary(impacts: dict[str, PropagationImpact]) -> dict[str, tuple[float, int]]:
     return {node: (i.impact, i.depth) for node, i in impacts.items()}
 
 
-class TestMixedSignDiamonds:
-    """Main's impacts on the rows its recursive CTE returned for these graphs.
+def _full(impacts: dict[str, PropagationImpact]) -> dict[str, tuple]:
+    return {
+        node: (i.impact, i.depth, tuple((h.from_node, h.to_node, h.relation) for h in i.path))
+        for node, i in impacts.items()
+    }
 
-    Within a depth level the first edge to reach a node wins, so the result depends on
-    row order as well as edge signs: a faster traversal must reproduce both.
+
+@pytest.mark.parametrize("reverse", [False, True])
+class TestStrongestArrivalWins:
+    """A node takes the strongest |impact| among the edges that reach it at its shallowest
+    level; an exact tie goes to the smaller (parent node_id, relation). Row order is irrelevant.
     """
 
-    async def test_signs_meet_at_one_level(self, propagation, mock_database):
-        mock_database.fetch.return_value = _rows("one_level")
+    async def test_signs_meet_at_one_level(self, propagation, mock_database, reverse):
+        mock_database.fetch.return_value = _rows(_DIAMONDS["one_level"], reverse)
         impacts = await propagation.propagate("S", 1.0)
-        assert _summary(impacts) == {"n": (-0.21, 1), "p": (0.42, 1), "D": (-0.0735, 2)}
+        # via p: 0.42 * 0.5 * 0.7 = +0.147 outweighs via n: -0.21 * 0.5 * 0.7 = -0.0735
+        assert _summary(impacts) == {"n": (-0.21, 1), "p": (0.42, 1), "D": (0.147, 2)}
+        assert [hop.from_node for hop in impacts["D"].path] == ["S", "p"]
 
-    async def test_signs_meet_after_two_hops(self, propagation, mock_database):
-        mock_database.fetch.return_value = _rows("two_hops")
+    async def test_signs_meet_after_two_hops(self, propagation, mock_database, reverse):
+        mock_database.fetch.return_value = _rows(_DIAMONDS["two_hops"], reverse)
         impacts = await propagation.propagate("S", 1.0)
         assert _summary(impacts) == {
             "A": (0.42, 1),
             "B": (0.42, 1),
             "z": (0.1764, 2),
             "m": (-0.0882, 2),
-            "D": (0.06174, 3),  # via z, the first arrival; via m it would be negative
+            "D": (0.06174, 3),  # via z; via m it would be -0.03087
         }
         assert [hop.from_node for hop in impacts["D"].path] == ["S", "A", "z"]
 
     async def test_node_pruned_at_one_level_is_reached_at_the_next(
-        self, propagation, mock_database
+        self, propagation, mock_database, reverse
     ):
-        mock_database.fetch.return_value = _rows("pruned")
+        mock_database.fetch.return_value = _rows(_DIAMONDS["pruned"], reverse)
         impacts = await propagation.propagate("S", 1.0)
+        # X first clears min_impact at level 2, so its edge to Y is a level-3 arrival.
         assert _summary(impacts) == {"A": (0.56, 1), "X": (0.3136, 2), "Y": (0.175616, 3)}
+        assert all(len(i.path) == i.depth for i in impacts.values())
 
-    @pytest.mark.integration
+    async def test_stronger_relation_wins_between_the_same_pair(
+        self, propagation, mock_database, reverse
+    ):
+        # Seed graph: TSM supplies_to INTC (0.6 weight) and competes_with INTC (-0.3).
+        mock_database.fetch.return_value = _rows(
+            [
+                ("TSM", "INTC", "competes_with", 0.7, 1),
+                ("TSM", "INTC", "supplies_to", 0.7, 1),
+            ],
+            reverse,
+        )
+        impacts = await propagation.propagate("TSM", -0.5)
+        assert _summary(impacts) == {"INTC": (-0.147, 1)}
+        assert impacts["INTC"].path_relation == "supplies_to"
+
+    async def test_exact_tie_goes_to_smaller_parent_then_relation(
+        self, propagation, mock_database, reverse
+    ):
+        # p and q both reach T with |impact| 0.0735; from p, supplies_to at 0.5 confidence
+        # ties competes_with at 1.0 (0.6 * 0.5 == 0.3 * 1.0) with the opposite sign.
+        mock_database.fetch.return_value = _rows(
+            [
+                ("S", "q", "drives", 1.0, 1),
+                ("S", "p", "drives", 1.0, 1),
+                ("q", "T", "supplies_to", 0.5, 2),
+                ("p", "T", "supplies_to", 0.5, 2),
+                ("p", "T", "competes_with", 1.0, 2),
+            ],
+            reverse,
+        )
+        impacts = await propagation.propagate("S", 1.0)
+        assert _summary(impacts)["T"] == (-0.0735, 2)
+        assert [(h.from_node, h.relation) for h in impacts["T"].path] == [
+            ("S", "drives"),
+            ("p", "competes_with"),
+        ]
+
+    async def test_source_self_loop_is_not_an_impact(self, propagation, mock_database, reverse):
+        mock_database.fetch.return_value = _rows(
+            [("S", "S", "depends_on", 1.0, 1), ("S", "A", "depends_on", 1.0, 1)], reverse
+        )
+        impacts = await propagation.propagate("S", 1.0)
+        assert _summary(impacts) == {"A": (0.56, 1)}
+
+
+class TestSeedGraphRowOrder:
+    async def test_every_source_ignores_row_order(self, propagation, mock_database):
+        """Shuffled CTE rows give the BFS result over the full adjacency, for every source."""
+        adjacency: dict[str, list[tuple[str, str, float]]] = {}
+        for edge in ALL_EDGES:
+            adjacency.setdefault(edge.source, []).append(
+                (edge.target, edge.relation, edge.confidence)
+            )
+
+        for source in sorted(adjacency):
+            expected = _full(propagation.propagate_from_adjacency(adjacency, source, -0.5))
+            rows = _cte_rows(adjacency, source, 3)
+            for seed in range(3):
+                random.Random(seed).shuffle(rows)
+                mock_database.fetch.return_value = list(rows)
+                assert _full(await propagation.propagate(source, -0.5)) == expected, source
+
+
+@pytest.mark.integration
+class TestSeedGraphOnPostgres:
+    async def test_insert_order_does_not_change_impacts_or_paths(self, pg):
+        edges = [
+            (f"eqv_{e.source}", f"eqv_{e.target}", e.relation, e.confidence) for e in ALL_EDGES
+        ]
+        nodes = sorted({node for edge in edges for node in edge[:2]})
+        sources = sorted({edge[0] for edge in edges})
+        propagation = SentimentPropagation(CausalGraph(pg))
+
+        results = []
+        for seed in range(4):
+            random.Random(seed).shuffle(edges)
+            await pg.execute("DELETE FROM causal_nodes WHERE node_id LIKE 'eqv\\_%'")
+            await pg.pool.executemany(
+                "INSERT INTO causal_nodes (node_id, node_type, name) VALUES ($1, 'ticker', $1)",
+                [(node,) for node in nodes],
+            )
+            await pg.pool.executemany(
+                "INSERT INTO causal_edges (source, target, relation, confidence) "
+                "VALUES ($1, $2, $3, $4)",
+                edges,
+            )
+            results.append({s: _full(await propagation.propagate(s, -0.5)) for s in sources})
+
+        assert all(result == results[0] for result in results[1:])
+        assert results[0]["eqv_TSM"]["eqv_INTC"][:2] == (-0.147, 1)
+
     @pytest.mark.parametrize("name", list(_DIAMONDS))
     async def test_postgres_traversal_matches_the_algorithm_over_its_rows(self, pg, name):
-        """On Postgres, propagate() equals main's algorithm over the rows the CTE returns.
-
-        The CTE orders only by depth, so row order inside a level is the plan's to pick;
-        comparing against the same run's rows keeps this exact without pinning it.
-        """
+        """On Postgres, propagate() equals the algorithm over the rows the CTE returns."""
         graph = CausalGraph(pg)
         for source, target, relation, confidence, _ in _DIAMONDS[name]:
             source, target = f"eqv_{name}_{source}", f"eqv_{name}_{target}"
