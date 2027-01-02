@@ -425,7 +425,7 @@ class TestBatchReads:
         assert mock_database.fetch.call_args[0][1:] == (["AVGO", "HBM3E"], "ticker")
 
     @pytest.mark.asyncio
-    async def test_get_downstream_adjacency_groups_rows_in_order(
+    async def test_get_downstream_adjacency_groups_rows_by_source(
         self, mock_database: AsyncMock
     ) -> None:
         mock_database.fetch.return_value = [
@@ -441,10 +441,7 @@ class TestBatchReads:
             "NVDA": [("AVGO", "drives", 0.8), ("TSM", "depends_on", 0.9)],
             "TSM": [("ASML", "depends_on", 0.7)],
         }
-        sql, *args = mock_database.fetch.call_args[0]
-        # BFS breaks first-arrival ties by edge order, so it must not be heap order.
-        assert "ORDER BY e.source, e.target, e.relation" in sql
-        assert args == [["NVDA"], 3]
+        assert mock_database.fetch.call_args[0][1:] == (["NVDA"], 3)
 
     @pytest.mark.asyncio
     async def test_batch_reads_skip_db_for_empty_input(self, mock_database: AsyncMock) -> None:

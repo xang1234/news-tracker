@@ -527,47 +527,6 @@ class GraphRepository:
     # Graph traversal
     # ------------------------------------------------------------------
 
-    async def get_downstream_edges(
-        self, node_id: str, max_depth: int = 2
-    ) -> list[tuple[str, str, str, float, int]]:
-        """Get all edges reachable by following outgoing edges with full edge info.
-
-        Returns edges grouped by depth for level-by-level propagation.
-        Uses a recursive CTE with cycle detection via path tracking.
-
-        Returns:
-            List of (source, target, relation, confidence, depth) tuples,
-            ordered by depth.
-        """
-        rows = await self._db.fetch(
-            """
-            WITH RECURSIVE downstream AS (
-                SELECT source, target, relation, confidence, 1 AS depth,
-                       ARRAY[source, target] AS path
-                FROM causal_edges
-                WHERE source = $1
-
-                UNION ALL
-
-                SELECT e.source, e.target, e.relation, e.confidence, d.depth + 1,
-                       d.path || e.target
-                FROM causal_edges e
-                JOIN downstream d ON e.source = d.target
-                WHERE d.depth < $2
-                  AND NOT e.target = ANY(d.path)
-            )
-            SELECT source, target, relation, confidence, depth
-            FROM downstream
-            ORDER BY depth
-            """,
-            node_id,
-            max_depth,
-        )
-        return [
-            (row["source"], row["target"], row["relation"], row["confidence"], row["depth"])
-            for row in rows
-        ]
-
     async def get_downstream(self, node_id: str, max_depth: int = 2) -> list[tuple[str, int]]:
         """Get all nodes reachable by following outgoing edges.
 
@@ -762,8 +721,8 @@ class GraphRepository:
 
         That is every edge a BFS of ``max_depth`` levels from any of
         ``node_ids`` can walk, in one query. ``UNION`` dedups the frontier, so
-        diamonds and cycles add no rows. Edges come back in primary-key order,
-        which makes BFS first-arrival ties deterministic.
+        diamonds and cycles add no rows. Edges come back in no particular order:
+        the propagation BFS breaks ties by its own rule, not by edge order.
 
         Returns:
             Dict mapping source node_id to its (target, relation, confidence) edges.
@@ -785,7 +744,6 @@ class GraphRepository:
             SELECT e.source, e.target, e.relation, e.confidence
             FROM causal_edges e
             WHERE e.source IN (SELECT node_id FROM frontier)
-            ORDER BY e.source, e.target, e.relation
             """,
             node_ids,
             max_depth,

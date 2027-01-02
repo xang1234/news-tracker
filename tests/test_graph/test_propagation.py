@@ -13,7 +13,6 @@ from src.graph.causal_graph import CausalGraph
 from src.graph.config import GraphConfig
 from src.graph.propagation import PropagationImpact, SentimentPropagation
 from src.graph.seed_data import ALL_EDGES
-from src.graph.storage import GraphRepository
 
 
 @pytest.fixture
@@ -273,81 +272,11 @@ class TestSentimentPropagation:
         assert impacts["B"].impact > 0
 
 
-# ── get_downstream_edges Repository Method ──────────────
-
-
-class TestGetDownstreamEdges:
-    """Test the repository-level get_downstream_edges method."""
-
-    @pytest.mark.asyncio
-    async def test_returns_edge_tuples(self, mock_database):
-        """get_downstream_edges returns (source, target, relation, confidence, depth)."""
-        mock_database.fetch.return_value = [
-            {
-                "source": "TSMC",
-                "target": "NVDA",
-                "relation": "supplies_to",
-                "confidence": 0.9,
-                "depth": 1,
-            },
-            {
-                "source": "NVDA",
-                "target": "MSFT",
-                "relation": "supplies_to",
-                "confidence": 0.8,
-                "depth": 2,
-            },
-        ]
-
-        repo = GraphRepository(mock_database)
-        edges = await repo.get_downstream_edges("TSMC", max_depth=3)
-
-        assert len(edges) == 2
-        assert edges[0] == ("TSMC", "NVDA", "supplies_to", 0.9, 1)
-        assert edges[1] == ("NVDA", "MSFT", "supplies_to", 0.8, 2)
-
-    @pytest.mark.asyncio
-    async def test_empty_when_no_edges(self, mock_database):
-        """Isolated node returns empty list."""
-        mock_database.fetch.return_value = []
-
-        repo = GraphRepository(mock_database)
-        edges = await repo.get_downstream_edges("ISOLATED", max_depth=3)
-
-        assert edges == []
-
-    @pytest.mark.asyncio
-    async def test_depth_passed_to_query(self, mock_database):
-        """Max depth parameter is forwarded to the SQL query."""
-        mock_database.fetch.return_value = []
-
-        repo = GraphRepository(mock_database)
-        await repo.get_downstream_edges("A", max_depth=5)
-
-        # Verify the depth parameter was passed
-        call_args = mock_database.fetch.call_args
-        assert call_args[0][1] == "A"
-        assert call_args[0][2] == 5
-
-    @pytest.mark.asyncio
-    async def test_causal_graph_wrapper_clamps_depth(self, mock_database):
-        """CausalGraph wrapper clamps depth to max_traversal_depth."""
-        config = GraphConfig(max_traversal_depth=3)
-        cg = CausalGraph(mock_database, config=config)
-        mock_database.fetch.return_value = []
-
-        await cg.get_downstream_edges("A", max_depth=10)
-
-        call_args = mock_database.fetch.call_args
-        # Should be clamped to 3
-        assert call_args[0][2] == 3
-
-
 # ── Batch propagation over a prefetched adjacency ───────
 
 
 def _cte_rows(edges: dict[str, list[tuple[str, str, float]]], source: str, max_depth: int):
-    """Rows main's ``get_downstream_edges`` CTE returns: every simple path, by depth."""
+    """Rows of the path-enumerating CTE #89 used: each edge once per simple path, by depth."""
     rows, paths = [], [[source]]
     for depth in range(1, max_depth + 1):
         next_paths = []
@@ -420,6 +349,14 @@ class TestPropagateFromAdjacency:
         adjacency = await propagation.load_downstream_adjacency(["A"])
 
         assert adjacency == {"A": [("B", "drives", 1.0)]}
+        assert mock_database.fetch.call_args[0][1:] == (["A"], 2)
+
+    async def test_propagate_clamps_depth_to_traversal_limit(self, mock_database):
+        config = GraphConfig(propagation_max_depth=3, max_traversal_depth=2)
+        propagation = SentimentPropagation(CausalGraph(mock_database, config=config), config)
+
+        await propagation.propagate("A", -0.5, max_depth=10)
+
         assert mock_database.fetch.call_args[0][1:] == (["A"], 2)
 
 
@@ -551,7 +488,7 @@ class TestStrongestArrivalWins:
 
 class TestSeedGraphRowOrder:
     async def test_every_source_ignores_row_order(self, propagation, mock_database):
-        """Shuffled CTE rows give the BFS result over the full adjacency, for every source."""
+        """Shuffled, repeated edge rows give the BFS result over the full adjacency."""
         adjacency: dict[str, list[tuple[str, str, float]]] = {}
         for edge in ALL_EDGES:
             adjacency.setdefault(edge.source, []).append(
@@ -567,54 +504,113 @@ class TestSeedGraphRowOrder:
                 assert _full(await propagation.propagate(source, -0.5)) == expected, source
 
 
+async def _load(pg, edges: list[tuple[str, str, str, float]]) -> None:
+    """Replace the ``eqv_`` graph with ``edges``, inserted in list order."""
+    await pg.execute("DELETE FROM causal_nodes WHERE node_id LIKE 'eqv\\_%'")
+    await pg.pool.executemany(
+        "INSERT INTO causal_nodes (node_id, node_type, name) VALUES ($1, 'ticker', $1)",
+        [(node,) for node in sorted({node for edge in edges for node in edge[:2]})],
+    )
+    await pg.pool.executemany(
+        "INSERT INTO causal_edges (source, target, relation, confidence) VALUES ($1, $2, $3, $4)",
+        edges,
+    )
+
+
+# #89's loader, frozen as the oracle for the set-based one.
+_PATH_CTE = """
+    WITH RECURSIVE downstream AS (
+        SELECT source, target, relation, confidence, 1 AS depth,
+               ARRAY[source, target] AS path
+        FROM causal_edges
+        WHERE source = $1
+
+        UNION ALL
+
+        SELECT e.source, e.target, e.relation, e.confidence, d.depth + 1,
+               d.path || e.target
+        FROM causal_edges e
+        JOIN downstream d ON e.source = d.target
+        WHERE d.depth < $2
+          AND NOT e.target = ANY(d.path)
+    )
+    SELECT source, target, relation, confidence, depth
+    FROM downstream
+    ORDER BY depth
+"""
+
+
+async def _path_cte_propagate(pg, propagation, source, delta, depth, min_impact):
+    """#89's ``propagate()``: the path CTE's edges, deduplicated, through the same BFS."""
+    rows = await pg.fetch(_PATH_CTE, source, depth)
+    edges = {(r["source"], r["target"], r["relation"]): r["confidence"] for r in rows}
+    adjacency: dict[str, list[tuple[str, str, float]]] = {}
+    for (parent, target, relation), confidence in edges.items():
+        adjacency.setdefault(parent, []).append((target, relation, confidence))
+    return propagation.propagate_from_adjacency(
+        adjacency, source, delta, max_depth=depth, min_impact=min_impact
+    )
+
+
 @pytest.mark.integration
-class TestSeedGraphOnPostgres:
-    async def test_insert_order_does_not_change_impacts_or_paths(self, pg):
+class TestOnPostgres:
+    async def test_seed_graph_insert_order_does_not_change_impacts_or_paths(self, pg):
         edges = [
             (f"eqv_{e.source}", f"eqv_{e.target}", e.relation, e.confidence) for e in ALL_EDGES
         ]
-        nodes = sorted({node for edge in edges for node in edge[:2]})
         sources = sorted({edge[0] for edge in edges})
         propagation = SentimentPropagation(CausalGraph(pg))
 
         results = []
         for seed in range(4):
             random.Random(seed).shuffle(edges)
-            await pg.execute("DELETE FROM causal_nodes WHERE node_id LIKE 'eqv\\_%'")
-            await pg.pool.executemany(
-                "INSERT INTO causal_nodes (node_id, node_type, name) VALUES ($1, 'ticker', $1)",
-                [(node,) for node in nodes],
-            )
-            await pg.pool.executemany(
-                "INSERT INTO causal_edges (source, target, relation, confidence) "
-                "VALUES ($1, $2, $3, $4)",
-                edges,
-            )
+            await _load(pg, edges)
             results.append({s: _full(await propagation.propagate(s, -0.5)) for s in sources})
 
         assert all(result == results[0] for result in results[1:])
         assert results[0]["eqv_TSM"]["eqv_INTC"][:2] == (-0.147, 1)
 
-    @pytest.mark.parametrize("name", list(_DIAMONDS))
-    async def test_postgres_traversal_matches_the_algorithm_over_its_rows(self, pg, name):
-        """On Postgres, propagate() equals the algorithm over the rows the CTE returns."""
-        graph = CausalGraph(pg)
-        for source, target, relation, confidence, _ in _DIAMONDS[name]:
-            source, target = f"eqv_{name}_{source}", f"eqv_{name}_{target}"
-            await graph.ensure_node(source)
-            await graph.ensure_node(target)
-            await graph.repository.add_edge(source, target, relation, confidence)
+    async def test_set_based_loader_matches_path_cte_on_random_graphs(self, pg):
+        """Random graphs with cycles, self-loops, parallel relations and both signs."""
+        config = GraphConfig(propagation_max_depth=5, max_traversal_depth=5)
+        propagation = SentimentPropagation(CausalGraph(pg, config=config), config)
+        relations = ["depends_on", "supplies_to", "competes_with", "drives", "blocks"]
+        rng = random.Random(89)
+        cases = deep_cases = 0
 
-        origin = f"eqv_{name}_S"
-        stub = AsyncMock()
-        stub.get_downstream_edges.return_value = await graph.get_downstream_edges(
-            origin, max_depth=3
-        )
-        expected = await SentimentPropagation(stub).propagate(origin, 1.0)
-        actual = await SentimentPropagation(graph).propagate(origin, 1.0)
+        for graph in range(300):
+            nodes = [f"eqv_r{i}" for i in range(rng.randint(3, 12))]
+            edges = {
+                (rng.choice(nodes), rng.choice(nodes), rng.choice(relations)): rng.choice(
+                    [1.0, 0.9, 0.7, 0.5, 0.2, 0.05]
+                )
+                for _ in range(rng.randint(len(nodes), 4 * len(nodes)))
+            }
+            await _load(pg, [(*edge, confidence) for edge, confidence in edges.items()])
+            sources = sorted({parent for parent, _, _ in edges})
+            sources = rng.sample(sources, min(3, len(sources)))
+            shared = await propagation.load_downstream_adjacency(sources)
 
-        assert _summary(actual) == _summary(expected)
-        assert set(actual) == {f"eqv_{name}_{edge[1]}" for edge in _DIAMONDS[name]}
+            for source in sources:
+                depth = rng.randint(1, 5)
+                min_impact = rng.choice([0.0, 0.01, 0.05])
+                delta = rng.choice([-1.0, -0.5, 0.3])
+                expected = _full(
+                    await _path_cte_propagate(pg, propagation, source, delta, depth, min_impact)
+                )
+                actual = await propagation.propagate(
+                    source, delta, max_depth=depth, min_impact=min_impact
+                )
+                batch = propagation.propagate_from_adjacency(
+                    shared, source, delta, max_depth=depth, min_impact=min_impact
+                )
+                assert _full(actual) == expected, (graph, source)
+                assert _full(batch) == expected, (graph, source)
+                cases += 1
+                deep_cases += any(impact.depth >= 3 for impact in actual.values())
+
+        assert cases > 800
+        assert deep_cases > 50  # 886 cases, 98 reaching depth 3+ with this seed
 
 
 # ── Edge Weight Lookup ──────────────────────────────────
