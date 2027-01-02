@@ -25,7 +25,6 @@ Example:
 """
 
 import logging
-from collections import defaultdict
 from dataclasses import dataclass
 
 from .causal_graph import CausalGraph
@@ -180,10 +179,11 @@ class SentimentPropagation:
     ) -> dict[str, PropagationImpact]:
         """Propagate a sentiment delta through downstream edges.
 
-        Fetches the downstream edges via ``get_downstream_edges()``, then runs the
-        BFS of ``propagate_from_adjacency()`` over them: impact per hop is
-        ``parent_impact * edge_weight * confidence * decay``, arrivals below
-        ``min_impact`` are dropped, and the module docstring's rule picks the path.
+        Fetches every edge the BFS can walk in one set-based query
+        (``get_downstream_adjacency()``), then runs ``propagate_from_adjacency()``
+        over them: impact per hop is ``parent_impact * edge_weight * confidence *
+        decay``, arrivals below ``min_impact`` are dropped, and the module
+        docstring's rule picks the path.
 
         Args:
             source_node: Node where sentiment changed.
@@ -197,16 +197,10 @@ class SentimentPropagation:
         requested = max_depth if max_depth is not None else self._config.propagation_max_depth
         depth = min(requested, self._config.max_traversal_depth)
 
-        edges = await self._graph.get_downstream_edges(source_node, max_depth=depth)
+        adjacency = await self._graph.repository.get_downstream_adjacency([source_node], depth)
 
-        if not edges:
+        if not adjacency:
             return {}
-
-        # The CTE returns an edge once per simple path that reaches it; the BFS
-        # needs each edge once, in any order.
-        adjacency: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
-        for (source, target, relation), confidence in {e[:3]: e[3] for e in edges}.items():
-            adjacency[source].append((target, relation, confidence))
 
         impacts = self.propagate_from_adjacency(
             adjacency, source_node, sentiment_delta, max_depth=depth, min_impact=min_impact
