@@ -2,8 +2,21 @@
 
 Implements edge-type-aware BFS to propagate sentiment deltas from a source
 node to downstream nodes. Each edge type has a configurable weight (with sign)
-and edge confidence attenuates the signal. Level-by-level processing ensures
-the shallowest path determines impact (first arrival wins).
+and edge confidence attenuates the signal.
+
+Which path sets a node's impact (a total order, so the same graph always gives
+the same impacts and paths whatever order Postgres returns its edges in):
+
+1. Shallowest level wins. A node is reached at the first BFS level where an
+   arrival clears ``min_impact``; deeper paths to it are ignored.
+2. Strongest arrival wins within that level. Among the edges from the previous
+   level's nodes, the largest ``|impact|`` (rounded to the reported 6 places)
+   wins, whatever its sign. Each hop only scales its parent's impact, so this
+   is the strongest shallowest path.
+3. An exact tie goes to the smaller ``(parent node_id, relation)``.
+
+Only the previous level's nodes are parents, so ``len(path) == depth``, and the
+source is never its own impact.
 
 Example:
     propagation = SentimentPropagation(causal_graph)
@@ -109,7 +122,7 @@ class SentimentPropagation:
     ) -> dict[str, PropagationImpact]:
         """``propagate()`` over a ``load_downstream_adjacency()`` result, with no I/O.
 
-        Same level-by-level BFS (first arrival wins), so one adjacency fetch
+        Same BFS and tie-break rule (module docstring), so one adjacency fetch
         serves any number of source nodes.
         """
         depth = max_depth if max_depth is not None else self._max_depth()
@@ -117,31 +130,38 @@ class SentimentPropagation:
         decay = self._config.propagation_default_decay
 
         impacts: dict[str, PropagationImpact] = {}
-        frontier: list[tuple[str, float, tuple[PropagationHop, ...]]] = [
-            (source_node, sentiment_delta, ())
-        ]
+        frontier: dict[str, tuple[float, tuple[PropagationHop, ...]]] = {
+            source_node: (sentiment_delta, ())
+        }
         for level in range(1, depth + 1):
-            next_frontier: list[tuple[str, float, tuple[PropagationHop, ...]]] = []
-            for source, src_impact, source_path in frontier:
-                for target, relation, confidence in adjacency.get(source, ()):
+            # target -> (-|impact|, parent, relation, impact, confidence): the smallest
+            # tuple is the winning arrival, per the module docstring's rule.
+            best: dict[str, tuple[float, str, str, float, float]] = {}
+            for parent, (parent_impact, _) in frontier.items():
+                for target, relation, confidence in adjacency.get(parent, ()):
                     if target == source_node or target in impacts:
                         continue
-                    target_impact = (
-                        src_impact * self._get_edge_weight(relation) * confidence * decay
-                    )
-                    if abs(target_impact) < threshold:
+                    impact = parent_impact * self._get_edge_weight(relation) * confidence * decay
+                    if abs(impact) < threshold:
                         continue
-                    path = (*source_path, PropagationHop(source, target, relation, confidence))
-                    impacts[target] = PropagationImpact(
-                        node_id=target,
-                        impact=round(target_impact, 6),
-                        depth=level,
-                        path_relation=relation,
-                        edge_confidence=confidence,
-                        path=path,
-                    )
-                    next_frontier.append((target, impacts[target].impact, path))
-            frontier = next_frontier
+                    impact = round(impact, 6)
+                    arrival = (-abs(impact), parent, relation, impact, confidence)
+                    if target not in best or arrival < best[target]:
+                        best[target] = arrival
+
+            parents, frontier = frontier, {}
+            for target in sorted(best):
+                _, parent, relation, impact, confidence = best[target]
+                path = (*parents[parent][1], PropagationHop(parent, target, relation, confidence))
+                impacts[target] = PropagationImpact(
+                    node_id=target,
+                    impact=impact,
+                    depth=level,
+                    path_relation=relation,
+                    edge_confidence=confidence,
+                    path=path,
+                )
+                frontier[target] = (impact, path)
         return impacts
 
     def _get_edge_weight(self, relation: str) -> float:
@@ -160,14 +180,10 @@ class SentimentPropagation:
     ) -> dict[str, PropagationImpact]:
         """Propagate a sentiment delta through downstream edges.
 
-        Algorithm:
-        1. Fetch all downstream edges via get_downstream_edges()
-        2. Group edges by depth level
-        3. Process level by level:
-           - target_impact = source_impact * edge_weight * confidence * decay
-           - First arrival wins (shallowest path determines impact)
-           - Skip if abs(impact) < min_impact
-        4. Return {node_id: PropagationImpact}
+        Fetches the downstream edges via ``get_downstream_edges()``, then runs the
+        BFS of ``propagate_from_adjacency()`` over them: impact per hop is
+        ``parent_impact * edge_weight * confidence * decay``, arrivals below
+        ``min_impact`` are dropped, and the module docstring's rule picks the path.
 
         Args:
             source_node: Node where sentiment changed.
@@ -178,59 +194,23 @@ class SentimentPropagation:
         Returns:
             Dict mapping node_id to PropagationImpact for all affected nodes.
         """
-        depth = max_depth if max_depth is not None else self._config.propagation_max_depth
-        threshold = min_impact if min_impact is not None else self._config.propagation_min_impact
+        requested = max_depth if max_depth is not None else self._config.propagation_max_depth
+        depth = min(requested, self._config.max_traversal_depth)
 
         edges = await self._graph.get_downstream_edges(source_node, max_depth=depth)
 
         if not edges:
             return {}
 
-        # Group edges by depth for level-by-level processing
-        edges_by_depth: dict[int, list[tuple[str, str, str, float]]] = defaultdict(list)
-        for source, target, relation, confidence, edge_depth in edges:
-            edges_by_depth[edge_depth].append((source, target, relation, confidence))
+        # The CTE returns an edge once per simple path that reaches it; the BFS
+        # needs each edge once, in any order.
+        adjacency: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
+        for (source, target, relation), confidence in {e[:3]: e[3] for e in edges}.items():
+            adjacency[source].append((target, relation, confidence))
 
-        # Track computed impacts: node_id → PropagationImpact
-        impacts: dict[str, PropagationImpact] = {}
-
-        decay = self._config.propagation_default_decay
-
-        for level in sorted(edges_by_depth.keys()):
-            for source, target, relation, confidence in edges_by_depth[level]:
-                # The source's impact and causal chain come from either the origin
-                # (the original delta, empty path) or a previously-impacted node.
-                if source == source_node:
-                    src_impact, source_path = sentiment_delta, ()
-                elif source in impacts:
-                    src_impact, source_path = impacts[source].impact, impacts[source].path
-                else:
-                    continue
-
-                edge_weight = self._get_edge_weight(relation)
-                target_impact = src_impact * edge_weight * confidence * decay
-
-                # First arrival wins — skip if already reached via shallower path
-                if target in impacts:
-                    continue
-
-                if abs(target_impact) < threshold:
-                    continue
-
-                hop = PropagationHop(
-                    from_node=source,
-                    to_node=target,
-                    relation=relation,
-                    edge_confidence=confidence,
-                )
-                impacts[target] = PropagationImpact(
-                    node_id=target,
-                    impact=round(target_impact, 6),
-                    depth=level,
-                    path_relation=relation,
-                    edge_confidence=confidence,
-                    path=(*source_path, hop),
-                )
+        impacts = self.propagate_from_adjacency(
+            adjacency, source_node, sentiment_delta, max_depth=depth, min_impact=min_impact
+        )
 
         logger.info(
             "Sentiment propagation complete",
